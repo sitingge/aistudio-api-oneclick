@@ -7,5 +7,5 @@ PyYAML>=6.0.0
 python-multipart>=0.0.9
 tzdata>=2024.1
 # 浏览器续期（失效时用真浏览器打开页面重新取 Cookie）
-playwright>=1.45
+playwright>=1.65.2
 cryptography>=42
