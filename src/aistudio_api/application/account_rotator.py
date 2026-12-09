@@ -24,6 +24,33 @@ from aistudio_api.infrastructure.utils.logger import get_logger
 logger = get_logger("rotator")
 
 
+def _get_experimental_routing_config() -> dict[str, object]:
+    """读取实验性切号配置，异常时安全回退为关闭状态。"""
+    try:
+        from aistudio_api.infrastructure.gateway.model_defaults import (
+            get_configured_experimental_routing,
+        )
+
+        return get_configured_experimental_routing()
+    except Exception:
+        return {
+            "enabled": False,
+            "prefer_free_for_unassigned": True,
+            "same_tier_failover": True,
+            "independent_model_quotas": True,
+            "account_models": {},
+        }
+
+
+_TIER_RANK_ORDER: dict[str, int] = {
+    "free": 0,
+    "plus": 1,
+    "pro": 2,
+    "ultra": 3,
+    "ultra_20x": 4,
+}
+
+
 def _quota_reset_config() -> dict[str, object]:
     """读取每日额度刷新配置，异常时回退为北京时间 16:00（美西 00:00）。"""
     from aistudio_api.infrastructure.gateway.model_defaults import (
@@ -280,6 +307,10 @@ class AccountStats:
         norm_m = normalize_model_key(model)
         if not norm_m:
             return ()
+        # 实验性切号开启且启用按模型独立额度统计时，禁止不同模型间连带冷却
+        exp_cfg = _get_experimental_routing_config()
+        if exp_cfg.get("enabled") and exp_cfg.get("independent_model_quotas", True):
+            return (norm_m,)
         try:
             from aistudio_api.infrastructure.gateway.model_discovery import (
                 model_discovery,
@@ -693,6 +724,11 @@ class AccountRotator:
 
         result: dict[str, dict[str, object]] = {}
         current_la = get_pacific_date_key()
+        exp_cfg = _get_experimental_routing_config()
+        exp_account_models = exp_cfg.get("account_models")
+        assigned_map: dict[str, list[str]] = (
+            exp_account_models if isinstance(exp_account_models, dict) else {}
+        )
 
         for account in self._store.list_accounts():
             stats = self._stats.get(account.id, AccountStats(account_id=account.id))
@@ -783,6 +819,7 @@ class AccountRotator:
                 "cooldown_remaining": int(stats.get_cooldown_remaining()),
                 "model_cooldowns": model_cooldowns_dict,
                 "today_models": today_models_data,
+                "assigned_models": list(assigned_map.get(account.id, [])),
                 "tier_default_limit": resolve_tier_quota_limits(tier_str, None).daily_limit,
                 # 保持前端现有组件向下读取容错
                 "model_requests": {
@@ -942,6 +979,118 @@ class AccountRotator:
             - min(100.0, idle_minutes * 0.5)
         )
 
+    def _is_model_quota_exhausted(
+        self,
+        account: AccountMeta,
+        stats: AccountStats,
+        model: str | None,
+    ) -> bool:
+        """判断账号在目标模型上的当日软配额或滴流态是否已耗尽。"""
+        from aistudio_api.infrastructure.gateway.model_defaults import (
+            resolve_tier_quota_limits,
+        )
+
+        limits = resolve_tier_quota_limits(account.tier, model)
+        m_stats = stats.get_model_daily(model)
+        if m_stats.drip_mode:
+            return True
+        if limits.daily_limit > 0 and m_stats.requests >= limits.daily_limit:
+            return True
+        return bool(
+            limits.daily_token_limit
+            and limits.daily_token_limit > 0
+            and m_stats.total_tokens >= limits.daily_token_limit
+        )
+
+    def _experimental_sort_key(
+        self,
+        account: AccountMeta,
+        stats: AccountStats,
+        model: str,
+        current_account_id: str | None,
+        exp_cfg: dict[str, object],
+        designated_ids: set[str],
+        all_assigned_ids: set[str],
+        designated_tiers: set[str],
+        order_index: dict[str, int],
+    ) -> tuple[int, int, int, int, int, int, float]:
+        """实验性切号优先级排序键（值越小越优先）：
+
+        1. 指定模型请求：
+           - Bucket 0: 指定了该模型且额度未耗尽的账号（支持多号指定同一模型）
+           - Bucket 1: 同订阅等级的备用账号（开启 same_tier_failover 时，未指定其他专号的同级号优先）
+           - Bucket 2: 其他可用等级账号（优先未指定专号、低等级优先）
+           - Bucket 3~5: 软配额已耗尽时的兜底顺序（仍按 指定号 -> 同级号 -> 其他号 兜底，单号/单 Pro 时不会报错）
+        2. 未指定模型请求：
+           - Bucket 0: 未指定专号且额度未耗尽的账号（开启 prefer_free_for_unassigned 时 Free -> Plus -> Pro -> Ultra，
+                       Pro 专属模型因 Free 已被前置过滤，自动优先选中未指定的备用 Pro 如 4pro）
+           - Bucket 1: 已指定专号但额度未耗尽的账号（例如仅剩 1pro 或 4pro 已耗尽时的兜底）
+           - Bucket 2~3: 软配额已耗尽时的兜底顺序（未指定专号 -> 专号）
+        """
+        from aistudio_api.infrastructure.account.cookie_parser import (
+            normalize_benefit_tier,
+        )
+
+        prefer_free = bool(exp_cfg.get("prefer_free_for_unassigned", True))
+        same_tier_failover = bool(exp_cfg.get("same_tier_failover", True))
+
+        acc_tier = normalize_benefit_tier(account.tier).lower()
+        tier_rank = _TIER_RANK_ORDER.get(acc_tier, 99)
+        exhausted = self._is_model_quota_exhausted(account, stats, model)
+        is_designated = account.id in designated_ids
+        is_specialist = account.id in all_assigned_ids
+
+        if designated_ids:
+            if not exhausted:
+                if is_designated:
+                    bucket = 0
+                    sub_rank = 0
+                    eff_tier_rank = tier_rank
+                elif same_tier_failover and acc_tier in designated_tiers:
+                    bucket = 1
+                    sub_rank = 0 if not is_specialist else 1
+                    eff_tier_rank = tier_rank
+                else:
+                    bucket = 2
+                    sub_rank = 0 if not is_specialist else 1
+                    eff_tier_rank = tier_rank if prefer_free else 0
+            else:
+                if is_designated:
+                    bucket = 3
+                    sub_rank = 0
+                    eff_tier_rank = tier_rank
+                elif same_tier_failover and acc_tier in designated_tiers:
+                    bucket = 4
+                    sub_rank = 0 if not is_specialist else 1
+                    eff_tier_rank = tier_rank
+                else:
+                    bucket = 5
+                    sub_rank = 0 if not is_specialist else 1
+                    eff_tier_rank = tier_rank if prefer_free else 0
+        else:
+            if not exhausted:
+                bucket = 0 if not is_specialist else 1
+            else:
+                bucket = 2 if not is_specialist else 3
+            sub_rank = 0
+            eff_tier_rank = tier_rank if prefer_free else 0
+
+        net_rank = 1 if stats.is_network_avoided() else 0
+        # 同一优先桶内：当前活跃账号未耗尽且健康时保持粘性，避免反复横跳；否则按账号顺序稳定承接直到用完再切下一个
+        stick_rank = (
+            0
+            if (
+                current_account_id
+                and account.id == current_account_id
+                and not exhausted
+                and net_rank == 0
+            )
+            else 1
+        )
+        ord_rank = order_index.get(account.id, 999999)
+        score = self._score_candidate(account, stats, model, current_account_id)
+        return (bucket, sub_rank, eff_tier_rank, net_rank, stick_rank, ord_rank, score)
+
     async def get_next_account(
         self,
         model: str | None = None,
@@ -985,13 +1134,66 @@ class AccountRotator:
                             return a
                 return candidates[0][0]
 
-            # 多维软打分选优
-            best_account, _ = min(
-                valid_candidates,
-                key=lambda item: self._score_candidate(
-                    item[0], item[1], model, current_account_id
-                ),
-            )
+            # 实验性智能切号路由（显式开启开关后生效；关闭时完全保持原有打分逻辑）
+            exp_cfg = _get_experimental_routing_config()
+            if exp_cfg.get("enabled") and model:
+                from aistudio_api.infrastructure.account.cookie_parser import (
+                    normalize_benefit_tier,
+                )
+
+                norm_model = normalize_model_key(model)
+                raw_am = exp_cfg.get("account_models")
+                account_models: dict[str, list[str]] = (
+                    raw_am if isinstance(raw_am, dict) else {}
+                )
+                all_accounts = self._store.list_accounts()
+                enabled_accounts = [acc for acc in all_accounts if acc.enabled]
+                enabled_ids = {acc.id for acc in enabled_accounts}
+                order_index = {acc.id: idx for idx, acc in enumerate(enabled_accounts)}
+                # 未开启账号完全不参与实验性切号，也不计入专号/同级参考
+                designated_ids = {
+                    aid
+                    for aid, mlist in account_models.items()
+                    if aid in enabled_ids
+                    and isinstance(mlist, list)
+                    and norm_model in mlist
+                }
+                all_assigned_ids = {
+                    aid
+                    for aid, mlist in account_models.items()
+                    if aid in enabled_ids
+                    and isinstance(mlist, list)
+                    and len(mlist) > 0
+                }
+                # 从已开启账号表解析指定账号的订阅等级，避免指定号刚触发 429 被过滤后丢失同级切换目标
+                designated_tiers = {
+                    normalize_benefit_tier(acc.tier).lower()
+                    for acc in enabled_accounts
+                    if acc.id in designated_ids
+                }
+
+                best_account, _ = min(
+                    valid_candidates,
+                    key=lambda item: self._experimental_sort_key(
+                        item[0],
+                        item[1],
+                        norm_model,
+                        current_account_id,
+                        exp_cfg,
+                        designated_ids,
+                        all_assigned_ids,
+                        designated_tiers,
+                        order_index,
+                    ),
+                )
+            else:
+                # 多维软打分选优
+                best_account, _ = min(
+                    valid_candidates,
+                    key=lambda item: self._score_candidate(
+                        item[0], item[1], model, current_account_id
+                    ),
+                )
             if current_account_id and best_account.id != current_account_id:
                 logger.debug(
                     "调度选中候选账号: %s -> %s, model=%s, tier=%s",

@@ -124,8 +124,17 @@ async def try_switch_account(
         else set()
     )
 
+    from aistudio_api.infrastructure.gateway.model_defaults import (
+        get_configured_experimental_routing,
+    )
+
+    exp_routing_enabled = bool(
+        model and get_configured_experimental_routing().get("enabled", False)
+    )
+
     # 乐观快速预检：若无需记录永久失效/短时隔离，且当前活跃账号已被并发请求切换至健康状态，直接免锁复用
-    if failed_account_id and not is_session_expired:
+    # 实验性路由开启时跳过盲目复用，始终通过 get_next_account 按模型专号/同级/Free 优先级精确选号
+    if failed_account_id and not is_session_expired and not exp_routing_enabled:
         rotator = runtime_state.rotator
         account_service = runtime_state.account_service
         if rotator is not None and account_service is not None:
@@ -195,7 +204,8 @@ async def try_switch_account(
 
         # 双重检查 1：如果已有并发协程在 entry_time 之后完成切号或在位自愈刷新，且当前账号对该模型可用，则直接复用
         if (
-            _last_switch_time >= entry_time
+            not exp_routing_enabled
+            and _last_switch_time >= entry_time
             and current_id
             and (not is_session_expired or current_id != failed_account_id)
             and (
@@ -216,7 +226,8 @@ async def try_switch_account(
             return await _ensure_bound_account(current_id)
         # 双重检查 2：如果已经由并发协程切换到了新账号，且新账号对当前 model 可用，则直接复用
         if (
-            failed_account_id
+            not exp_routing_enabled
+            and failed_account_id
             and current_id
             and current_id != failed_account_id
             and (
@@ -340,6 +351,7 @@ async def ensure_active_account(
     rotator = runtime_state.rotator
     current = account_svc.get_active_account() if account_svc else None
     allowed_tiers: set[str] | None = None
+    required_tiers_for_model: tuple[str, ...] | None = None
 
     # 核心拦截：检测目标模型是否为 Paid 模型且当前账号层级不满足要求（含重试期间被并发请求切到 Free 的场景）
     if model:
@@ -361,6 +373,9 @@ async def ensure_active_account(
                     else {"ultra", "ultra_20x"}
                 )
             )
+            required_tiers_for_model = (
+                tuple(req_tiers) if req_tiers else tuple(allowed_tiers)
+            )
             cur_tier = normalize_benefit_tier(current.tier if current else None)
             if not current or cur_tier.lower() not in allowed_tiers:
                 logger.info(
@@ -372,9 +387,7 @@ async def ensure_active_account(
                 )
                 switched = await try_switch_account(
                     model=model,
-                    required_tiers=tuple(req_tiers)
-                    if req_tiers
-                    else tuple(allowed_tiers),
+                    required_tiers=required_tiers_for_model,
                 )
                 if not switched:
                     logger.warning(
@@ -390,6 +403,62 @@ async def ensure_active_account(
                         },
                     )
                 return await _resolve_active_session_context()
+
+    # 实验性智能切号路由：开启后每次请求按「专号 -> 同级备用 -> Free 优先 -> 兜底」选择最佳账号
+    if model and rotator is not None:
+        from aistudio_api.infrastructure.gateway.model_defaults import (
+            get_configured_experimental_routing,
+        )
+
+        if get_configured_experimental_routing().get("enabled", False):
+            preferred = await rotator.get_next_account(
+                model=model,
+                current_account_id=current.id if current else None,
+                required_tiers=required_tiers_for_model,
+            )
+            if preferred is not None:
+                if (
+                    current is not None
+                    and preferred.id == current.id
+                    and rotator.is_account_available(current.id, model=model)
+                    and _is_session_bound_to_account(current.id)
+                ):
+                    return await _resolve_active_session_context()
+                async with _get_switch_lock():
+                    latest_current = (
+                        account_svc.get_active_account() if account_svc else None
+                    )
+                    preferred = await rotator.get_next_account(
+                        model=model,
+                        current_account_id=(
+                            latest_current.id if latest_current else None
+                        ),
+                        required_tiers=required_tiers_for_model,
+                    )
+                    if preferred is not None:
+                        if await _ensure_bound_account(preferred.id):
+                            if (
+                                latest_current is None
+                                or preferred.id != latest_current.id
+                            ):
+                                logger.info(
+                                    "实验性路由切号: %s -> %s (tier=%s), model=%s",
+                                    latest_current.id if latest_current else "none",
+                                    preferred.id,
+                                    preferred.tier,
+                                    model,
+                                )
+                            return await _resolve_active_session_context()
+                        # 首选账号凭据损坏时，回退至标准切换跳过该坏号
+                        if await try_switch_account(
+                            model=model,
+                            failed_account_id=preferred.id,
+                            required_tiers=required_tiers_for_model,
+                        ):
+                            return await _resolve_active_session_context()
+                        raise HTTPException(
+                            503, detail="No available accounts for this request."
+                        )
 
     if (
         current is not None
@@ -423,7 +492,9 @@ async def ensure_active_account(
                 # 当前账号凭据损坏时退出锁，继续尝试健康备用账号。
 
     if not await try_switch_account(
-        model=model, failed_account_id=current.id if current else None
+        model=model,
+        failed_account_id=current.id if current else None,
+        required_tiers=required_tiers_for_model,
     ):
         raise HTTPException(503, detail="No available accounts for this request.")
     return await _resolve_active_session_context()

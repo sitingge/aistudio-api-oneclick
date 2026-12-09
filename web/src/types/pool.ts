@@ -112,6 +112,39 @@ export interface PoolEnhancementsResponse {
   model_aliases: ModelAliasesConfig
 }
 
+export interface ExperimentalRoutingConfig {
+  enabled: boolean
+  prefer_free_for_unassigned: boolean
+  same_tier_failover: boolean
+  independent_model_quotas: boolean
+  account_models: Record<string, string[]>
+}
+
+export interface ExperimentalRoutingAccount {
+  id: string
+  name: string
+  email: string | null
+  auth_user: string
+  tier: string
+  enabled: boolean
+  assigned_models: string[]
+  today_models: Record<string, PoolModelUsage>
+}
+
+export interface ExperimentalRoutingModelOption {
+  id: string
+  displayName: string
+  chat?: boolean
+  required_tiers: string[]
+}
+
+export interface ExperimentalRoutingResponse {
+  routing: ExperimentalRoutingConfig
+  accounts: ExperimentalRoutingAccount[]
+  hidden_disabled_count?: number
+  available_models: ExperimentalRoutingModelOption[]
+}
+
 export interface CookieKeepaliveRow {
   id: string
   email: string | null

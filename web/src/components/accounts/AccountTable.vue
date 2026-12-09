@@ -9,6 +9,8 @@ import { poolApi } from '@/api/pool.ts'
 import { useCookieGroups, type CookieGroup } from './useCookieGroups.ts'
 import CookieGroupBlock from './CookieGroupBlock.vue'
 import AccountRow from './AccountRow.vue'
+import ExperimentalRoutingModal from '@/components/modals/ExperimentalRoutingModal.vue'
+import type { ExperimentalRoutingConfig } from '@/types/pool.ts'
 import {
   Cookie,
   Users,
@@ -70,12 +72,41 @@ async function loadBrowserMap() {
   }
 }
 
+// 实验性智能切号胶囊开关与弹窗
+const expRoutingModalOpen = ref(false)
+const expRoutingEnabled = ref(false)
+const expAssignedAccountCount = ref(0)
+
+function syncExperimentalRoutingState(cfg: ExperimentalRoutingConfig) {
+  expRoutingEnabled.value = Boolean(cfg.enabled)
+  const enabledIds = new Set(
+    props.accounts.filter((a) => a.enabled !== false).map((a) => a.id),
+  )
+  const am = cfg.account_models || {}
+  expAssignedAccountCount.value = Object.entries(am).filter(
+    ([aid, list]) =>
+      Array.isArray(list) &&
+      list.length > 0 &&
+      (enabledIds.size === 0 || enabledIds.has(aid)),
+  ).length
+}
+
+async function loadExperimentalRoutingSummary() {
+  try {
+    const res = await poolApi.experimentalRouting(false)
+    syncExperimentalRoutingState(res.routing)
+  } catch {
+    // ignore
+  }
+}
+
 // 折叠状态持久化
 const STORAGE_COLLAPSED_KEY = 'aistudio_collapsed_cookie_ids'
 const collapsedCookieIds = ref<Set<string>>(new Set())
 
 onMounted(() => {
   void loadBrowserMap()
+  void loadExperimentalRoutingSummary()
   try {
     const raw = localStorage.getItem(STORAGE_COLLAPSED_KEY)
     if (raw) {
@@ -225,9 +256,9 @@ async function handleClearModelCooldown(accountId: string, model: string) {
 <template>
   <div class="bg-white border border-gray-200/80 rounded-2xl shadow-xs overflow-hidden space-y-0">
     <!-- Header Bar -->
-    <div class="px-6 py-4 border-b border-gray-100 flex flex-col gap-3 bg-gray-50/40">
+    <div class="px-6 py-4 border-b border-gray-100 flex flex-col gap-3 bg-gray-50 dark:bg-slate-800/60">
       <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div class="flex items-center gap-2">
+        <div class="flex items-center gap-2 flex-wrap">
           <Users class="w-4 h-4 text-brand-600" />
           <h3 class="font-semibold text-gray-900 text-sm">
             已配置账号
@@ -235,6 +266,33 @@ async function handleClearModelCooldown(accountId: string, model: string) {
           <span class="text-xs font-mono text-gray-500 bg-white border border-gray-200 px-2.5 py-0.5 rounded-full ml-1">
             {{ cookieGroups.length }} 组会话 · {{ filteredAccounts.length }} 个账号
           </span>
+
+          <!-- 实验性智能切号胶囊开关（点击查看切号逻辑、开关及专号模型分配） -->
+          <button
+            type="button"
+            class="inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-semibold transition-all cursor-pointer ml-1"
+            :class="
+              expRoutingEnabled
+                ? 'bg-emerald-100 border-emerald-400 text-emerald-900 hover:bg-emerald-200/80 dark:bg-emerald-500/20 dark:border-emerald-500/45 dark:text-emerald-200 dark:hover:bg-emerald-500/30'
+                : 'bg-white border-slate-300 text-slate-800 hover:bg-slate-100 dark:bg-slate-900/95 dark:border-slate-600 dark:text-slate-100 dark:hover:bg-slate-800'
+            "
+            title="点击查看实验性切号逻辑、总开关及账号模型分配"
+            @click="expRoutingModalOpen = true"
+          >
+            <span
+              class="relative inline-flex h-4 w-7 shrink-0 rounded-full transition-colors duration-200"
+              :class="expRoutingEnabled ? 'bg-emerald-600 dark:bg-emerald-500' : 'bg-slate-400 dark:bg-slate-600'"
+            >
+              <span
+                class="inline-block h-3 w-3 mt-0.5 rounded-full bg-white shadow-2xs transform transition-transform duration-200"
+                :class="expRoutingEnabled ? 'translate-x-3.5' : 'translate-x-0.5'"
+              />
+            </span>
+            <span>实验性切号</span>
+            <span class="text-[11px] font-mono font-semibold">
+              {{ expRoutingEnabled ? (expAssignedAccountCount ? `已开 · ${expAssignedAccountCount}专号` : '已开') : '已关' }}
+            </span>
+          </button>
         </div>
 
         <div class="flex items-center gap-2 flex-wrap">
@@ -374,5 +432,11 @@ async function handleClearModelCooldown(accountId: string, model: string) {
         </p>
       </div>
     </div>
+
+    <!-- 实验性智能切号逻辑说明与配置弹窗 -->
+    <ExperimentalRoutingModal
+      v-model="expRoutingModalOpen"
+      @updated="syncExperimentalRoutingState"
+    />
   </div>
 </template>

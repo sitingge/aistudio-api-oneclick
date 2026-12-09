@@ -6,6 +6,8 @@ import type {
   CookieKeepalive,
   EnhancementsConfig,
   ErrorListResponse,
+  ExperimentalRoutingConfig,
+  ExperimentalRoutingResponse,
   ExtensionSyncStatus,
   LiveModelsResponse,
   ModelCatalogConfig,
@@ -60,6 +62,20 @@ export const poolApi = {
 
   updateEnhancements(payload: Partial<EnhancementsConfig>): Promise<{ ok: boolean; enhancements: EnhancementsConfig }> {
     return request<{ ok: boolean; enhancements: EnhancementsConfig }>('/pool/enhancements', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    })
+  },
+
+  experimentalRouting(refresh = false): Promise<ExperimentalRoutingResponse> {
+    const qs = refresh ? '?refresh=true' : ''
+    return request<ExperimentalRoutingResponse>(`/pool/experimental-routing${qs}`)
+  },
+
+  updateExperimentalRouting(
+    payload: Partial<ExperimentalRoutingConfig>,
+  ): Promise<{ ok: boolean; routing: ExperimentalRoutingConfig }> {
+    return request<{ ok: boolean; routing: ExperimentalRoutingConfig }>('/pool/experimental-routing', {
       method: 'PUT',
       body: JSON.stringify(payload),
     })

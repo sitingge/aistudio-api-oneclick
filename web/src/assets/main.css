@@ -74,8 +74,10 @@ html.dark .bg-slate-50\/90,
 html.dark .bg-slate-50\/70,
 html.dark .bg-slate-50\/60,
 html.dark .bg-slate-50\/50,
+html.dark .bg-slate-50\/40,
 html.dark .bg-gray-50\/80,
-html.dark .bg-gray-50\/70 {
+html.dark .bg-gray-50\/70,
+html.dark .bg-gray-50\/40 {
   background-color: rgba(22, 31, 50, 0.85);
 }
 

@@ -1177,6 +1177,40 @@ def validate_config_sections(parsed: dict[str, object]) -> None:
             ):
                 if nk in net and not _is_nonneg_num(net[nk]):
                     raise ValueError(f"rotator.network.{nk} 必须是非负数字")
+        if (
+            "experimental_routing" in rot
+            and rot["experimental_routing"] is not None
+        ):
+            er = rot["experimental_routing"]
+            if not isinstance(er, dict):
+                raise ValueError("rotator.experimental_routing 必须是字典结构")
+            for bk in (
+                "enabled",
+                "prefer_free_for_unassigned",
+                "same_tier_failover",
+                "independent_model_quotas",
+            ):
+                if bk in er and not isinstance(er[bk], bool):
+                    raise ValueError(
+                        f"rotator.experimental_routing.{bk} 必须是布尔值"
+                    )
+            raw_am = er.get("account_models")
+            if raw_am is not None:
+                if not isinstance(raw_am, dict):
+                    raise ValueError(
+                        "rotator.experimental_routing.account_models 必须是字典结构"
+                    )
+                for aid, mlist in raw_am.items():
+                    if not isinstance(aid, str) or not aid.strip():
+                        raise ValueError(
+                            "rotator.experimental_routing.account_models 的账号 ID 必须是非空字符串"
+                        )
+                    if not isinstance(mlist, list) or not all(
+                        isinstance(m, str) for m in mlist
+                    ):
+                        raise ValueError(
+                            f"rotator.experimental_routing.account_models.{aid} 必须是字符串列表"
+                        )
 
     if "model_aliases" in parsed and parsed["model_aliases"] is not None:
         ma = parsed["model_aliases"]
@@ -1385,6 +1419,61 @@ def get_configured_network_policy(
         if parsed is not None:
             merged[key] = parsed
     return merged
+
+
+def get_configured_experimental_routing(
+    config_path: str | os.PathLike[str] | None = None,
+) -> dict[str, object]:
+    """获取实验性智能切号与模型专号路由配置（默认关闭，开启后才生效）。"""
+    defaults: dict[str, object] = {
+        "enabled": False,
+        "prefer_free_for_unassigned": True,
+        "same_tier_failover": True,
+        "independent_model_quotas": True,
+        "account_models": {},
+    }
+    raw_rotator = get_configured_rotator_settings(config_path)
+    raw_er = (
+        raw_rotator.get("experimental_routing")
+        if isinstance(raw_rotator, dict)
+        else None
+    )
+    if not isinstance(raw_er, dict):
+        return {
+            **defaults,
+            "account_models": {},
+        }
+
+    normalized_am: dict[str, list[str]] = {}
+    raw_am = raw_er.get("account_models")
+    if isinstance(raw_am, dict):
+        for raw_aid, raw_models in raw_am.items():
+            aid = str(raw_aid or "").strip()
+            if not aid or not isinstance(raw_models, list):
+                continue
+            deduped: list[str] = []
+            seen: set[str] = set()
+            for item in raw_models:
+                if not isinstance(item, str):
+                    continue
+                norm = normalize_model_name(item)
+                if norm and norm not in seen:
+                    seen.add(norm)
+                    deduped.append(norm)
+            if deduped:
+                normalized_am[aid] = deduped
+
+    return {
+        "enabled": bool(raw_er.get("enabled", False)),
+        "prefer_free_for_unassigned": bool(
+            raw_er.get("prefer_free_for_unassigned", True)
+        ),
+        "same_tier_failover": bool(raw_er.get("same_tier_failover", True)),
+        "independent_model_quotas": bool(
+            raw_er.get("independent_model_quotas", True)
+        ),
+        "account_models": normalized_am,
+    }
 
 
 def get_configured_model_aliases(

@@ -1433,6 +1433,14 @@ class EnhancementsUpdateRequest(BaseModel):
     auto_retry: dict[str, object] | None = None
 
 
+class ExperimentalRoutingUpdateRequest(BaseModel):
+    enabled: bool | None = None
+    prefer_free_for_unassigned: bool | None = None
+    same_tier_failover: bool | None = None
+    independent_model_quotas: bool | None = None
+    account_models: dict[str, list[str]] | None = None
+
+
 class ModelCatalogUpdateRequest(BaseModel):
     disabled_categories: list[str] | None = None
     disabled_models: list[str] | None = None
@@ -1546,6 +1554,197 @@ async def update_pool_enhancements(
         ar_cfg.get("max_retries") if isinstance(ar_cfg, dict) else "?",
     )
     return {"ok": True, "enhancements": enh}
+
+
+@protected_router.get("/pool/experimental-routing")
+async def get_pool_experimental_routing(
+    refresh: bool = False,
+    runtime_state: RuntimeState = Depends(get_runtime_state),
+) -> dict[str, object]:
+    """读取实验性智能切号与模型专号路由配置、账号清单与直接拉取的模型本名列表（不含变体）。"""
+    from aistudio_api.application.enhancements import is_chat_model, split_model_flags
+    from aistudio_api.infrastructure.gateway.model_defaults import (
+        get_configured_experimental_routing,
+        normalize_model_name,
+    )
+    from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
+
+    routing = get_configured_experimental_routing()
+    raw_am = routing.get("account_models")
+    account_models: dict[str, list[str]] = (
+        raw_am if isinstance(raw_am, dict) else {}
+    )
+
+    rotator_stats: dict[str, dict[str, object]] = (
+        runtime_state.rotator.get_all_stats() if runtime_state.rotator else {}
+    )
+    accounts_list: list[dict[str, object]] = []
+    hidden_disabled_count = 0
+    if runtime_state.account_service is not None:
+        for acc in runtime_state.account_service.list_accounts():
+            if not acc.enabled:
+                hidden_disabled_count += 1
+                continue
+            st = rotator_stats.get(acc.id, {})
+            today_models = (
+                st.get("today_models") if isinstance(st, dict) else {}
+            )
+            accounts_list.append(
+                {
+                    "id": acc.id,
+                    "name": acc.name,
+                    "email": acc.email,
+                    "auth_user": acc.auth_user,
+                    "tier": acc.tier,
+                    "enabled": acc.enabled,
+                    "assigned_models": list(account_models.get(acc.id, [])),
+                    "today_models": (
+                        today_models if isinstance(today_models, dict) else {}
+                    ),
+                }
+            )
+
+    seen_models: set[str] = set()
+    available_models: list[dict[str, object]] = []
+    client = getattr(runtime_state, "client", None)
+    session = client.session if client is not None else None
+    try:
+        discovered = await model_discovery.get_models(
+            session=session, force_refresh=refresh
+        )
+    except Exception:
+        discovered = []
+
+    def _add_base_model(raw_mid: str, display_name: str | None = None) -> None:
+        cleaned = str(raw_mid or "").strip().removeprefix("models/")
+        base_id, _, _ = split_model_flags(cleaned)
+        norm_id = normalize_model_name(base_id or cleaned)
+        if not norm_id or norm_id in seen_models:
+            return
+        seen_models.add(norm_id)
+        req_tiers = sorted(model_discovery.get_required_tiers(norm_id) or ())
+        available_models.append(
+            {
+                "id": norm_id,
+                "displayName": str(display_name or norm_id),
+                "chat": is_chat_model(norm_id),
+                "required_tiers": req_tiers,
+            }
+        )
+
+    for item in discovered:
+        if not isinstance(item, dict):
+            continue
+        raw_id = str(item.get("id") or item.get("name") or "")
+        disp = str(item.get("displayName") or "").strip() or None
+        _add_base_model(raw_id, disp)
+
+    # 兜底补齐号池今日已调用过的原名模型
+    for st in rotator_stats.values():
+        today_models = st.get("today_models") if isinstance(st, dict) else None
+        if isinstance(today_models, dict):
+            for raw_mid in today_models:
+                _add_base_model(str(raw_mid))
+
+    # 补齐已分配但暂未出现在发现列表中的模型本名
+    for mlist in account_models.values():
+        for mid in mlist:
+            _add_base_model(mid)
+
+    return {
+        "routing": routing,
+        "accounts": accounts_list,
+        "hidden_disabled_count": hidden_disabled_count,
+        "available_models": available_models,
+    }
+
+
+@protected_router.put("/pool/experimental-routing")
+async def update_pool_experimental_routing(
+    req: ExperimentalRoutingUpdateRequest,
+) -> dict[str, object]:
+    """保存实验性智能切号与模型专号路由配置（写入 config.yaml 的 rotator.experimental_routing 并热重载）。"""
+    from aistudio_api.application.enhancements import split_model_flags
+    from aistudio_api.infrastructure.gateway.model_defaults import (
+        get_configured_experimental_routing,
+        normalize_model_name,
+        validate_config_sections,
+    )
+
+    config_path = _resolve_config_path(None)
+    raw_text = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
+    parsed: object = yaml.safe_load(raw_text) if raw_text.strip() else {}
+    if not isinstance(parsed, dict):
+        parsed = {}
+
+    rot = parsed.get("rotator")
+    if not isinstance(rot, dict):
+        rot = {}
+        parsed["rotator"] = rot
+
+    current = get_configured_experimental_routing()
+    merged: dict[str, object] = {
+        "enabled": bool(current.get("enabled", False))
+        if req.enabled is None
+        else bool(req.enabled),
+        "prefer_free_for_unassigned": bool(
+            current.get("prefer_free_for_unassigned", True)
+        )
+        if req.prefer_free_for_unassigned is None
+        else bool(req.prefer_free_for_unassigned),
+        "same_tier_failover": bool(current.get("same_tier_failover", True))
+        if req.same_tier_failover is None
+        else bool(req.same_tier_failover),
+        "independent_model_quotas": bool(
+            current.get("independent_model_quotas", True)
+        )
+        if req.independent_model_quotas is None
+        else bool(req.independent_model_quotas),
+    }
+    raw_am = (
+        current.get("account_models", {})
+        if req.account_models is None
+        else req.account_models
+    )
+    cleaned_am: dict[str, list[str]] = {}
+    if isinstance(raw_am, dict):
+        for aid, mlist in raw_am.items():
+            clean_aid = str(aid or "").strip()
+            if not clean_aid or not isinstance(mlist, list):
+                continue
+            deduped: list[str] = []
+            seen: set[str] = set()
+            for item in mlist:
+                cleaned = str(item or "").strip().removeprefix("models/")
+                base_id, _, _ = split_model_flags(cleaned)
+                norm = normalize_model_name(base_id or cleaned)
+                if norm and norm not in seen:
+                    seen.add(norm)
+                    deduped.append(norm)
+            if deduped:
+                cleaned_am[clean_aid] = deduped
+    merged["account_models"] = cleaned_am
+    rot["experimental_routing"] = merged
+
+    try:
+        validate_config_sections(parsed)
+    except ValueError as e:
+        raise HTTPException(400, detail=f"配置校验失败: {e}") from e
+
+    config_path.write_text(
+        yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    invalidate_config_cache()
+    saved = get_configured_experimental_routing()
+    logger.info(
+        "已更新实验性切号配置: enabled=%s, prefer_free=%s, same_tier=%s, independent=%s, assigned_accounts=%d",
+        saved.get("enabled"),
+        saved.get("prefer_free_for_unassigned"),
+        saved.get("same_tier_failover"),
+        saved.get("independent_model_quotas"),
+        len(cleaned_am),
+    )
+    return {"ok": True, "routing": saved}
 
 
 @protected_router.put("/pool/quota-reset")
