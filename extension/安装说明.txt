@@ -1,9 +1,9 @@
 ================================================================
- AI Studio PG · Cookie 同步扩展（v2.0.0）
+ AI Studio PG · Cookie 同步扩展（v2.2.0）
 ================================================================
 
 【它做什么】
-  1. 仿照 Cookie-Editor 的 chrome.cookies.getAll({ url }) 方式，
+  1. 仿照 Cookie-Editor 的 cookies.getAll({ url }) 方式，
      只采集 Google AI Studio PG（https://aistudio.google.com/*）的 Cookie。
   2. 只推送给本机网关（默认 http://127.0.0.1:8080），绝不回传第三方。
   3. 网关侧严格执行「只更新账号池中已有的账号」，不会把浏览器里其他账号私自建进号池。
@@ -12,11 +12,18 @@
 
 【自动引导安装】
   首次双击 start.bat 启动时，PowerShell 控制台会先提示风险并让您选择是否安装扩展；
-  同意后可选择 Google Chrome 或 Microsoft Edge，脚本会自动复制本目录路径并打开扩展页。
+  同意后可选择 Microsoft Edge、Google Chrome 或 Mozilla Firefox。
 
-【手动安装步骤（Chrome / Edge 通用）】
+【手动安装步骤（Chrome / Edge）】
   1. 打开 chrome://extensions（Chrome）或 edge://extensions（Edge）
   2. 打开「开发人员模式」开关
   3. 点击「加载解压缩的扩展」，选择本 extension 文件夹
   4. 扩展固定 ID：pofkahaefknkpngnlamncaghpekkdola
+
+【火狐浏览器（Mozilla Firefox）安装】
+  请使用同级的 extension-firefox 文件夹（详见 extension-firefox\火狐安装说明.txt）：
+  1. 在火狐打开 about:debugging#/runtime/this-firefox
+  2. 点击「临时载入附加组件…」，选择 extension-firefox\manifest.json
+  3. 若使用 Firefox Developer Edition / Nightly / ESR，也可在 about:config 关闭
+     xpinstall.signatures.required 后直接拖入 extension-firefox\aistudio-pg-cookie-sync.xpi 永久安装。
 ================================================================

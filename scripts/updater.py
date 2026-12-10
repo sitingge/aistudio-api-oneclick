@@ -541,7 +541,7 @@ def apply_upstream_update(
             try:
                 shutil.copy2(src_file, dst_file)
                 updated_files.append(rel_posix)
-                if rel_posix.startswith("extension/"):
+                if rel_posix.startswith(("extension/", "extension-firefox/")):
                     extension_updated = True
                 if rel_posix in ("pyproject.toml", "requirements.txt"):
                     deps_updated = True

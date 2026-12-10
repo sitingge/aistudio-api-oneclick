@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import asyncio
+import configparser
 import contextlib
 import json
 import os
@@ -30,6 +31,7 @@ if TYPE_CHECKING:
 logger = get_logger("browser.extension")
 
 EXTENSION_ID = "pofkahaefknkpngnlamncaghpekkdola"
+FIREFOX_EXTENSION_ID = "aistudio-pg-cookie-sync@aistudio-api.local"
 PG_URL = "https://aistudio.google.com/prompts/new_chat"
 _PREFS_FILENAME = "launcher_prefs.json"
 _INSTANCES_FILENAME = "browser_instances.json"
@@ -255,6 +257,7 @@ def get_status() -> dict[str, Any]:
             else None
         ),
         "extension_id": EXTENSION_ID,
+        "firefox_extension_id": FIREFOX_EXTENSION_ID,
         "extension_version": _state.get("extension_version"),
         "browser_hint": _state.get("browser_hint"),
         "last_sync_at": _state.get("last_sync_at"),
@@ -849,7 +852,7 @@ async def request_refresh(
             "ok": False,
             "via": "extension_offline",
             "needs_login": False,
-            "error": "未检测到已连接的浏览器扩展，请确认已在 Chrome/Edge 中打开浏览器并启用「AI Studio PG · Cookie 同步」扩展",
+            "error": "未检测到已连接的浏览器扩展，请确认已在 Chrome / Edge / Firefox 中打开浏览器并启用「AI Studio PG · Cookie 同步」扩展",
         }
 
     # 若指定了 instance_id，精准定向到对应浏览器；否则若指定了 account_id，匹配其所属 instance_id；否则广播全部在线实例
@@ -913,7 +916,7 @@ async def request_refresh(
             "ok": False,
             "via": "extension_timeout",
             "needs_login": False,
-            "error": "等待浏览器扩展回传 Cookie 超时（请确认 Chrome/Edge 正在运行且扩展已开启）",
+            "error": "等待浏览器扩展回传 Cookie 超时（请确认 Chrome / Edge / Firefox 正在运行且扩展已开启）",
         }
 
     valid_results = [r for r in results if isinstance(r, dict)]
@@ -966,8 +969,97 @@ def _browser_roots() -> list[tuple[str, str, Path]]:
     ]
 
 
+def _firefox_app_root() -> Path:
+    appdata = os.environ.get("APPDATA", "")
+    return Path(appdata) / "Mozilla" / "Firefox" if appdata else Path()
+
+
+def _iter_firefox_profiles() -> list[tuple[str, Path]]:
+    """解析 Firefox profiles.ini，返回 (profile_name, profile_dir_path) 列表。"""
+    ff_root = _firefox_app_root()
+    if not str(ff_root) or not ff_root.is_dir():
+        return []
+    results: list[tuple[str, Path]] = []
+    seen_paths: set[str] = set()
+    ini_path = ff_root / "profiles.ini"
+    if ini_path.is_file():
+        parser = configparser.RawConfigParser()
+        with contextlib.suppress(Exception):
+            parser.read(ini_path, encoding="utf-8")
+            for section in parser.sections():
+                if not section.lower().startswith("profile"):
+                    continue
+                raw_path = (parser.get(section, "Path", fallback="") or "").strip()
+                if not raw_path:
+                    continue
+                is_rel = (parser.get(section, "IsRelative", fallback="1") or "1").strip()
+                prof_path = (ff_root / raw_path) if is_rel == "1" else Path(raw_path)
+                if not prof_path.is_dir():
+                    continue
+                prof_name = (
+                    parser.get(section, "Name", fallback=prof_path.name) or prof_path.name
+                ).strip()
+                key = str(prof_path.resolve()).lower()
+                if key not in seen_paths:
+                    seen_paths.add(key)
+                    results.append((prof_name, prof_path))
+    profiles_dir = ff_root / "Profiles"
+    if profiles_dir.is_dir():
+        for entry in sorted(profiles_dir.iterdir()):
+            if not entry.is_dir():
+                continue
+            key = str(entry.resolve()).lower()
+            if key not in seen_paths:
+                seen_paths.add(key)
+                results.append((entry.name, entry))
+    return results
+
+
+def _read_firefox_profile_instance_ids(profile_path: Path) -> list[str]:
+    """从 Firefox 配置文件扩展存储中提取该配置用过的 instance_id。"""
+    found: list[str] = []
+    seen: set[str] = set()
+    candidates: list[Path] = []
+    legacy_dir = profile_path / "browser-extension-data" / FIREFOX_EXTENSION_ID
+    if legacy_dir.is_dir():
+        candidates.extend(p for p in legacy_dir.rglob("*") if p.is_file())
+    # 读取 prefs.js 中 extensions.webextensions.uuids 找到本扩展对应的 moz-extension UUID
+    ext_uuid: str | None = None
+    prefs_js = profile_path / "prefs.js"
+    if prefs_js.is_file():
+        with contextlib.suppress(Exception):
+            text = prefs_js.read_text(encoding="utf-8", errors="ignore")
+            m = re.search(
+                r'extensions\.webextensions\.uuids"[^"]*"([^"]+)"',
+                text,
+            )
+            if m:
+                unescaped = m.group(1).replace(r'\"', '"').replace(r"\\", "\\")
+                uuid_map = json.loads(unescaped)
+                if isinstance(uuid_map, dict) and FIREFOX_EXTENSION_ID in uuid_map:
+                    ext_uuid = str(uuid_map[FIREFOX_EXTENSION_ID]).strip()
+    if ext_uuid:
+        storage_dir = profile_path / "storage" / "default" / f"moz-extension+++{ext_uuid}"
+        if storage_dir.is_dir():
+            candidates.extend(
+                p
+                for p in storage_dir.rglob("*")
+                if p.is_file() and p.suffix.lower() in (".sqlite", ".sqlite-wal", ".json", ".js", ".ldb", ".log")
+            )
+    for fp in candidates:
+        try:
+            raw = fp.read_bytes().decode("utf-8", errors="ignore")
+        except Exception:
+            continue
+        for match in _INSTANCE_ID_RE.findall(raw):
+            if match not in seen:
+                seen.add(match)
+                found.append(match)
+    return found
+
+
 def find_real_browser_executable(preferred: str | None = None) -> str | None:
-    """查找本机真实 Chrome / Edge 可执行文件路径（不带自动化标志）。"""
+    """查找本机真实 Chrome / Edge / Firefox 可执行文件路径（不带自动化标志）。"""
     prefs = load_launcher_prefs()
     choice = (preferred or str(prefs.get("browser") or "")).strip().lower()
 
@@ -1005,11 +1097,29 @@ def find_real_browser_executable(preferred: str | None = None) -> str | None:
         / "Application"
         / "chrome.exe",
     ]
-    ordered = (
-        chrome_candidates + edge_candidates
-        if choice == "chrome"
-        else edge_candidates + chrome_candidates
-    )
+    firefox_candidates = [
+        Path(os.environ.get("PROGRAMFILES", r"C:\Program Files"))
+        / "Mozilla Firefox"
+        / "firefox.exe",
+        Path(os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)"))
+        / "Mozilla Firefox"
+        / "firefox.exe",
+        Path(os.environ.get("LOCALAPPDATA", ""))
+        / "Mozilla Firefox"
+        / "firefox.exe",
+        Path(os.environ.get("PROGRAMFILES", r"C:\Program Files"))
+        / "Firefox Developer Edition"
+        / "firefox.exe",
+        Path(os.environ.get("PROGRAMFILES", r"C:\Program Files"))
+        / "Firefox Nightly"
+        / "firefox.exe",
+    ]
+    if choice == "firefox":
+        ordered = firefox_candidates + edge_candidates + chrome_candidates
+    elif choice == "chrome":
+        ordered = chrome_candidates + edge_candidates + firefox_candidates
+    else:
+        ordered = edge_candidates + chrome_candidates + firefox_candidates
     for cand in ordered:
         if str(cand) and cand.is_file():
             return str(cand)
@@ -1050,7 +1160,7 @@ def _read_profile_instance_ids(profile_dir: Path) -> list[str]:
 
 
 def discover_extension_profiles() -> list[dict[str, Any]]:
-    """扫描本机 Edge / Chrome 所有配置文件，识别已安装本扩展的浏览器配置文件。"""
+    """扫描本机 Edge / Chrome / Firefox 所有配置文件，识别已安装本扩展的浏览器配置文件。"""
     prefs = load_launcher_prefs()
     disabled = {str(x) for x in (prefs.get("disabled_profiles") or []) if x}
     aliases = prefs.get("profile_aliases") if isinstance(prefs.get("profile_aliases"), dict) else {}
@@ -1124,6 +1234,57 @@ def discover_extension_profiles() -> list[dict[str, Any]]:
                     "instance_ids": _read_profile_instance_ids(entry),
                 }
             )
+
+    # 扫描 Mozilla Firefox 配置文件（extensions.json 或 extensions/*.xpi）
+    for prof_name, prof_path in _iter_firefox_profiles():
+        has_ext = False
+        ext_enabled = False
+        ext_json = prof_path / "extensions.json"
+        if ext_json.is_file():
+            with contextlib.suppress(Exception):
+                edata = json.loads(ext_json.read_text(encoding="utf-8"))
+                addons = edata.get("addons") if isinstance(edata, dict) else None
+                if isinstance(addons, list):
+                    for addon in addons:
+                        if (
+                            isinstance(addon, dict)
+                            and addon.get("id") == FIREFOX_EXTENSION_ID
+                        ):
+                            has_ext = True
+                            ext_enabled = bool(
+                                addon.get("active", True)
+                                and not addon.get("userDisabled", False)
+                            )
+                            break
+        if not has_ext and (
+            (prof_path / "extensions" / f"{FIREFOX_EXTENSION_ID}.xpi").is_file()
+            or (prof_path / "extensions" / FIREFOX_EXTENSION_ID).is_dir()
+            or (prof_path / "browser-extension-data" / FIREFOX_EXTENSION_ID).is_dir()
+        ):
+            has_ext = True
+            ext_enabled = True
+
+        if not has_ext:
+            continue
+
+        profile_key = f"firefox:{prof_name}"
+        default_display = f"Firefox · {prof_name}"
+        display_name = str(aliases.get(profile_key) or default_display)
+        found.append(
+            {
+                "profile_key": profile_key,
+                "browser": "firefox",
+                "browser_name": "Mozilla Firefox",
+                "profile_dir": prof_name,
+                "profile_name": prof_name,
+                "display_name": display_name,
+                "gaia_email": "",
+                "extension_installed": True,
+                "extension_enabled": ext_enabled,
+                "auto_launch": profile_key not in disabled,
+                "instance_ids": _read_firefox_profile_instance_ids(prof_path),
+            }
+        )
     return found
 
 
@@ -1300,13 +1461,19 @@ def open_pg_in_real_browser(
     preferred_browser: str | None = None,
     profile_dir: str | None = None,
 ) -> dict[str, Any]:
-    """在用户自己的真实 Chrome/Edge（指定配置）中打开 Google PG 页面。"""
+    """在用户自己的真实 Chrome / Edge / Firefox（指定配置）中打开 Google PG 页面。"""
     exe = find_real_browser_executable(preferred_browser)
     try:
         if exe:
+            is_firefox = (preferred_browser or "").strip().lower() == "firefox" or (
+                Path(exe).name.lower() == "firefox.exe"
+            )
             args = [exe]
             if profile_dir:
-                args.append(f"--profile-directory={profile_dir}")
+                if is_firefox:
+                    args.extend(["-P", profile_dir])
+                else:
+                    args.append(f"--profile-directory={profile_dir}")
             args.append(url)
             subprocess.Popen(
                 args,
@@ -1317,7 +1484,7 @@ def open_pg_in_real_browser(
         if hasattr(os, "startfile"):
             os.startfile(url)  # type: ignore[attr-defined]
             return {"ok": True, "browser_exe": "system-default", "url": url}
-        return {"ok": False, "error": "当前系统未找到 Chrome/Edge 可执行文件"}
+        return {"ok": False, "error": "当前系统未找到 Chrome / Edge / Firefox 可执行文件"}
     except Exception as exc:
         return {"ok": False, "error": f"打开真实浏览器失败: {exc}"}
 
@@ -1347,6 +1514,7 @@ def launch_enabled_extension_browsers(url: str = PG_URL) -> dict[str, Any]:
 
 __all__ = [
     "EXTENSION_ID",
+    "FIREFOX_EXTENSION_ID",
     "PG_URL",
     "discover_extension_profiles",
     "find_real_browser_executable",

@@ -278,7 +278,7 @@ usePolling(() => void loadAll(false), 15000)
               </span>
             </div>
             <p class="mt-0.5 text-xs text-slate-500">
-              常规同步与后台续期严格遵循「只更新号池已有账号」；可在多个浏览器或 Edge/Chrome 多配置文件中安装同一扩展，突破单浏览器 10 账号限制。
+              常规同步与后台续期严格遵循「只更新号池已有账号」；可在 Edge / Chrome / Firefox 多配置文件或火狐多容器中安装扩展，突破单浏览器 10 账号限制。
             </p>
           </div>
         </div>
@@ -361,7 +361,7 @@ usePolling(() => void loadAll(false), 15000)
           <Globe class="w-4 h-4 text-brand-600" />
           <h3 class="text-sm font-semibold text-slate-900">已安装扩展的浏览器与配置文件</h3>
           <span class="text-xs text-slate-400">
-            （新建 Edge/Chrome 配置文件并加载同一 extension 目录，即可多开另一组 10 账号）
+            （Edge / Chrome 加载 extension 目录，Firefox 加载 extension-firefox 目录即可多开另一组 10 账号）
           </span>
         </div>
         <Button variant="outline" size="sm" :loading="loading" @click="launchBrowserPg()">
@@ -373,7 +373,7 @@ usePolling(() => void loadAll(false), 15000)
         v-if="!browsersData?.profiles?.length && !browsersData?.instances?.length"
         class="rounded-xl border border-dashed border-slate-200 p-6 text-center text-xs text-slate-400"
       >
-        暂未检测到已加载扩展的 Chrome/Edge 配置文件。请在任意 Chrome/Edge 配置中加载 extension 目录。
+        暂未检测到已加载扩展的 Chrome / Edge / Firefox 配置文件。请在 Chrome/Edge 加载 extension 目录，或在 Firefox 加载 extension-firefox 目录。
       </div>
 
       <div v-else class="grid grid-cols-1 md:grid-cols-2 gap-3">

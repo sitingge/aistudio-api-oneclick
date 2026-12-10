@@ -213,6 +213,7 @@ export interface ExtensionSyncStatus {
   last_seen_at: number | null
   last_seen_age_seconds: number | null
   extension_id: string
+  firefox_extension_id?: string
   extension_version: string | null
   browser_hint: string | null
   last_sync_at: number | null
@@ -224,7 +225,7 @@ export interface ExtensionSyncStatus {
     matched_accounts?: { id: string; name: string; email?: string | null }[]
   } | null
   consent?: 'accepted' | 'declined' | null
-  preferred_browser?: 'chrome' | 'edge' | null
+  preferred_browser?: 'chrome' | 'edge' | 'firefox' | null
   pg_url: string
 }
 

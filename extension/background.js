@@ -13,7 +13,7 @@ const DEFAULT_BASE_URL = 'http://127.0.0.1:8080'
 const ALARM_SYNC = 'aistudio-pg-periodic-sync'
 const ALARM_KEEPALIVE = 'aistudio-pg-bridge-keepalive'
 const DEFAULT_INTERVAL_MINUTES = 30
-const EXTENSION_VERSION = '2.1.1'
+const EXTENSION_VERSION = '2.2.0'
 
 let pollLoopRunning = false
 let changeTimer = null
@@ -22,6 +22,7 @@ let refreshingNow = false
 
 function detectBrowserHint() {
   const ua = (navigator.userAgent || '').toLowerCase()
+  if (ua.includes('firefox/')) return 'firefox'
   if (ua.includes('edg/')) return 'edge'
   if (ua.includes('chrome/')) return 'chrome'
   return 'chromium'
@@ -29,6 +30,7 @@ function detectBrowserHint() {
 
 function defaultBrowserLabel() {
   const hint = detectBrowserHint()
+  if (hint === 'firefox') return 'Mozilla Firefox'
   if (hint === 'edge') return 'Microsoft Edge'
   if (hint === 'chrome') return 'Google Chrome'
   return 'Chromium'
@@ -115,7 +117,7 @@ function hasCoreLoginCookies(items) {
 }
 
 async function collectGooglePgCookies({ allStores = false } = {}) {
-  const storeIds = new Set(['0'])
+  const storeIds = new Set()
   try {
     const stores = await chrome.cookies.getAllCookieStores()
     for (const s of stores || []) {
@@ -123,6 +125,9 @@ async function collectGooglePgCookies({ allStores = false } = {}) {
     }
   } catch (err) {
     console.warn('[pg-cookie-sync] 获取 cookieStore 失败', err)
+  }
+  if (storeIds.size === 0) {
+    storeIds.add(detectBrowserHint() === 'firefox' ? 'firefox-default' : '0')
   }
 
   let preferredStoreIds = [...storeIds]
@@ -668,16 +673,17 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
 })
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  const replyErr = (err) => sendResponse({ ok: false, error: String(err?.message || err || 'unknown error') })
   if (msg?.type === 'push-now') {
-    pushCookiesToGateway('popup-manual').then(sendResponse)
+    pushCookiesToGateway('popup-manual').then(sendResponse, replyErr)
     return true
   }
   if (msg?.type === 'refresh-now') {
-    performSilentPgRefresh({ forceTab: true, reason: 'popup-refresh' }).then(sendResponse)
+    performSilentPgRefresh({ forceTab: true, reason: 'popup-refresh' }).then(sendResponse, replyErr)
     return true
   }
   if (msg?.type === 'import-all') {
-    importAllCookiesToGateway({ reason: 'popup-import-all' }).then(sendResponse)
+    importAllCookiesToGateway({ reason: 'popup-import-all' }).then(sendResponse, replyErr)
     return true
   }
   if (msg?.type === 'status') {
@@ -697,7 +703,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         browser: identity.browserHint,
         version: EXTENSION_VERSION,
       })
-    })
+    }, replyErr)
     return true
   }
   if (msg?.type === 'save-settings') {
@@ -708,7 +714,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       .set({ baseUrl, webPassword, browserLabel })
       .then(() => resolveIntervalAndEnsureAlarm(true))
       .then(() => pushCookiesToGateway('settings-updated'))
-      .then((res) => sendResponse({ ok: true, res }))
+      .then((res) => sendResponse({ ok: true, res }), replyErr)
     return true
   }
   return false

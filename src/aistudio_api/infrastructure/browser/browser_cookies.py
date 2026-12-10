@@ -1,8 +1,10 @@
-"""从本机浏览器 profile 直接读 Google Cookie（Chrome / Edge, Windows DPAPI）。"""
+"""从本机浏览器 profile 直接读 Google Cookie（Chrome / Edge DPAPI 及 Firefox cookies.sqlite）。"""
 
 from __future__ import annotations
 
 import base64
+import configparser
+import contextlib
 import json
 import os
 import shutil
@@ -46,8 +48,51 @@ def _profile_roots() -> list[Path]:
     return [r for r in roots if r.is_dir()]
 
 
+def _firefox_profiles() -> list[tuple[str, Path]]:
+    appdata = os.environ.get("APPDATA", "")
+    if not appdata:
+        return []
+    ff_root = Path(appdata) / "Mozilla" / "Firefox"
+    if not ff_root.is_dir():
+        return []
+    out: list[tuple[str, Path]] = []
+    seen: set[str] = set()
+    ini_path = ff_root / "profiles.ini"
+    if ini_path.is_file():
+        parser = configparser.RawConfigParser()
+        with contextlib.suppress(Exception):
+            parser.read(ini_path, encoding="utf-8")
+            for section in parser.sections():
+                if not section.lower().startswith("profile"):
+                    continue
+                raw_path = (parser.get(section, "Path", fallback="") or "").strip()
+                if not raw_path:
+                    continue
+                is_rel = (parser.get(section, "IsRelative", fallback="1") or "1").strip()
+                prof_path = (ff_root / raw_path) if is_rel == "1" else Path(raw_path)
+                if not prof_path.is_dir():
+                    continue
+                prof_name = (
+                    parser.get(section, "Name", fallback=prof_path.name) or prof_path.name
+                ).strip()
+                key = str(prof_path.resolve()).lower()
+                if key not in seen:
+                    seen.add(key)
+                    out.append((prof_name, prof_path))
+    profiles_dir = ff_root / "Profiles"
+    if profiles_dir.is_dir():
+        for entry in sorted(profiles_dir.iterdir()):
+            if not entry.is_dir():
+                continue
+            key = str(entry.resolve()).lower()
+            if key not in seen:
+                seen.add(key)
+                out.append((entry.name, entry))
+    return out
+
+
 def list_browser_profiles() -> list[dict[str, object]]:
-    """列出本机可用浏览器 profile（含 Cookies 数据库路径）。"""
+    """列出本机可用浏览器 profile（含 Chrome/Edge Cookies 与 Firefox cookies.sqlite 路径）。"""
     rows: list[dict[str, object]] = []
     for root in _profile_roots():
         browser = "chrome" if "Chrome" in root.parts else "edge"
@@ -68,6 +113,17 @@ def list_browser_profiles() -> list[dict[str, object]]:
                         }
                     )
                     break
+    for prof_name, prof_path in _firefox_profiles():
+        candidate = prof_path / "cookies.sqlite"
+        if candidate.is_file():
+            rows.append(
+                {
+                    "browser": "firefox",
+                    "profile": prof_name,
+                    "path": str(candidate),
+                    "size_kb": round(candidate.stat().st_size / 1024, 1),
+                }
+            )
     return rows
 
 
@@ -175,14 +231,61 @@ def _copy_shared(src: Path, dst: Path) -> bool:
         kernel32.CloseHandle(handle)
 
 
+def _read_firefox_google_cookies(db_path: Path) -> dict[str, str]:
+    """从 Firefox cookies.sqlite 读取 Google 登录 Cookie（Firefox Cookie 明文存储，无需 DPAPI 解密）。"""
+    tmpdir = tempfile.mkdtemp(prefix="ff-cookies-")
+    tmp_db = Path(tmpdir) / "cookies.sqlite"
+    try:
+        copied = False
+        if os.name == "nt":
+            copied = _copy_shared(db_path, tmp_db)
+        if not copied:
+            shutil.copy2(db_path, tmp_db)
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(str(db_path) + suffix)
+            if sidecar.is_file():
+                if os.name == "nt":
+                    if not _copy_shared(sidecar, Path(str(tmp_db) + suffix)):
+                        with contextlib.suppress(Exception):
+                            shutil.copy2(sidecar, Path(str(tmp_db) + suffix))
+                else:
+                    with contextlib.suppress(Exception):
+                        shutil.copy2(sidecar, Path(str(tmp_db) + suffix))
+        conn = sqlite3.connect(f"file:{tmp_db}?mode=ro", uri=True)
+        try:
+            rows = conn.execute(
+                "SELECT host, name, value FROM moz_cookies WHERE host LIKE '%google.com'"
+            ).fetchall()
+        finally:
+            conn.close()
+    except Exception as exc:
+        logger.warning("读取 Firefox cookies.sqlite 失败: %s", exc)
+        return {}
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+    result: dict[str, str] = {}
+    for host, name, value in rows:
+        if name not in GOOGLE_COOKIE_NAMES or not value:
+            continue
+        host_str = str(host or "")
+        if name in result and not host_str.startswith("."):
+            result[name] = str(value)
+        else:
+            result.setdefault(name, str(value))
+    return result
+
+
 def read_google_cookies_from_profile(cookies_db: str | Path) -> dict[str, str]:
-    """从浏览器 Cookies 数据库读取指定域名的 Google 登录 Cookie。
+    """从浏览器 Cookies 数据库读取指定域名的 Google 登录 Cookie（兼容 Chrome / Edge / Firefox）。
 
     直接读会被浏览器占用锁住，所以先复制到临时文件再读。
     """
     db_path = Path(cookies_db)
     if not db_path.is_file():
         return {}
+    if db_path.name.lower() == "cookies.sqlite":
+        return _read_firefox_google_cookies(db_path)
     profile_root = db_path.parent.parent.parent
     master_key = _load_master_key(profile_root)
     tmpdir = tempfile.mkdtemp(prefix="cookies-")

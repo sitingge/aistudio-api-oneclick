@@ -40,9 +40,11 @@ $PyExe = Join-Path $Root ".venv\Scripts\python.exe"
 $SetupPs1 = Join-Path $Root "scripts\setup-portable.ps1"
 $UpdaterPy = Join-Path $Root "scripts\updater.py"
 $ExtensionDir = Join-Path $Root "extension"
+$FirefoxExtensionDir = Join-Path $Root "extension-firefox"
 $DataDir = if ($env:AISTUDIO_DATA_DIR) { $env:AISTUDIO_DATA_DIR } else { Join-Path $Root "data" }
 $PrefsPath = Join-Path $DataDir "launcher_prefs.json"
 $ExtensionId = "pofkahaefknkpngnlamncaghpekkdola"
+$FirefoxExtensionId = "aistudio-pg-cookie-sync@aistudio-api.local"
 $PgUrl = "https://aistudio.google.com/prompts/new_chat"
 $PanelUrl = "http://localhost:$Port/"
 $AccountsUrl = "http://localhost:$Port/accounts"
@@ -134,7 +136,7 @@ function Save-Prefs {
 }
 
 function Find-BrowserExe {
-    param([ValidateSet("edge", "chrome")][string]$Browser)
+    param([ValidateSet("edge", "chrome", "firefox")][string]$Browser)
     if ($Browser -eq "edge") {
         $candidates = @(
             "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
@@ -142,6 +144,15 @@ function Find-BrowserExe {
             "$env:LOCALAPPDATA\Microsoft\Edge\Application\msedge.exe"
         )
         $regPath = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\msedge.exe"
+    } elseif ($Browser -eq "firefox") {
+        $candidates = @(
+            "$env:ProgramFiles\Mozilla Firefox\firefox.exe",
+            "${env:ProgramFiles(x86)}\Mozilla Firefox\firefox.exe",
+            "$env:LOCALAPPDATA\Mozilla Firefox\firefox.exe",
+            "$env:ProgramFiles\Firefox Developer Edition\firefox.exe",
+            "$env:ProgramFiles\Firefox Nightly\firefox.exe"
+        )
+        $regPath = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\firefox.exe"
     } else {
         $candidates = @(
             "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
@@ -163,7 +174,24 @@ function Find-BrowserExe {
 }
 
 function Test-ExtensionInProfile {
-    param([ValidateSet("edge", "chrome")][string]$Browser)
+    param([ValidateSet("edge", "chrome", "firefox")][string]$Browser)
+    if ($Browser -eq "firefox") {
+        $ffProfilesRoot = Join-Path $env:APPDATA "Mozilla\Firefox\Profiles"
+        if (-not (Test-Path $ffProfilesRoot)) { return $false }
+        $ffProfiles = Get-ChildItem $ffProfilesRoot -Directory -ErrorAction SilentlyContinue
+        foreach ($prof in $ffProfiles) {
+            if (Test-Path (Join-Path $prof.FullName "extensions\$FirefoxExtensionId.xpi")) { return $true }
+            if (Test-Path (Join-Path $prof.FullName "extensions\$FirefoxExtensionId")) { return $true }
+            $extJson = Join-Path $prof.FullName "extensions.json"
+            if (Test-Path $extJson) {
+                try {
+                    $content = Get-Content $extJson -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+                    if ($content -and $content.Contains($FirefoxExtensionId)) { return $true }
+                } catch {}
+            }
+        }
+        return $false
+    }
     $userRoot = if ($Browser -eq "edge") {
         Join-Path $env:LOCALAPPDATA "Microsoft\Edge\User Data"
     } else {
@@ -194,15 +222,18 @@ function Test-ExtensionInProfile {
 function Select-BrowserInteractive {
     $edgeExe = Find-BrowserExe -Browser "edge"
     $chromeExe = Find-BrowserExe -Browser "chrome"
+    $firefoxExe = Find-BrowserExe -Browser "firefox"
     Write-Host ""
     Write-Host "请选择要使用的您自己的浏览器（用于加载扩展与自动获取 Google PG Cookie）：" -ForegroundColor White
     Write-Host ("  1  Microsoft Edge   {0}" -f $(if ($edgeExe) { "[已检测到]" } else { "[未在默认路径找到]" })) -ForegroundColor $(if ($edgeExe) { "Green" } else { "DarkGray" })
     Write-Host ("  2  Google Chrome    {0}" -f $(if ($chromeExe) { "[已检测到]" } else { "[未在默认路径找到]" })) -ForegroundColor $(if ($chromeExe) { "Green" } else { "DarkGray" })
+    Write-Host ("  3  Mozilla Firefox  {0}" -f $(if ($firefoxExe) { "[已检测到]" } else { "[未在默认路径找到]" })) -ForegroundColor $(if ($firefoxExe) { "Green" } else { "DarkGray" })
     while ($true) {
-        $pick = (Read-Host "请选择浏览器 [1=Edge / 2=Chrome]").Trim()
+        $pick = (Read-Host "请选择浏览器 [1=Edge / 2=Chrome / 3=Firefox]").Trim()
         if ($pick -eq "1") { return "edge" }
         if ($pick -eq "2") { return "chrome" }
-        Write-Tag "!!" "请输入 1 或 2。" Yellow
+        if ($pick -eq "3") { return "firefox" }
+        Write-Tag "!!" "请输入 1、2 或 3。" Yellow
     }
 }
 
@@ -212,7 +243,7 @@ function Show-FirstRunConsent {
     Write-Host ""
     Write-Host "【为什么改为用您自己的浏览器 + 专用扩展】" -ForegroundColor Yellow
     Write-Host "  · 旧版 Playwright/无头浏览器方式极易被 Google 拦截（报“此浏览器或应用可能不安全”）或拿到无效 Cookie。"
-    Write-Host "  · 本方案直接使用您自己常用的 Chrome 或 Edge，并配合项目内置专用扩展："
+    Write-Host "  · 本方案直接使用您自己常用的 Chrome / Edge / Firefox，并配合项目内置专用扩展："
     Write-Host "    「AI Studio PG · Cookie 同步」（ID: $ExtensionId）" -ForegroundColor Cyan
     Write-Host ""
     Write-Host "【权限边界与安全风险告知（请仔细阅读）】" -ForegroundColor Yellow
@@ -422,7 +453,7 @@ function Invoke-CheckAndUpdate {
             Write-Tag "!!" ("以下文件被其他进程占用未能替换，可关闭相关进程后重试: {0}" -f (@($applyRes.failed_files) -join ", ")) Yellow
         }
         if ($applyRes.extension_updated) {
-            Write-Tag "提示" "检测到浏览器扩展文件有更新，请在 Edge/Chrome 扩展页点击「重新加载」使新版扩展生效。" Yellow
+            Write-Tag "提示" "检测到浏览器扩展文件有更新，请在 Edge/Chrome/Firefox 扩展页重新加载新版扩展。" Yellow
         }
         if ($applyRes.deps_updated) {
             Write-Tag "提示" "检测到依赖清单有变化，如启动时报缺包可运行一次 install.bat 补齐依赖。" Yellow
@@ -564,40 +595,69 @@ function Open-UrlInBrowser {
 
 function Install-ExtensionWizard {
     param(
-        [ValidateSet("edge", "chrome")][string]$Browser,
+        [ValidateSet("edge", "chrome", "firefox")][string]$Browser,
         [switch]$ForceGuide
     )
     $st = Get-ExtensionLiveStatus
     $alreadyProfile = Test-ExtensionInProfile -Browser $Browser
+    $activeExtId = if ($Browser -eq "firefox") { $FirefoxExtensionId } else { $ExtensionId }
     if (-not $ForceGuide -and (($st -and $st.connected) -or $alreadyProfile)) {
-        Write-Tag "OK" "已检测到扩展在 $Browser 中就绪 ($ExtensionId)" Green
+        Write-Tag "OK" "已检测到扩展在 $Browser 中就绪 ($activeExtId)" Green
         return $true
     }
 
-    $extPage = if ($Browser -eq "edge") { "edge://extensions" } else { "chrome://extensions" }
-    $browserLabel = if ($Browser -eq "edge") { "Microsoft Edge" } else { "Google Chrome" }
+    if ($Browser -eq "firefox") {
+        $ffManifest = Join-Path $FirefoxExtensionDir "manifest.json"
+        $ffXpi = Join-Path $FirefoxExtensionDir "aistudio-pg-cookie-sync.xpi"
+        Write-Host ""
+        Write-Host "┌──────────────────────────────────────────────────────────────────┐" -ForegroundColor Yellow
+        Write-Host ("│  正在安装浏览器扩展到: {0,-42} │" -f "Mozilla Firefox") -ForegroundColor Yellow
+        Write-Host "└──────────────────────────────────────────────────────────────────┘" -ForegroundColor Yellow
+        Write-Tag ".." "火狐扩展清单: $ffManifest" Cyan
+        Write-Tag ".." "火狐 XPI 安装包: $ffXpi" Cyan
+        try {
+            Set-Clipboard -Value $ffManifest
+            Write-Tag "OK" "已将火狐 manifest.json 路径自动复制到剪贴板！" Green
+        } catch {
+            Write-Tag "!!" "未能写入剪贴板，请手动复制上面的 manifest.json 路径。" Yellow
+        }
 
-    Write-Host ""
-    Write-Host "┌──────────────────────────────────────────────────────────────────┐" -ForegroundColor Yellow
-    Write-Host ("│  正在安装浏览器扩展到: {0,-42} │" -f $browserLabel) -ForegroundColor Yellow
-    Write-Host "└──────────────────────────────────────────────────────────────────┘" -ForegroundColor Yellow
-    Write-Tag ".." "扩展目录: $ExtensionDir" Cyan
-    try {
-        Set-Clipboard -Value $ExtensionDir
-        Write-Tag "OK" "已将扩展目录路径自动复制到剪贴板！" Green
-    } catch {
-        Write-Tag "!!" "未能写入剪贴板，请手动复制上面的扩展目录路径。" Yellow
+        Write-Host ""
+        Write-Host "  【标准版火狐（Firefox Release）3 步加载】" -ForegroundColor White
+        Write-Host "    1. 在火狐地址栏打开：about:debugging#/runtime/this-firefox" -ForegroundColor Cyan
+        Write-Host "    2. 点击【临时载入附加组件…】" -ForegroundColor Cyan
+        Write-Host "    3. 文件框按 Ctrl + V 粘贴已复制的 manifest.json 路径 → 回车确认" -ForegroundColor Cyan
+        Write-Host "  （注：若使用 Firefox Developer Edition / Nightly / ESR，可在 about:config 关闭" -ForegroundColor Gray
+        Write-Host "    xpinstall.signatures.required 后直接把 aistudio-pg-cookie-sync.xpi 拖进 about:addons 永久安装）" -ForegroundColor Gray
+        Write-Host ""
+
+        Open-UrlInBrowser -Url "about:debugging#/runtime/this-firefox" -Browser "firefox" | Out-Null
+    } else {
+        $extPage = if ($Browser -eq "edge") { "edge://extensions" } else { "chrome://extensions" }
+        $browserLabel = if ($Browser -eq "edge") { "Microsoft Edge" } else { "Google Chrome" }
+
+        Write-Host ""
+        Write-Host "┌──────────────────────────────────────────────────────────────────┐" -ForegroundColor Yellow
+        Write-Host ("│  正在安装浏览器扩展到: {0,-42} │" -f $browserLabel) -ForegroundColor Yellow
+        Write-Host "└──────────────────────────────────────────────────────────────────┘" -ForegroundColor Yellow
+        Write-Tag ".." "扩展目录: $ExtensionDir" Cyan
+        try {
+            Set-Clipboard -Value $ExtensionDir
+            Write-Tag "OK" "已将扩展目录路径自动复制到剪贴板！" Green
+        } catch {
+            Write-Tag "!!" "未能写入剪贴板，请手动复制上面的扩展目录路径。" Yellow
+        }
+
+        Write-Host ""
+        Write-Host "  注意：现代 Chrome / Edge (137+) 已禁止命令行强制静默注入本地未上架扩展，" -ForegroundColor Gray
+        Write-Host "  正在为您直接打开浏览器扩展页，仅需 3 步（约 5 秒）完成一次性安装：" -ForegroundColor White
+        Write-Host "    1. 打开扩展页右上角/左下角的【开发人员模式】开关" -ForegroundColor Cyan
+        Write-Host "    2. 点击【加载解压缩的扩展】" -ForegroundColor Cyan
+        Write-Host "    3. 地址栏按 Ctrl + V 粘贴路径 → 回车 → 点【选择文件夹】" -ForegroundColor Cyan
+        Write-Host ""
+
+        Open-UrlInBrowser -Url $extPage -Browser $Browser | Out-Null
     }
-
-    Write-Host ""
-    Write-Host "  注意：现代 Chrome / Edge (137+) 已禁止命令行强制静默注入本地未上架扩展，" -ForegroundColor Gray
-    Write-Host "  正在为您直接打开浏览器扩展页，仅需 3 步（约 5 秒）完成一次性安装：" -ForegroundColor White
-    Write-Host "    1. 打开扩展页右上角/左下角的【开发人员模式】开关" -ForegroundColor Cyan
-    Write-Host "    2. 点击【加载解压缩的扩展】" -ForegroundColor Cyan
-    Write-Host "    3. 地址栏按 Ctrl + V 粘贴路径 → 回车 → 点【选择文件夹】" -ForegroundColor Cyan
-    Write-Host ""
-
-    Open-UrlInBrowser -Url $extPage -Browser $Browser | Out-Null
     Write-Tag ".." "正在等待扩展连接本机网关（最多 90 秒，按任意键可跳过等待）..." Yellow
 
     for ($i = 0; $i -lt 60; $i++) {
@@ -686,7 +746,7 @@ if (-not (Start-GatewayProcess)) {
 }
 
 if ($prefs.consent -eq "accepted") {
-    $chosenBrowser = if ($prefs.browser -in @("edge", "chrome")) { $prefs.browser } else { "edge" }
+    $chosenBrowser = if ($prefs.browser -in @("edge", "chrome", "firefox")) { $prefs.browser } else { "edge" }
     Install-ExtensionWizard -Browser $chosenBrowser | Out-Null
     if (-not $NoBrowser) {
         Invoke-OpenPgAndSync -Browser $chosenBrowser
@@ -711,7 +771,7 @@ while ($true) {
     Write-Host "  1  启动/检查网关并打开 Google PG + Web 控制台"
     Write-Host "  2  立即打开 Google PG 同步 Cookie（仅更新号池已有账号）"
     Write-Host "  3  打开 Web 控制台 ($PanelUrl)"
-    Write-Host "  4  安装 / 重装 / 切换浏览器扩展 (Chrome / Edge)"
+    Write-Host "  4  安装 / 重装 / 切换浏览器扩展 (Chrome / Edge / Firefox)"
     Write-Host "  5  切换使用模式（自动扩展同步 / 手动导入模式）"
     Write-Host "  6  查看当前网关与扩展状态"
     Write-Host "  7  查看后端最近运行日志 (gateway.log)"
