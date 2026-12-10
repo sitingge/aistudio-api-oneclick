@@ -311,8 +311,16 @@ async def lifespan(_app: FastAPI):
     keepalive_task = asyncio.create_task(keepalive_loop())
     silent_task = asyncio.create_task(silent_browser_keepalive_loop())
 
+    from aistudio_api.config import (
+        start_windows_proxy_watcher,
+        stop_windows_proxy_watcher,
+    )
+
+    start_windows_proxy_watcher()
+
     yield
     logger.info("正在关闭服务")
+    stop_windows_proxy_watcher()
     for bg_task in (tier_task, rotate_task, keepalive_task, silent_task):
         if bg_task and not bg_task.done():
             bg_task.cancel()

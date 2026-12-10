@@ -12,7 +12,7 @@ from collections.abc import AsyncGenerator
 
 import httpx
 
-from aistudio_api.config import settings
+from aistudio_api.config import refresh_proxy_on_network_error, settings
 from aistudio_api.domain.errors import TransportError
 from aistudio_api.infrastructure.account.cookie_parser import (
     apply_set_cookies,
@@ -206,7 +206,7 @@ class HTTPStreamTransport:
             pass
         logger.debug("已丢弃连接池: %s", reason)
 
-    async def _get_client(self) -> httpx.AsyncClient:
+    async def _get_client(self, *, force_http1: bool = False) -> tuple[httpx.AsyncClient, bool]:
         effective_proxy = (
             self._explicit_proxy_url
             if self._explicit_proxy_url is not None
@@ -225,8 +225,12 @@ class HTTPStreamTransport:
                 effective_proxy or "直连/TUN",
             )
             await self._drop_client("proxy_changed")
-        if self._client is None or self._client.is_closed:
+        if force_http1 and self._client is not None and not self._client.is_closed:
+            await self._drop_client("fallback_http1")
+        reused = self._client is not None and not self._client.is_closed
+        if not reused:
             self._client_proxy = effective_proxy
+            use_http2 = _http2_enabled() and not force_http1
             self._client = httpx.AsyncClient(
                 timeout=httpx.Timeout(
                     timeout=None,
@@ -236,10 +240,15 @@ class HTTPStreamTransport:
                     pool=20.0,
                 ),
                 proxy=effective_proxy,
-                http2=_http2_enabled(),
-                limits=httpx.Limits(max_keepalive_connections=20, max_connections=50),
+                http2=use_http2,
+                limits=httpx.Limits(
+                    max_keepalive_connections=20,
+                    max_connections=50,
+                    keepalive_expiry=20.0,
+                ),
             )
-        return self._client
+        assert self._client is not None
+        return self._client, reused
 
     async def send_request(
         self,
@@ -278,40 +287,69 @@ class HTTPStreamTransport:
             auth_user,
         )
 
-        client = await self._get_client()
-        try:
-            resp = await client.post(
-                url,
-                headers=clean_headers,
-                content=body.encode("utf-8", errors="replace"),
-            )
-            _sync_response_cookies(
-                resp,
-                auth_file=auth_file,
-                cookies=request_cookies,
-                expected_cookie_id=cookie_id,
-            )
-            elapsed_ms = (time.perf_counter() - t0) * 1000
-            logger.debug(
-                "请求完成: status=%d, 耗时=%.1fms, 响应长度=%d",
-                resp.status_code,
-                elapsed_ms,
-                len(resp.content),
-            )
-            return resp.status_code, resp.content
-        except _CONNECTION_LEVEL_ERRORS as exc:
-            err_detail = (
-                f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
-            )
-            logger.error("HTTP 请求失败(连接层): url=%s, error=%s", url, err_detail)
-            await self._drop_client(err_detail)
-            raise TransportError(f"HTTP request failed: {err_detail}") from exc
-        except Exception as exc:
-            err_detail = (
-                f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
-            )
-            logger.error("HTTP 请求失败: url=%s, error=%s", url, err_detail)
-            raise TransportError(f"HTTP request failed: {err_detail}") from exc
+        force_http1 = False
+        for attempt in range(2):
+            client, reused = await self._get_client(force_http1=force_http1)
+            try:
+                resp = await client.post(
+                    url,
+                    headers=clean_headers,
+                    content=body.encode("utf-8", errors="replace"),
+                )
+                _sync_response_cookies(
+                    resp,
+                    auth_file=auth_file,
+                    cookies=request_cookies,
+                    expected_cookie_id=cookie_id,
+                )
+                elapsed_ms = (time.perf_counter() - t0) * 1000
+                logger.debug(
+                    "请求完成: status=%d, 耗时=%.1fms, 响应长度=%d",
+                    resp.status_code,
+                    elapsed_ms,
+                    len(resp.content),
+                )
+                return resp.status_code, resp.content
+            except _CONNECTION_LEVEL_ERRORS as exc:
+                err_detail = (
+                    f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+                )
+                logger.error("HTTP 请求失败(连接层): url=%s, error=%s", url, err_detail)
+                failed_proxy = (
+                    self._client_proxy if isinstance(self._client_proxy, str) else None
+                )
+                await self._drop_client(err_detail)
+                proxy_changed = False
+                if self._explicit_proxy_url is None:
+                    new_proxy, proxy_changed = refresh_proxy_on_network_error(
+                        failed_proxy=failed_proxy
+                    )
+                    if proxy_changed:
+                        logger.info(
+                            "HTTP 连接异常后检测到代理切换: %s -> %s",
+                            failed_proxy or "直连/TUN",
+                            new_proxy or "直连/TUN",
+                        )
+                is_stale_h2_or_socks = isinstance(
+                    exc, (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError)
+                )
+                if attempt == 0 and (proxy_changed or reused or is_stale_h2_or_socks):
+                    if is_stale_h2_or_socks and failed_proxy and failed_proxy.startswith("socks"):
+                        force_http1 = True
+                    logger.info(
+                        "连接层断连（未收到响应），自动重建连接补发一次: reason=%s, force_http1=%s",
+                        "proxy_changed" if proxy_changed else "stale_connection",
+                        force_http1,
+                    )
+                    continue
+                raise TransportError(f"HTTP request failed: {err_detail}") from exc
+            except Exception as exc:
+                err_detail = (
+                    f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+                )
+                logger.error("HTTP 请求失败: url=%s, error=%s", url, err_detail)
+                raise TransportError(f"HTTP request failed: {err_detail}") from exc
+        raise TransportError("HTTP request failed: retry exhausted")
 
     async def send_streaming_request(
         self,
@@ -344,50 +382,86 @@ class HTTPStreamTransport:
         )
         logger.debug("建立流式请求: url=%s, u/%s", url, auth_user)
 
-        client = await self._get_client()
+        force_http1 = False
+        for attempt in range(2):
+            client, reused = await self._get_client(force_http1=force_http1)
+            resp = None
+            status_emitted = False
+            try:
+                req = client.build_request(
+                    "POST",
+                    url,
+                    headers=clean_headers,
+                    content=body.encode("utf-8", errors="replace"),
+                )
+                resp = await client.send(req, stream=True)
+                _sync_response_cookies(
+                    resp,
+                    auth_file=auth_file,
+                    cookies=request_cookies,
+                    expected_cookie_id=cookie_id,
+                )
+                status_emitted = True
+                yield ("status", resp.status_code)
 
-        resp = None
-        try:
-            req = client.build_request(
-                "POST",
-                url,
-                headers=clean_headers,
-                content=body.encode("utf-8", errors="replace"),
-            )
-            resp = await client.send(req, stream=True)
-            _sync_response_cookies(
-                resp,
-                auth_file=auth_file,
-                cookies=request_cookies,
-                expected_cookie_id=cookie_id,
-            )
-            yield ("status", resp.status_code)
+                if resp.status_code != 200:
+                    err_body = await resp.aread()
+                    yield ("chunk", err_body)
+                    return
 
-            if resp.status_code != 200:
-                err_body = await resp.aread()
-                yield ("chunk", err_body)
+                async for chunk in resp.aiter_bytes():
+                    if chunk:
+                        yield ("chunk", chunk)
                 return
 
-            async for chunk in resp.aiter_bytes():
-                if chunk:
-                    yield ("chunk", chunk)
-
-        except _CONNECTION_LEVEL_ERRORS as exc:
-            err_detail = (
-                f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
-            )
-            logger.warning("流式传输异常(连接层): %s", err_detail)
-            await self._drop_client(err_detail)
-            yield ("error", err_detail)
-        except Exception as exc:
-            err_detail = (
-                f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
-            )
-            logger.warning("流式传输异常: %s", err_detail)
-            yield ("error", err_detail)
-        finally:
-            if resp is not None:
-                try:
-                    await resp.aclose()
-                except Exception:
-                    pass
+            except _CONNECTION_LEVEL_ERRORS as exc:
+                err_detail = (
+                    f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+                )
+                logger.warning("流式传输异常(连接层): %s", err_detail)
+                failed_proxy = (
+                    self._client_proxy if isinstance(self._client_proxy, str) else None
+                )
+                await self._drop_client(err_detail)
+                proxy_changed = False
+                if self._explicit_proxy_url is None:
+                    new_proxy, proxy_changed = refresh_proxy_on_network_error(
+                        failed_proxy=failed_proxy
+                    )
+                    if proxy_changed:
+                        logger.info(
+                            "流式传输异常后检测到代理切换: %s -> %s",
+                            failed_proxy or "直连/TUN",
+                            new_proxy or "直连/TUN",
+                        )
+                is_stale_h2_or_socks = isinstance(
+                    exc, (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError)
+                )
+                if (
+                    not status_emitted
+                    and attempt == 0
+                    and (proxy_changed or reused or is_stale_h2_or_socks)
+                ):
+                    if is_stale_h2_or_socks and failed_proxy and failed_proxy.startswith("socks"):
+                        force_http1 = True
+                    logger.info(
+                        "流式握手阶段连接断连（尚未收到响应头），自动重建连接补发一次: reason=%s, force_http1=%s",
+                        "proxy_changed" if proxy_changed else "stale_connection",
+                        force_http1,
+                    )
+                    continue
+                yield ("error", err_detail)
+                return
+            except Exception as exc:
+                err_detail = (
+                    f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+                )
+                logger.warning("流式传输异常: %s", err_detail)
+                yield ("error", err_detail)
+                return
+            finally:
+                if resp is not None:
+                    try:
+                        await resp.aclose()
+                    except Exception:
+                        pass

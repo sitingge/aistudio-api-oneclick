@@ -4,10 +4,16 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
+import socket
+import sys
 import tempfile
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 
@@ -193,10 +199,8 @@ def _normalize_proxy_url(raw: str | None, *, default_scheme: str = "http") -> st
     return f"{default_scheme}://{text}"
 
 
-def _read_windows_system_proxy_signature() -> tuple[int, str] | None:
+def _read_windows_system_proxy_signature() -> tuple[int, str, str] | None:
     """轻量读取 Windows 注册表系统代理原始状态（仅读内存注册表，不做任何端口扫描）。"""
-    import sys
-
     if sys.platform != "win32":
         return None
     try:
@@ -206,31 +210,113 @@ def _read_windows_system_proxy_signature() -> tuple[int, str] | None:
             winreg.HKEY_CURRENT_USER,
             r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
         ) as key:
-            enabled_raw, _ = winreg.QueryValueEx(key, "ProxyEnable")
-            enabled = 1 if int(enabled_raw or 0) == 1 else 0
+            try:
+                enabled_raw, _ = winreg.QueryValueEx(key, "ProxyEnable")
+                enabled = 1 if int(enabled_raw or 0) == 1 else 0
+            except OSError:
+                enabled = 0
             try:
                 server_raw, _ = winreg.QueryValueEx(key, "ProxyServer")
                 server = str(server_raw or "").strip()
             except OSError:
                 server = ""
-            return (enabled, server)
+            try:
+                pac_raw, _ = winreg.QueryValueEx(key, "AutoConfigURL")
+                pac_url = str(pac_raw or "").strip()
+            except OSError:
+                pac_url = ""
+            return (enabled, server, pac_url)
     except Exception:
         return None
 
 
+_COMMON_LOCAL_PROXY_PORTS: tuple[int, ...] = (
+    7897,
+    7890,
+    7891,
+    10808,
+    10809,
+    10810,
+    1080,
+    1081,
+    2080,
+    2081,
+    17890,
+    20171,
+    33210,
+    4780,
+    8889,
+    9910,
+)
+
+_PAC_PROXY_RE = re.compile(
+    r"\b(HTTPS?|SOCKS5?|PROXY)\s+([0-9A-Za-z.\-\[\]:]+:\d{2,5})",
+    re.IGNORECASE,
+)
+
+
+def _is_local_proxy_reachable(proxy_url: str | None, *, timeout: float = 0.08) -> bool:
+    """检查本地环回代理端口当前是否处于监听状态；远端代理默认视为可达。"""
+    if not proxy_url:
+        return False
+    try:
+        parsed = urlparse(proxy_url)
+        host = (parsed.hostname or "").strip().lower()
+        port = parsed.port
+        if not host or not port:
+            return False
+        if host not in ("127.0.0.1", "localhost", "::1"):
+            return True
+        target_host = "127.0.0.1" if host == "localhost" else host
+        family = socket.AF_INET6 if ":" in target_host else socket.AF_INET
+        with socket.socket(family, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            return s.connect_ex((target_host, port)) == 0
+    except Exception:
+        return False
+
+
+def _extract_proxy_from_pac(pac_url: str) -> str | None:
+    """兼容 PAC / AutoConfigURL 模式：快速解析本地 PAC 脚本中的代理端口。"""
+    url = (pac_url or "").strip()
+    if not url:
+        return None
+    try:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").strip().lower()
+        if host in ("127.0.0.1", "localhost", "::1"):
+            import urllib.request
+
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(url, timeout=0.6) as resp:
+                body = resp.read(65536).decode("utf-8", errors="ignore")
+            for match in _PAC_PROXY_RE.finditer(body):
+                kind = match.group(1).upper()
+                addr = match.group(2).strip()
+                scheme = "socks5" if kind.startswith("SOCKS") else "http"
+                cand = _normalize_proxy_url(addr, default_scheme=scheme)
+                if cand and _is_local_proxy_reachable(cand):
+                    return cand
+    except Exception:
+        pass
+    return None
+
+
 def _discover_windows_system_proxy() -> str | None:
-    """读取 Windows 系统代理设置（支持 Clash / Clash Verge / v2rayN 等任意端口，无需开 TUN）。"""
+    """读取 Windows 系统代理设置（支持 Clash / Clash Verge / v2rayN 等任意端口及 PAC，无需开 TUN）。"""
     sig = _read_windows_system_proxy_signature()
     if sig is not None:
-        enabled, server = sig
+        enabled, server, pac_url = sig
         if enabled == 1 and server:
             normalized = _normalize_proxy_url(server)
             if normalized:
                 return normalized
+        if pac_url:
+            pac_proxy = _extract_proxy_from_pac(pac_url)
+            if pac_proxy:
+                return pac_proxy
         return None
     try:
-        import sys
-
         if sys.platform != "win32":
             return None
         import urllib.request
@@ -249,16 +335,18 @@ def _discover_windows_system_proxy() -> str | None:
     return None
 
 
-def _probe_common_local_proxy_ports() -> str | None:
-    """仅在首次启动且未配置环境变量/系统代理时探测一次常见本地代理端口，平时绝不重复扫描。"""
-    import socket
-
-    for port in (7890, 7897, 10808, 10809):
+def _probe_common_local_proxy_ports(*, exclude: str | None = None) -> str | None:
+    """按需探测常见本地代理端口（仅在首次初始化、代理切换触发或网络故障自愈时调用，平时绝不扫描）。"""
+    exclude_norm = (exclude or "").strip().lower()
+    for port in _COMMON_LOCAL_PROXY_PORTS:
+        cand = f"http://127.0.0.1:{port}"
+        if exclude_norm and cand.lower() == exclude_norm:
+            continue
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                 s.settimeout(0.05)
                 if s.connect_ex(("127.0.0.1", port)) == 0:
-                    return f"http://127.0.0.1:{port}"
+                    return cand
         except Exception:
             pass
     return None
@@ -301,39 +389,283 @@ def discover_proxy_url(*, allow_port_probe: bool = True) -> str | None:
     return None
 
 
+_PROXY_STATE_LOCK = threading.RLock()
 _PROXY_STATE_INITIALIZED: bool = False
 _PROXY_STATE_SIGNATURE: tuple[object, ...] | None = None
 _PROXY_STATE_VALUE: str | None = None
+_LAST_ERROR_PROBE_TS: float = 0.0
 
 
-def get_current_proxy_url(*, force_refresh: bool = False) -> str | None:
-    """事件式感知代理变化：平时不扫描端口；仅当环境变量或 Windows 系统代理值真正发生变化时才更新。"""
+def _resolve_proxy_from_signatures(
+    env_sig: tuple[str | None, str | None],
+    win_sig: tuple[int, str, str] | None,
+    *,
+    allow_probe: bool,
+    verify_local: bool = False,
+    exclude_port: str | None = None,
+) -> str | None:
+    if env_sig[0] in ("explicit", "env"):
+        return _normalize_proxy_url(env_sig[1])
+
+    if win_sig is not None:
+        enabled, server, pac_url = win_sig
+        value: str | None = None
+        if enabled == 1 and server:
+            cand = _normalize_proxy_url(server)
+            if cand and (not verify_local or _is_local_proxy_reachable(cand)):
+                value = cand
+        if value is None and pac_url:
+            value = _extract_proxy_from_pac(pac_url)
+            if value is None and allow_probe:
+                value = _probe_common_local_proxy_ports(exclude=exclude_port)
+        if value is None and allow_probe:
+            value = _probe_common_local_proxy_ports(exclude=exclude_port)
+        return value
+
+    return discover_proxy_url(allow_port_probe=allow_probe)
+
+
+def get_current_proxy_url(
+    *, force_refresh: bool = False, probe_ports: bool = False
+) -> str | None:
+    """事件式感知代理变化：平时不扫描端口；仅当环境变量或 Windows 系统代理值变化或显式刷新时才更新。"""
     global _PROXY_STATE_INITIALIZED, _PROXY_STATE_SIGNATURE, _PROXY_STATE_VALUE
 
-    env_sig = _read_env_proxy_signature()
-    win_sig = _read_windows_system_proxy_signature()
-    current_sig: tuple[object, ...] = (env_sig, win_sig)
+    with _PROXY_STATE_LOCK:
+        env_sig = _read_env_proxy_signature()
+        win_sig = _read_windows_system_proxy_signature()
+        current_sig: tuple[object, ...] = (env_sig, win_sig)
 
-    if _PROXY_STATE_INITIALIZED and not force_refresh and current_sig == _PROXY_STATE_SIGNATURE:
-        return _PROXY_STATE_VALUE
+        if (
+            _PROXY_STATE_INITIALIZED
+            and not force_refresh
+            and not probe_ports
+            and current_sig == _PROXY_STATE_SIGNATURE
+        ):
+            return _PROXY_STATE_VALUE
 
-    # 仅在首次初始化（或显式 force_refresh）时允许兜底探测本地端口；
-    # 后续运行期间系统代理切换直接按注册表/环境变量值生效，绝不扫描端口。
-    allow_probe = (not _PROXY_STATE_INITIALIZED) or force_refresh
-    if env_sig[0] in ("explicit", "env"):
-        value = _normalize_proxy_url(env_sig[1])
-    elif win_sig is not None:
-        enabled, server = win_sig
-        value = _normalize_proxy_url(server) if (enabled == 1 and server) else None
-        if value is None and allow_probe and enabled == 0:
-            value = _probe_common_local_proxy_ports()
-    else:
-        value = discover_proxy_url(allow_port_probe=allow_probe)
+        sig_changed = _PROXY_STATE_INITIALIZED and current_sig != _PROXY_STATE_SIGNATURE
+        # 仅在首次初始化、显式 probe_ports、或系统代理开启/PAC 变更后校验端口不可达时才探测本地端口；
+        # 若用户显式把系统代理从开启关成关闭（例如切去 TUN），直接切回 None（直连/TUN）而不强行扫描。
+        allow_probe = (not _PROXY_STATE_INITIALIZED) or probe_ports
+        verify_local = force_refresh or sig_changed or probe_ports
+        if sig_changed and win_sig is not None and (win_sig[0] == 1 or bool(win_sig[2])):
+            allow_probe = True
 
-    _PROXY_STATE_INITIALIZED = True
-    _PROXY_STATE_SIGNATURE = current_sig
-    _PROXY_STATE_VALUE = value
-    return value
+        value = _resolve_proxy_from_signatures(
+            env_sig,
+            win_sig,
+            allow_probe=allow_probe,
+            verify_local=verify_local,
+        )
+
+        _PROXY_STATE_INITIALIZED = True
+        _PROXY_STATE_SIGNATURE = current_sig
+        _PROXY_STATE_VALUE = value
+        return value
+
+
+def refresh_proxy_on_network_error(
+    *, failed_proxy: str | None = None, min_interval: float = 2.0
+) -> tuple[str | None, bool]:
+    """仅在网络/WAA 实际发生断连或超时错误时触发一次代理与端口自动检测（平时零扫描）。
+
+    返回 ``(new_proxy_url, changed)``。典型场景：用户运行途中关闭 TUN 切到系统代理，
+    或切换代理软件导致端口变更，当前连接报错后自动探测新端口并热切。
+    """
+    global _PROXY_STATE_INITIALIZED, _PROXY_STATE_SIGNATURE, _PROXY_STATE_VALUE, _LAST_ERROR_PROBE_TS
+
+    with _PROXY_STATE_LOCK:
+        now = time.monotonic()
+        old_value = _PROXY_STATE_VALUE if _PROXY_STATE_INITIALIZED else failed_proxy
+        env_sig = _read_env_proxy_signature()
+        win_sig = _read_windows_system_proxy_signature()
+        current_sig: tuple[object, ...] = (env_sig, win_sig)
+        sig_changed = (
+            not _PROXY_STATE_INITIALIZED or current_sig != _PROXY_STATE_SIGNATURE
+        )
+
+        # 若注册表签名没变且刚探测过，直接返回当前值，避免并发请求重复探测
+        if not sig_changed and (now - _LAST_ERROR_PROBE_TS) < min_interval:
+            return (_PROXY_STATE_VALUE, False)
+
+        _LAST_ERROR_PROBE_TS = now
+
+        # 若旧本地代理端口已经不通，探测时跳过该死端口
+        exclude_dead: str | None = None
+        if failed_proxy and not _is_local_proxy_reachable(failed_proxy):
+            exclude_dead = failed_proxy
+
+        new_value = _resolve_proxy_from_signatures(
+            env_sig,
+            win_sig,
+            allow_probe=True,
+            verify_local=True,
+            exclude_port=exclude_dead,
+        )
+        _PROXY_STATE_INITIALIZED = True
+        _PROXY_STATE_SIGNATURE = current_sig
+        _PROXY_STATE_VALUE = new_value
+        changed = new_value != old_value
+        return (new_value, changed)
+
+
+_WATCHER_LOCK = threading.Lock()
+_WATCHER_THREAD: threading.Thread | None = None
+_WATCHER_STOP_EVENT: int | None = None
+
+
+def _bind_win32_proxy_watcher_apis():
+    """显式声明 64 位安全的 Win32 ctypes 函数签名，避免句柄截断。"""
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    kernel32.CreateEventW.argtypes = [
+        wintypes.LPVOID,
+        wintypes.BOOL,
+        wintypes.BOOL,
+        wintypes.LPCWSTR,
+    ]
+    kernel32.CreateEventW.restype = wintypes.HANDLE
+
+    kernel32.SetEvent.argtypes = [wintypes.HANDLE]
+    kernel32.SetEvent.restype = wintypes.BOOL
+
+    kernel32.ResetEvent.argtypes = [wintypes.HANDLE]
+    kernel32.ResetEvent.restype = wintypes.BOOL
+
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+
+    kernel32.WaitForMultipleObjects.argtypes = [
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.HANDLE),
+        wintypes.BOOL,
+        wintypes.DWORD,
+    ]
+    kernel32.WaitForMultipleObjects.restype = wintypes.DWORD
+
+    advapi32.RegNotifyChangeKeyValue.argtypes = [
+        wintypes.HKEY,
+        wintypes.BOOL,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+        wintypes.BOOL,
+    ]
+    advapi32.RegNotifyChangeKeyValue.restype = wintypes.LONG
+    return advapi32, kernel32
+
+
+def start_windows_proxy_watcher() -> bool:
+    """启动零轮询的 Windows 系统代理注册表事件监听线程（内核等待，平时 0 扫描 0 CPU）。"""
+    global _WATCHER_THREAD, _WATCHER_STOP_EVENT
+
+    if sys.platform != "win32":
+        return False
+
+    with _WATCHER_LOCK:
+        if _WATCHER_THREAD is not None and _WATCHER_THREAD.is_alive():
+            return True
+
+        try:
+            _, kernel32 = _bind_win32_proxy_watcher_apis()
+            stop_event = int(kernel32.CreateEventW(None, True, False, None) or 0)
+            if not stop_event:
+                return False
+            _WATCHER_STOP_EVENT = stop_event
+        except Exception:
+            return False
+
+        def _watch_loop() -> None:
+            import logging
+            import winreg
+            from ctypes import wintypes
+
+            log = logging.getLogger("aistudio_api.proxy_watcher")
+            advapi32, k32 = _bind_win32_proxy_watcher_apis()
+            reg_notify_change_last_set = 0x00000004
+            wait_object_0 = 0x00000000
+            wait_object_1 = 0x00000001
+            infinite = 0xFFFFFFFF
+
+            notify_event = int(k32.CreateEventW(None, True, False, None) or 0)
+            if not notify_event:
+                return
+            try:
+                with winreg.OpenKey(
+                    winreg.HKEY_CURRENT_USER,
+                    r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+                    0,
+                    winreg.KEY_NOTIFY | winreg.KEY_READ,
+                ) as key:
+                    hkey = int(key.handle)
+                    handles = (wintypes.HANDLE * 2)(stop_event, notify_event)
+                    while True:
+                        k32.ResetEvent(notify_event)
+                        rc = advapi32.RegNotifyChangeKeyValue(
+                            hkey,
+                            False,
+                            reg_notify_change_last_set,
+                            notify_event,
+                            True,
+                        )
+                        if rc != 0:
+                            break
+                        res = k32.WaitForMultipleObjects(2, handles, False, infinite)
+                        if res == wait_object_0 or res != wait_object_1:
+                            break
+                        # 注册表发生写入：轻微防抖 150ms 等待代理软件把 ProxyEnable 与 ProxyServer 都写完
+                        if k32.WaitForSingleObject(stop_event, 150) == wait_object_0:
+                            break
+                        prev_proxy = _PROXY_STATE_VALUE
+                        new_proxy = get_current_proxy_url(force_refresh=True)
+                        if new_proxy != prev_proxy:
+                            log.info(
+                                "监听到 Windows 系统代理切换，已自动检测端口: %s -> %s",
+                                prev_proxy or "直连/TUN",
+                                new_proxy or "直连/TUN",
+                            )
+            except Exception as exc:
+                log.debug("Windows 系统代理监听结束: %s", exc)
+            finally:
+                k32.CloseHandle(notify_event)
+
+        thread = threading.Thread(
+            target=_watch_loop,
+            name="win-proxy-watcher",
+            daemon=True,
+        )
+        _WATCHER_THREAD = thread
+        thread.start()
+        return True
+
+
+def stop_windows_proxy_watcher() -> None:
+    """优雅停止 Windows 系统代理事件监听线程。"""
+    global _WATCHER_THREAD, _WATCHER_STOP_EVENT
+
+    if sys.platform != "win32":
+        return
+    with _WATCHER_LOCK:
+        stop_event = _WATCHER_STOP_EVENT
+        thread = _WATCHER_THREAD
+        _WATCHER_STOP_EVENT = None
+        _WATCHER_THREAD = None
+    if stop_event:
+        try:
+            _, kernel32 = _bind_win32_proxy_watcher_apis()
+            kernel32.SetEvent(stop_event)
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=1.5)
+            kernel32.CloseHandle(stop_event)
+        except Exception:
+            pass
 
 
 def resolve_timezone() -> str:

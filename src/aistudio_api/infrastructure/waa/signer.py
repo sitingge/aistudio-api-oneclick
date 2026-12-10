@@ -7,7 +7,7 @@ import hashlib
 import time
 from typing import Any
 
-from aistudio_api.config import settings
+from aistudio_api.config import refresh_proxy_on_network_error, settings
 from aistudio_api.domain.errors import (
     AccountRestrictedError,
     AistudioError,
@@ -66,6 +66,30 @@ def extract_content_digest(contents: list[AistudioContent]) -> tuple[str, str]:
     return prompt, content_hash
 
 
+_WAA_NETWORK_ERROR_HINTS: tuple[str, ...] = (
+    "unexpected eof",
+    "eof",
+    "connection refused",
+    "connection reset",
+    "context deadline exceeded",
+    "i/o timeout",
+    "proxyconnect",
+    "wsarecv",
+    "wsasend",
+    "no such host",
+    "tls handshake",
+    "broken pipe",
+    "forcibly closed",
+    "connectex",
+    "dial tcp",
+)
+
+
+def _is_waa_network_error(err_msg: str) -> bool:
+    low = (err_msg or "").lower()
+    return any(hint in low for hint in _WAA_NETWORK_ERROR_HINTS)
+
+
 class LocalIpcProofSigner:
     """Signs requests via the local SpiderMonkey 152 waa-signer stdio IPC child."""
 
@@ -110,8 +134,6 @@ class LocalIpcProofSigner:
             "model": normalized_model,
             "prompt": prompt,
         }
-        if settings.proxy_url:
-            payload["proxy"] = settings.proxy_url
         if wire_contents is not None:
             payload["wireContents"] = wire_contents
         if force_recreate:
@@ -121,6 +143,11 @@ class LocalIpcProofSigner:
         last_error: Exception | None = None
 
         for attempt in range(1, max_attempts + 1):
+            current_proxy = settings.proxy_url
+            if current_proxy:
+                payload["proxy"] = current_proxy
+            else:
+                payload.pop("proxy", None)
             try:
                 t0 = time.perf_counter()
                 data = await self._process.request(
@@ -142,6 +169,19 @@ class LocalIpcProofSigner:
                         raise AccountRestrictedError(
                             f"AI Studio 账号服务受限: {err_msg}"
                         )
+                    if attempt < max_attempts and _is_waa_network_error(err_msg):
+                        new_proxy, changed = refresh_proxy_on_network_error(
+                            failed_proxy=current_proxy
+                        )
+                        if changed:
+                            logger.warning(
+                                "WAA 签名网络异常，检测到代理切换 (%s -> %s)，自动切换代理并重试: %s",
+                                current_proxy or "直连/TUN",
+                                new_proxy or "直连/TUN",
+                                err_msg,
+                            )
+                            payload["forceRecreate"] = True
+                            continue
                     raise TransportError(f"Local proof minting failed: {err_msg}")
 
                 proof = str(data["proof"])

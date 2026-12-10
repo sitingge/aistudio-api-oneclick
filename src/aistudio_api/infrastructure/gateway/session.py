@@ -64,7 +64,7 @@ class GatewaySession:
         self._active_context: SessionContext | None = None
         self._signing_locks: dict[str, asyncio.Lock] = {}
         self._context_signer_headers: dict[str, dict[str, str]] = {}
-        self._transport = HTTPStreamTransport(proxy_url=settings.proxy_url)
+        self._transport = HTTPStreamTransport()
         self._signer = WaaSigner()
 
     @property
