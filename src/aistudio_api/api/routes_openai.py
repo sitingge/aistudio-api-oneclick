@@ -334,6 +334,7 @@ def _build_stream_response(
                 status=status,
                 message=str(stream_failure),
                 code="timeout_error" if isinstance(stream_failure, TimeoutError) else "stream_error",
+                model=requested_model,
                 exc=stream_failure,
                 source="openai_stream",
             )
@@ -398,6 +399,7 @@ def _build_stream_response(
                 status=status,
                 message=str(stream_failure),
                 code="timeout_error" if isinstance(stream_failure, TimeoutError) else "stream_error",
+                model=requested_model,
                 exc=stream_failure,
                 source="openai_stream",
             )
@@ -562,6 +564,7 @@ async def _fake_stream_response(
                     status=status,
                     message=str(err_dict.get("message") or exc),
                     code=str(err_dict.get("type") or "api_error"),
+                    model=requested_model,
                     exc=exc,
                     upstream_body=str(exc),
                     source="openai_fake_stream",

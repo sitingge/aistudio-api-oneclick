@@ -1294,6 +1294,25 @@ def _downgrade_extra_high_if_unsupported(
     return None
 
 
+def _drop_max_output_tokens_if_unsupported(
+    req: GeminiGenerateContentRequest, exc: Exception
+) -> GeminiGenerateContentRequest | None:
+    """若上游返回 400 提示当前模型不支持 max_output_tokens，则自动去掉该参数重试一次。"""
+    if not isinstance(exc, RequestError):
+        return None
+    msg = str(exc).lower()
+    if (
+        ("max_output_tokens" not in msg and "maxoutputtokens" not in msg)
+        or "not supported" not in msg
+    ):
+        return None
+    gen_cfg = getattr(req, "generationConfig", None)
+    if gen_cfg is None or getattr(gen_cfg, "maxOutputTokens", None) is None:
+        return None
+    next_cfg = gen_cfg.model_copy(update={"maxOutputTokens": None})
+    return req.model_copy(update={"generationConfig": next_cfg})
+
+
 async def _do_generate_content(
     model_path: str,
     req: GeminiGenerateContentRequest,
@@ -1449,6 +1468,15 @@ async def _do_generate_content(
                 )
                 req = downgraded
                 activity_log.update_current_thinking("high")
+                auth_manager.current_prepared = None
+                continue
+            stripped_max = _drop_max_output_tokens_if_unsupported(req, exc)
+            if stripped_max is not None:
+                logger.info(
+                    "模型 %s 上游不支持 max_output_tokens，已自动移除该参数重试",
+                    model_path,
+                )
+                req = stripped_max
                 auth_manager.current_prepared = None
                 continue
             if isinstance(exc, AuthError) and not isinstance(
@@ -2169,6 +2197,17 @@ def _build_gemini_streaming_response(
                         )
                         active_req = downgraded
                         activity_log.update_current_thinking("high")
+                        auth_manager.current_prepared = None
+                        continue
+                    stripped_max = _drop_max_output_tokens_if_unsupported(
+                        active_req, exc
+                    )
+                    if stripped_max is not None and not has_yielded_data:
+                        logger.info(
+                            "流式请求模型 %s 上游不支持 max_output_tokens，已自动移除该参数重试",
+                            model_path,
+                        )
+                        active_req = stripped_max
                         auth_manager.current_prepared = None
                         continue
                     if (

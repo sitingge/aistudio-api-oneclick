@@ -714,6 +714,18 @@ def apply_upstream_update(
         entries = list(tmp_path.iterdir())
         extract_root = entries[0] if len(entries) == 1 and entries[0].is_dir() else tmp_path
 
+        # 若更新包包含新版前端编译产物，清理本地旧版带旧哈希/无哈希的残留静态资源
+        new_static_assets_dir = extract_root / "src" / "aistudio_api" / "static" / "assets"
+        dst_static_assets_dir = root / "src" / "aistudio_api" / "static" / "assets"
+        if new_static_assets_dir.is_dir() and dst_static_assets_dir.is_dir():
+            new_asset_names = {
+                p.name for p in new_static_assets_dir.iterdir() if p.is_file()
+            }
+            for old_asset in dst_static_assets_dir.iterdir():
+                if old_asset.is_file() and old_asset.name not in new_asset_names:
+                    with contextlib.suppress(OSError):
+                        old_asset.unlink()
+
         for src_file in extract_root.rglob("*"):
             if not src_file.is_file():
                 continue

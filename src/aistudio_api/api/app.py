@@ -761,15 +761,32 @@ async def logging_and_dump_middleware(request, call_next):
     return response
 
 
+class _RevalidatingStaticFiles(StaticFiles):
+    """强制静态资源协商缓存，避免升级前端后浏览器仍使用旧版磁盘缓存 JS/CSS。"""
+
+    async def get_response(self, path: str, scope):
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache, must-revalidate"
+        return response
+
+
 # 挂载前端静态资源与 SPA 路由支持
 static_dir = Path(__file__).resolve().parents[1] / "static"
 index_html_path = static_dir / "index.html"
 
 if static_dir.is_dir():
-    app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
+    app.mount(
+        "/static",
+        _RevalidatingStaticFiles(directory=str(static_dir)),
+        name="static",
+    )
     assets_dir = static_dir / "assets"
     if assets_dir.is_dir():
-        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+        app.mount(
+            "/assets",
+            _RevalidatingStaticFiles(directory=str(assets_dir)),
+            name="assets",
+        )
 
 
 @app.get("/auth/check")

@@ -1172,12 +1172,31 @@ def normalize_gemini_request(
             and "thinking_config" in generation_config_overrides
         ):
             generation_config_overrides["thinking_config"] = None
+    forbids_max_tokens = (
+        model_defaults.is_image_model
+        or is_tts_model
+        or any(
+            token in model.lower()
+            for token in ("veo", "lyria", "omni", "video", "image", "imagen", "nano-banana")
+        )
+        or (
+            generation_config_overrides is not None
+            and generation_config_overrides.get("response_modalities") == [3]
+        )
+    )
     if generation_config_overrides is not None and generation_config_overrides.get(
         "response_modalities"
     ) == [3]:
         # 纯语音生成时，上游 AI Studio 严格禁止携带 thinking_config 与通用 max_output_tokens
         generation_config_overrides["thinking_config"] = None
         generation_config_overrides["max_tokens"] = None
+    if forbids_max_tokens and generation_config_overrides is not None:
+        generation_config_overrides["max_tokens"] = None
+    effective_max_tokens = (
+        None
+        if forbids_max_tokens
+        else (generation_config.maxOutputTokens if generation_config else None)
+    )
     return NormalizedGeminiRequest(
         model=model,
         contents=contents,
@@ -1193,6 +1212,6 @@ def normalize_gemini_request(
         temperature=generation_config.temperature if generation_config else None,
         top_p=generation_config.topP if generation_config else None,
         top_k=generation_config.topK if generation_config else None,
-        max_tokens=generation_config.maxOutputTokens if generation_config else None,
+        max_tokens=effective_max_tokens,
         generation_config_overrides=generation_config_overrides or None,
     )
