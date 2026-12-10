@@ -199,3 +199,71 @@ feat(browser): add Mozilla Firefox support&lt;/pre&gt;</content>
     assert len(res["commits"]) == 1
     assert "add Mozilla Firefox support" in res["commits"][0]["message"]
 
+
+def test_git_clone_uses_update_state_after_zip_apply(tmp_path: Path) -> None:
+    """用户目录存在 .git 时，通过菜单 10 ZIP 更新后必须以 update_state.json 为准，不再误报有更新。"""
+    updater = _load_updater_module()
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "app.py").write_text("old", encoding="utf-8")
+
+    archive = _make_archive_zip({"src/app.py": "new"})
+    remote_latest = {
+        "commit_sha": "fea789f111111111111111111111111111111111",
+        "short_sha": "fea789f",
+        "date_iso": "2026-12-10T16:28:00Z",
+        "date_local": "2026-12-11 00:28:00",
+        "message": "chore: sync dist oneclick build",
+    }
+
+    applied = updater.apply_upstream_update(
+        tmp_path,
+        repo="sitingge/aistudio-api-oneclick",
+        branch="save",
+        archive_bytes=archive,
+        remote_override=remote_latest,
+    )
+    assert applied["ok"] is True
+
+    # 模拟旧 .git HEAD 停在更早的提交 ddf8524
+    def fake_git_output(cmd, **kwargs):
+        if "rev-parse" in cmd:
+            return "ddf8524000000000000000000000000000000000\n"
+        if "show" in cmd:
+            return "2026-12-08T14:47:00+00:00\n"
+        return ""
+
+    commits_payload = [
+        {
+            "sha": "fea789f111111111111111111111111111111111",
+            "commit": {
+                "message": "chore: sync dist oneclick build",
+                "committer": {"date": "2026-12-10T16:28:00Z"},
+            },
+        },
+        {
+            "sha": "ddf8524000000000000000000000000000000000",
+            "commit": {
+                "message": "old git head",
+                "committer": {"date": "2026-12-08T14:47:00Z"},
+            },
+        },
+    ]
+
+    with (
+        patch.object(updater.subprocess, "check_output", side_effect=fake_git_output),
+        patch.object(updater, "_http_get_json", return_value=commits_payload),
+    ):
+        res = updater.check_upstream_update(
+            tmp_path,
+            repo="sitingge/aistudio-api-oneclick",
+            branch="save",
+            include_files=False,
+        )
+
+    assert res["ok"] is True
+    assert res["has_update"] is False
+    assert res["local"]["short_sha"] == "fea789f"
+    assert res["local"]["source"] == "update_state"
+
+

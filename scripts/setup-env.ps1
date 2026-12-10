@@ -170,6 +170,16 @@ if (Test-Path "$ProjectRoot\.venv") {
     if (-not $venvHealthy) {
         Write-Warn "检测到现有 .venv 损坏或 Python 版本不兼容（需 3.11~3.13），正在清理重建..."
         Remove-Item "$ProjectRoot\.venv" -Recurse -Force
+    } else {
+        $sitePkg = "$ProjectRoot\.venv\Lib\site-packages"
+        if (Test-Path $sitePkg) {
+            Get-ChildItem $sitePkg -Directory -Filter "*.dist-info" -ErrorAction SilentlyContinue | ForEach-Object {
+                if (-not (Test-Path (Join-Path $_.FullName "RECORD")) -or -not (Test-Path (Join-Path $_.FullName "METADATA"))) {
+                    Write-Warn "清理缺少 RECORD/METADATA 的损坏包元数据: $($_.Name)"
+                    Remove-Item $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
     }
 }
 

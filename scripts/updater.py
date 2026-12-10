@@ -153,7 +153,12 @@ def _format_local_time(iso_str: str | None) -> str:
 
 
 def read_local_version_info(root: Path) -> dict[str, Any]:
-    """Read local commit SHA and build timestamp from .git, update_state.json, or VERSION.txt."""
+    """Read local commit SHA and build timestamp from .git, update_state.json, or VERSION.txt.
+
+    When both ``.git`` and ``data/update_state.json`` exist (e.g. a user who ``git clone``d
+    and later updated via menu item 10's zip overlay, which intentionally preserves ``.git``),
+    pick whichever record is newer so applied updates are never shadowed by a stale ``.git`` HEAD.
+    """
     info: dict[str, Any] = {
         "commit_sha": "",
         "short_sha": "",
@@ -162,7 +167,7 @@ def read_local_version_info(root: Path) -> dict[str, Any]:
         "source": "unknown",
     }
 
-    # 1. Git HEAD takes priority if this directory is a git checkout
+    git_info: dict[str, Any] | None = None
     if (root / ".git").exists():
         try:
             sha = subprocess.check_output(
@@ -178,30 +183,49 @@ def read_local_version_info(root: Path) -> dict[str, Any]:
                 timeout=3,
             ).strip()
             if sha:
-                info["commit_sha"] = sha
-                info["short_sha"] = sha[:7]
-                info["updated_at"] = _format_local_time(dt)
-                info["updated_ts"] = _parse_iso_ts(dt)
-                info["source"] = "git"
-                return info
+                git_info = {
+                    "commit_sha": sha.lower(),
+                    "short_sha": sha[:7].lower(),
+                    "updated_at": _format_local_time(dt),
+                    "updated_ts": _parse_iso_ts(dt),
+                    "source": "git",
+                }
         except Exception:
             pass
 
-    # 2. Updater state file (recorded after applying an update)
+    state_info: dict[str, Any] | None = None
+    state_effective_ts: float | None = None
     st_path = _state_file(root)
     if st_path.is_file():
         try:
             data = json.loads(st_path.read_text(encoding="utf-8"))
             if isinstance(data, dict) and data.get("commit_sha"):
-                sha = str(data["commit_sha"]).strip()
-                info["commit_sha"] = sha
-                info["short_sha"] = sha[:7]
-                info["updated_at"] = str(data.get("commit_date_local") or data.get("applied_at") or "")
-                info["updated_ts"] = _parse_iso_ts(str(data.get("commit_date") or ""))
-                info["source"] = "update_state"
-                return info
+                sha = str(data["commit_sha"]).strip().lower()
+                commit_ts = _parse_iso_ts(str(data.get("commit_date") or ""))
+                applied_ts = _parse_iso_ts(str(data.get("applied_at") or ""))
+                ts_candidates = [t for t in (commit_ts, applied_ts) if t is not None]
+                state_effective_ts = max(ts_candidates) if ts_candidates else None
+                state_info = {
+                    "commit_sha": sha,
+                    "short_sha": sha[:7],
+                    "updated_at": str(data.get("commit_date_local") or data.get("applied_at") or ""),
+                    "updated_ts": commit_ts or applied_ts,
+                    "source": "update_state",
+                }
         except Exception:
             pass
+
+    if git_info is not None and state_info is not None:
+        git_ts = git_info.get("updated_ts")
+        if state_effective_ts is not None and (
+            git_ts is None or state_effective_ts >= float(git_ts)
+        ):
+            return state_info
+        return git_info
+    if git_info is not None:
+        return git_info
+    if state_info is not None:
+        return state_info
 
     # 3. VERSION.txt metadata (for freshly unpacked one-click packages)
     ver_path = root / "VERSION.txt"
@@ -477,7 +501,7 @@ def check_upstream_update(
     remote_ts = _parse_iso_ts(remote_date_iso)
     remote_msg_full = str(remote_commit.get("message") or "").strip()
 
-    local_sha = str(local.get("commit_sha") or "")
+    local_sha = str(local.get("commit_sha") or "").strip().lower()
     local_ts = local.get("updated_ts")
 
     has_update = False
@@ -486,7 +510,9 @@ def check_upstream_update(
     if local_sha:
         matched_idx: int | None = None
         for idx, item in enumerate(commits_raw):
-            c_sha = str(item.get("sha") or "")
+            c_sha = str(item.get("sha") or "").strip().lower()
+            if not c_sha:
+                continue
             if c_sha == local_sha or c_sha.startswith(local_sha) or local_sha.startswith(c_sha[:7]):
                 matched_idx = idx
                 break
@@ -591,11 +617,23 @@ def _should_preserve(rel_posix: str) -> bool:
     return any(rel_posix.startswith(prefix) for prefix in PRESERVED_PREFIXES)
 
 
-def _download_archive(repo_name: str, branch_name: str, timeout: float = 90.0) -> bytes:
-    base_urls = [
-        f"https://github.com/{repo_name}/archive/refs/heads/{branch_name}.zip",
-        f"https://codeload.github.com/{repo_name}/zip/refs/heads/{branch_name}",
-    ]
+def _download_archive(
+    repo_name: str,
+    branch_name: str,
+    *,
+    commit_sha: str = "",
+    timeout: float = 90.0,
+) -> bytes:
+    base_urls: list[str] = []
+    sha = commit_sha.strip()
+    if re.fullmatch(r"[0-9a-fA-F]{40}", sha):
+        base_urls.append(f"https://github.com/{repo_name}/archive/{sha}.zip")
+    base_urls.extend(
+        [
+            f"https://github.com/{repo_name}/archive/refs/heads/{branch_name}.zip",
+            f"https://codeload.github.com/{repo_name}/zip/refs/heads/{branch_name}",
+        ]
+    )
     errors: list[str] = []
     for mirror in GITHUB_MIRRORS:
         for base_url in base_urls:
@@ -654,7 +692,11 @@ def apply_upstream_update(
     raw_zip = (
         archive_bytes
         if archive_bytes is not None
-        else _download_archive(repo_name, branch_name)
+        else _download_archive(
+            repo_name,
+            branch_name,
+            commit_sha=str(remote.get("commit_sha") or ""),
+        )
     )
 
     updated_files: list[str] = []

@@ -180,7 +180,113 @@ function Try-CreateVenvWithUv {
     return ($LASTEXITCODE -eq 0 -and (Test-Path $VenvPy))
 }
 
+function Stop-ProjectVenvProcesses {
+    $venvPrefix = ($VenvDir.TrimEnd('\') + '\').ToLowerInvariant()
+    $stopped = 0
+    try {
+        $procs = Get-CimInstance Win32_Process -Filter "Name LIKE 'python%'" -ErrorAction SilentlyContinue
+        foreach ($p in $procs) {
+            $exe = [string]$p.ExecutablePath
+            $cmd = [string]$p.CommandLine
+            if (($exe -and $exe.ToLowerInvariant().StartsWith($venvPrefix)) -or ($cmd -and $cmd.ToLowerInvariant().Contains($venvPrefix))) {
+                Write-Host "[setup] 检测到本项目旧进程正在占用 .venv (PID=$($p.ProcessId))，先停止以解除文件锁定..." -ForegroundColor Yellow
+                Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+                $stopped++
+            }
+        }
+    } catch {}
+    if ($stopped -gt 0) {
+        Start-Sleep -Milliseconds 800
+    }
+}
+
+function Repair-CorruptSitePackages {
+    $sitePkg = Join-Path $VenvDir "Lib\site-packages"
+    if (-not (Test-Path $sitePkg)) { return }
+    # 1. 清理 pip 中途中断遗留的 ~* 临时目录
+    $tildeDirs = Get-ChildItem $sitePkg -Directory -Filter "~*" -ErrorAction SilentlyContinue
+    foreach ($d in $tildeDirs) {
+        try {
+            Remove-Item $d.FullName -Recurse -Force -ErrorAction Stop
+        } catch {}
+    }
+    # 2. 清理缺少 RECORD 或 METADATA 的损坏 *.dist-info（避免 pip 报 uninstall-no-record-file）
+    $distInfos = Get-ChildItem $sitePkg -Directory -Filter "*.dist-info" -ErrorAction SilentlyContinue
+    foreach ($di in $distInfos) {
+        $hasRecord = Test-Path (Join-Path $di.FullName "RECORD")
+        $hasMeta = Test-Path (Join-Path $di.FullName "METADATA")
+        if (-not $hasRecord -or -not $hasMeta) {
+            Write-Host "[setup] 检测到损坏的残留包元数据 ($($di.Name)，缺少 RECORD/METADATA)，正在清理..." -ForegroundColor Yellow
+            try {
+                Remove-Item $di.FullName -Recurse -Force -ErrorAction Stop
+            } catch {}
+        }
+    }
+}
+
+function New-FreshVenv {
+    $pyInfo = Find-PreferredPython
+    if ($pyInfo -and $pyInfo.Preferred) {
+        Write-Host "[setup] 使用兼容 Python: $($pyInfo.Exe)"
+        Write-Host "[setup] 正在创建虚拟环境 .venv ..."
+        & $pyInfo.Exe -m venv $VenvDir | Out-Host
+        if ($LASTEXITCODE -eq 0 -and (Test-Path $VenvPy)) {
+            return $true
+        }
+        Write-Host "[setup] 创建虚拟环境失败。" -ForegroundColor Red
+        Remove-Item $VenvDir -Recurse -Force -ErrorAction SilentlyContinue
+        return $false
+    }
+    if ($pyInfo) {
+        Write-Host "[setup] 检测到本机 Python ($($pyInfo.Exe)) 为 3.14+ 新版，部分依赖易缺少预编译 wheel，优先拉取独立 Python 3.12..." -ForegroundColor Yellow
+    } else {
+        Write-Host "[setup] 未检测到 Python 3.11-3.13，尝试自动通过 uv 拉取独立 Python 3.12..." -ForegroundColor Yellow
+    }
+    if (Try-CreateVenvWithUv) {
+        return $true
+    }
+    if ($pyInfo) {
+        Write-Host "[setup] uv 拉取失败，回退使用本机 Python: $($pyInfo.Exe)" -ForegroundColor Yellow
+        & $pyInfo.Exe -m venv $VenvDir | Out-Host
+        if ($LASTEXITCODE -eq 0 -and (Test-Path $VenvPy)) {
+            return $true
+        }
+        Remove-Item $VenvDir -Recurse -Force -ErrorAction SilentlyContinue
+        return $false
+    }
+    Write-Host ""
+    Write-Host "[setup] 未找到兼容的 Python 3.11 ~ 3.13，且自动拉取失败。" -ForegroundColor Red
+    Write-Host "        请安装 Python 3.12（安装时勾选 Add python.exe to PATH）：" -ForegroundColor Yellow
+    Write-Host "        https://www.python.org/downloads/windows/" -ForegroundColor Cyan
+    Write-Host "        装好后重新双击 start.bat 即可。" -ForegroundColor Yellow
+    return $false
+}
+
+function Install-VenvRequirements {
+    param([switch]$IgnoreInstalled)
+    Ensure-SystemProxyEnv
+    & $VenvPy -m ensurepip --upgrade 2>$null | Out-Null
+    & $VenvPy -m pip install --upgrade pip --quiet --disable-pip-version-check -i $Mirror | Out-Host
+    $extraArgs = @("--prefer-binary", "-r", (Join-Path $Root "requirements.txt"), "--disable-pip-version-check")
+    if ($IgnoreInstalled) {
+        $extraArgs = @("--ignore-installed") + $extraArgs
+    }
+    & $VenvPy -m pip install @extraArgs -i $Mirror | Out-Host
+    $exitCode = $LASTEXITCODE
+    if ($exitCode -ne 0) {
+        Write-Host "[setup] 镜像安装失败，改用官方 PyPI 重试..." -ForegroundColor Yellow
+        & $VenvPy -m pip install @extraArgs | Out-Host
+        $exitCode = $LASTEXITCODE
+    }
+    return ($exitCode -eq 0)
+}
+
 $createdFreshVenv = $false
+
+# 修复或重建 .venv 前，先停止占用本目录 .venv 文件的旧进程（避免 WinError 5 拒绝访问）
+if (Test-Path $VenvDir) {
+    Stop-ProjectVenvProcesses
+}
 
 # 若已有 .venv 但无法运行或属于易踩坑的 Python 3.14+/损坏半成品，先清理再重建
 if ((Test-Path $VenvDir) -and ($Force -or -not (Test-VenvPythonRunnable))) {
@@ -189,53 +295,26 @@ if ((Test-Path $VenvDir) -and ($Force -or -not (Test-VenvPythonRunnable))) {
 }
 
 if (-not (Test-Path $VenvPy)) {
-    $pyInfo = Find-PreferredPython
-    if ($pyInfo -and $pyInfo.Preferred) {
-        Write-Host "[setup] 使用兼容 Python: $($pyInfo.Exe)"
-        Write-Host "[setup] 正在创建虚拟环境 .venv ..."
-        & $pyInfo.Exe -m venv $VenvDir
-        if ($LASTEXITCODE -ne 0 -or -not (Test-Path $VenvPy)) {
-            Write-Host "[setup] 创建虚拟环境失败。" -ForegroundColor Red
-            Remove-Item $VenvDir -Recurse -Force -ErrorAction SilentlyContinue
-            exit 1
-        }
-        $createdFreshVenv = $true
-    } else {
-        if ($pyInfo) {
-            Write-Host "[setup] 检测到本机 Python ($($pyInfo.Exe)) 为 3.14+ 新版，部分依赖易缺少预编译 wheel，优先拉取独立 Python 3.12..." -ForegroundColor Yellow
-        } else {
-            Write-Host "[setup] 未检测到 Python 3.11-3.13，尝试自动通过 uv 拉取独立 Python 3.12..." -ForegroundColor Yellow
-        }
-        if (Try-CreateVenvWithUv) {
-            $createdFreshVenv = $true
-        } elseif ($pyInfo) {
-            Write-Host "[setup] uv 拉取失败，回退使用本机 Python: $($pyInfo.Exe)" -ForegroundColor Yellow
-            & $pyInfo.Exe -m venv $VenvDir
-            if ($LASTEXITCODE -ne 0 -or -not (Test-Path $VenvPy)) {
-                Remove-Item $VenvDir -Recurse -Force -ErrorAction SilentlyContinue
-                exit 1
-            }
-            $createdFreshVenv = $true
-        } else {
-            Write-Host ""
-            Write-Host "[setup] 未找到兼容的 Python 3.11 ~ 3.13，且自动拉取失败。" -ForegroundColor Red
-            Write-Host "        请安装 Python 3.12（安装时勾选 Add python.exe to PATH）：" -ForegroundColor Yellow
-            Write-Host "        https://www.python.org/downloads/windows/" -ForegroundColor Cyan
-            Write-Host "        装好后重新双击 start.bat 即可。" -ForegroundColor Yellow
-            exit 1
-        }
+    if (-not (New-FreshVenv)) {
+        exit 1
     }
+    $createdFreshVenv = $true
+} else {
+    Repair-CorruptSitePackages
 }
 
 Write-Host "[setup] 正在安装依赖（首次约 1-2 分钟，优先使用清华镜像预编译包）..."
-& $VenvPy -m ensurepip --upgrade 2>$null | Out-Null
-& $VenvPy -m pip install --upgrade pip --quiet --disable-pip-version-check -i $Mirror
-& $VenvPy -m pip install --prefer-binary -r (Join-Path $Root "requirements.txt") --disable-pip-version-check -i $Mirror
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "[setup] 镜像安装失败，改用官方 PyPI 重试..." -ForegroundColor Yellow
-    & $VenvPy -m pip install --prefer-binary -r (Join-Path $Root "requirements.txt") --disable-pip-version-check
+$installOk = Install-VenvRequirements
+if (-not $installOk -and -not $createdFreshVenv) {
+    Write-Host "[setup] 在现有 .venv 上修复依赖失败，正在清理损坏的 .venv 并全新重建一次..." -ForegroundColor Yellow
+    Stop-ProjectVenvProcesses
+    Remove-Item $VenvDir -Recurse -Force -ErrorAction SilentlyContinue
+    if (New-FreshVenv) {
+        $createdFreshVenv = $true
+        $installOk = Install-VenvRequirements
+    }
 }
-if ($LASTEXITCODE -ne 0) {
+if (-not $installOk) {
     Write-Host "[setup] 依赖安装失败，请检查网络或代理。" -ForegroundColor Red
     if ($createdFreshVenv) {
         Write-Host "[setup] 正在清理未安装完成的半成品 .venv，避免下次误判已就绪..." -ForegroundColor Yellow
