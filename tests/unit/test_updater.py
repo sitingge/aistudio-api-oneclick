@@ -147,3 +147,55 @@ def test_apply_update_preserves_user_data_and_records_state(tmp_path: Path) -> N
 
     saved = json.loads((tmp_path / "data" / "update_state.json").read_text(encoding="utf-8"))
     assert saved["commit_sha"] == "3333333ccccccc"
+
+
+def test_check_update_falls_back_to_atom_on_403_rate_limit(tmp_path: Path) -> None:
+    """当 api.github.com 报 403 rate limit exceeded 时自动回退到无 API 限额的 Atom 订阅源。"""
+    import urllib.error
+
+    updater = _load_updater_module()
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "update_state.json").write_text(
+        json.dumps({"commit_sha": "1111111aaaaaaa"}), encoding="utf-8"
+    )
+
+    atom_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <id>tag:github.com,2008:Grit::Commit/696afa61234567890abcdef1234567890abcdef1</id>
+    <link rel="alternate" type="text/html" href="https://github.com/sitingge/aistudio-api-oneclick/commit/696afa61234567890abcdef1234567890abcdef1"/>
+    <title>chore: sync dist oneclick build (2026-12-10 23:51)</title>
+    <updated>2026-12-10T15:51:00Z</updated>
+    <content type="html">&lt;pre style='white-space:pre-wrap'&gt;chore: sync dist oneclick build (2026-12-10 23:51)
+
+feat(browser): add Mozilla Firefox support&lt;/pre&gt;</content>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Grit::Commit/1111111aaaaaaa11111111111111111111111111</id>
+    <title>old commit</title>
+    <updated>2026-12-09T10:00:00Z</updated>
+  </entry>
+</feed>"""
+
+    rate_limit_err = urllib.error.HTTPError(
+        "https://api.github.com/repos/sitingge/aistudio-api-oneclick/commits",
+        403,
+        "rate limit exceeded",
+        hdrs=None,  # type: ignore[arg-type]
+        fp=None,
+    )
+
+    with (
+        patch.object(updater, "_http_get_json", side_effect=rate_limit_err),
+        patch.object(updater, "_http_get_text", return_value=atom_xml),
+    ):
+        res = updater.check_upstream_update(
+            tmp_path, repo="sitingge/aistudio-api-oneclick", branch="save"
+        )
+
+    assert res["ok"] is True
+    assert res["has_update"] is True
+    assert res["remote"]["short_sha"] == "696afa6"
+    assert len(res["commits"]) == 1
+    assert "add Mozilla Firefox support" in res["commits"][0]["message"]
+

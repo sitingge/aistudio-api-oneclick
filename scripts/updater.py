@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import html
 import io
 import json
 import os
@@ -25,6 +26,7 @@ import sys
 import tempfile
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ET
 import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
@@ -265,16 +267,137 @@ def _build_opener() -> urllib.request.OpenerDirector:
 
 def _http_get_json(url: str, *, timeout: float = 8.0) -> Any:
     opener = _build_opener()
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "application/vnd.github+json",
+    }
+    token = (os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN") or "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers)
+    with opener.open(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+        return json.loads(raw)
+
+
+def _http_get_text(url: str, *, timeout: float = 8.0) -> str:
+    opener = _build_opener()
     req = urllib.request.Request(
         url,
         headers={
             "User-Agent": USER_AGENT,
-            "Accept": "application/vnd.github+json",
+            "Accept": "application/atom+xml, application/xml, text/xml, */*",
         },
     )
     with opener.open(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8", errors="replace")
-        return json.loads(raw)
+        return resp.read().decode("utf-8", errors="replace")
+
+
+def _parse_github_commits_atom(xml_text: str, *, limit: int = 10) -> list[dict[str, Any]]:
+    """Parse GitHub's public commits/{branch}.atom feed into GitHub API commit shape."""
+    root = ET.fromstring(xml_text)
+    entries: list[dict[str, Any]] = []
+    for elem in root:
+        if not elem.tag.endswith("entry"):
+            continue
+        entry_id = ""
+        link_href = ""
+        title_text = ""
+        content_text = ""
+        updated_text = ""
+        for child in elem:
+            tag = child.tag.rsplit("}", 1)[-1]
+            if tag == "id" and child.text:
+                entry_id = child.text.strip()
+            elif tag == "link":
+                href = (child.attrib.get("href") or "").strip()
+                if href:
+                    link_href = href
+            elif tag == "title" and child.text:
+                title_text = child.text.strip()
+            elif tag == "content" and child.text:
+                content_text = child.text
+            elif tag == "updated" and child.text:
+                updated_text = child.text.strip()
+
+        sha = ""
+        for candidate in (entry_id, link_href):
+            m = re.search(r"(?:Commit/|/commit/)([0-9a-fA-F]{7,40})", candidate)
+            if m:
+                sha = m.group(1).lower()
+                break
+        if not sha:
+            continue
+
+        msg = ""
+        if content_text:
+            cleaned = re.sub(r"<[^>]+>", "", content_text)
+            msg = html.unescape(cleaned).strip()
+        if not msg:
+            msg = html.unescape(title_text).strip()
+
+        entries.append(
+            {
+                "sha": sha,
+                "commit": {
+                    "message": msg,
+                    "committer": {"date": updated_text},
+                },
+            }
+        )
+        if len(entries) >= limit:
+            break
+    return entries
+
+
+def _fetch_commits_via_atom(
+    repo_name: str, branch_name: str, *, timeout: float = 8.0
+) -> list[dict[str, Any]]:
+    """Fetch commit list from github.com Atom feed (no 60/hr api.github.com rate limit)."""
+    raw_url = f"https://github.com/{repo_name}/commits/{branch_name}.atom"
+    last_err: Exception | None = None
+    for prefix in GITHUB_MIRRORS:
+        target = f"{prefix}{raw_url}" if prefix else raw_url
+        try:
+            xml_text = _http_get_text(target, timeout=timeout)
+            parsed = _parse_github_commits_atom(xml_text, limit=10)
+            if parsed:
+                return parsed
+        except Exception as exc:
+            last_err = exc
+            continue
+    if last_err is not None:
+        raise last_err
+    raise RuntimeError("Atom 订阅源未返回有效提交记录")
+
+
+def _fetch_head_via_git_ls_remote(
+    repo_name: str, branch_name: str, *, timeout: float = 8.0
+) -> list[dict[str, Any]]:
+    """Last-resort fallback: query remote branch HEAD SHA via git ls-remote (zero API quota)."""
+    git_bin = shutil.which("git")
+    if not git_bin:
+        return []
+    url = f"https://github.com/{repo_name}.git"
+    out = subprocess.check_output(
+        [git_bin, "ls-remote", "--heads", url, branch_name],
+        stderr=subprocess.DEVNULL,
+        text=True,
+        timeout=max(3.0, timeout),
+    ).strip()
+    for line in out.splitlines():
+        parts = line.split()
+        if parts and re.fullmatch(r"[0-9a-fA-F]{40}", parts[0]):
+            return [
+                {
+                    "sha": parts[0].lower(),
+                    "commit": {
+                        "message": f"上游分支 {branch_name} 最新提交（git ls-remote）",
+                        "committer": {"date": ""},
+                    },
+                }
+            ]
+    return []
 
 
 def _http_download_bytes(url: str, *, timeout: float = 60.0) -> bytes:
@@ -296,20 +419,41 @@ def check_upstream_update(
     repo_name, branch_name = _detect_repo_and_branch(root, repo, branch)
     local = read_local_version_info(root)
 
+    api_ok = False
+    commits_raw: Any = None
+    last_err: Exception | None = None
     try:
         commits_raw = _http_get_json(
             f"https://api.github.com/repos/{repo_name}/commits?sha={branch_name}&per_page=10",
             timeout=timeout,
         )
+        api_ok = isinstance(commits_raw, list) and bool(commits_raw)
     except Exception as exc:
-        return {
-            "ok": False,
-            "has_update": False,
-            "repo": repo_name,
-            "branch": branch_name,
-            "local": local,
-            "error": f"无法连接上游仓库 ({repo_name}): {exc}",
-        }
+        last_err = exc
+
+    # GitHub API 触发 403 rate limit 或网络失败时，自动切换至无 API 限额的 Atom 订阅源（含镜像兜底）
+    if not api_ok:
+        try:
+            commits_raw = _fetch_commits_via_atom(
+                repo_name, branch_name, timeout=timeout
+            )
+        except Exception as atom_exc:
+            try:
+                commits_raw = _fetch_head_via_git_ls_remote(
+                    repo_name, branch_name, timeout=timeout
+                )
+            except Exception:
+                commits_raw = None
+            if not commits_raw:
+                detail = str(last_err or atom_exc)
+                return {
+                    "ok": False,
+                    "has_update": False,
+                    "repo": repo_name,
+                    "branch": branch_name,
+                    "local": local,
+                    "error": f"无法连接上游仓库 ({repo_name}): {detail}",
+                }
 
     if not isinstance(commits_raw, list) or not commits_raw:
         return {
@@ -396,7 +540,7 @@ def check_upstream_update(
             )
 
     changed_files: list[dict[str, str]] = []
-    if include_files and remote_sha:
+    if include_files and api_ok and remote_sha:
         try:
             if local_sha and has_update:
                 cmp_data = _http_get_json(
