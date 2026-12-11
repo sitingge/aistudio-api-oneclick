@@ -13,11 +13,15 @@ const DEFAULT_BASE_URL = 'http://127.0.0.1:8080'
 const ALARM_SYNC = 'aistudio-pg-periodic-sync'
 const ALARM_KEEPALIVE = 'aistudio-pg-bridge-keepalive'
 const DEFAULT_INTERVAL_MINUTES = 30
-const EXTENSION_VERSION = '2.2.0'
+const EXTENSION_VERSION = '2.3.0'
+const PASSIVE_MIN_COOLDOWN_MS = 60_000
 
 let pollLoopRunning = false
-let changeTimer = null
-let tabCompleteTimer = null
+let passiveSyncTimer = null
+let passiveSyncReason = ''
+let lastPassivePushAt = 0
+let lastPushedFingerprint = ''
+let skippedUnmatchedAnchor = ''
 let refreshingNow = false
 
 function detectBrowserHint() {
@@ -233,13 +237,75 @@ async function updateBadge(text, color) {
   }
 }
 
+function extractCoreAnchor(items) {
+  const byName = new Map()
+  for (const c of items || []) {
+    if (c && c.name && c.value && !byName.has(c.name)) {
+      byName.set(c.name, String(c.value))
+    }
+  }
+  return (
+    byName.get('SAPISID') ||
+    byName.get('__Secure-3PAPISID') ||
+    byName.get('__Secure-1PAPISID') ||
+    byName.get('SID') ||
+    byName.get('__Secure-3PSID') ||
+    ''
+  )
+}
+
+function buildCoreCookieFingerprint(items) {
+  const keys = [
+    'SID',
+    'SAPISID',
+    '__Secure-1PSID',
+    '__Secure-3PSID',
+    '__Secure-1PAPISID',
+    '__Secure-3PAPISID',
+    '__Secure-1PSIDTS',
+    '__Secure-3PSIDTS',
+    'SIDCC',
+  ]
+  const byName = new Map()
+  for (const c of items || []) {
+    if (c && c.name && c.value && !byName.has(c.name)) {
+      byName.set(c.name, String(c.value))
+    }
+  }
+  return keys.map((k) => `${k}=${byName.get(k) || ''}`).join('|')
+}
+
+function isPassiveSyncReason(reason) {
+  return (
+    reason === 'cookie-changed' ||
+    reason === 'pg-tab-loaded' ||
+    reason === 'alarm' ||
+    reason === 'browser-startup'
+  )
+}
+
 async function pushCookiesToGateway(reason = 'manual', requestId = null) {
+  const passive = isPassiveSyncReason(reason) && !requestId
   const [{ baseUrl, webPassword }, identity, items] = await Promise.all([
     getSettings(),
     ensureIdentity(),
     collectGooglePgCookies(),
   ])
   const loggedIn = hasCoreLoginCookies(items)
+  const coreAnchor = extractCoreAnchor(items)
+  const coreFingerprint = buildCoreCookieFingerprint(items)
+
+  if (passive && loggedIn) {
+    if (skippedUnmatchedAnchor && coreAnchor && coreAnchor === skippedUnmatchedAnchor) {
+      return { ok: true, skipped: true, skipped_unmatched: true, deduped: 'unmatched-anchor' }
+    }
+    if (coreFingerprint && coreFingerprint === lastPushedFingerprint) {
+      return { ok: true, skipped: true, deduped: 'unchanged' }
+    }
+    if (Date.now() - lastPassivePushAt < PASSIVE_MIN_COOLDOWN_MS) {
+      return { ok: true, skipped: true, deduped: 'cooldown' }
+    }
+  }
 
   if (!loggedIn) {
     const info = {
@@ -288,6 +354,15 @@ async function pushCookiesToGateway(reason = 'manual', requestId = null) {
 
     const data = await resp.json()
     const updatedCount = Number(data.updated_count || 0)
+    lastPassivePushAt = Date.now()
+    if (coreFingerprint) {
+      lastPushedFingerprint = coreFingerprint
+    }
+    if (data.skipped_unmatched && coreAnchor) {
+      skippedUnmatchedAnchor = coreAnchor
+    } else if (updatedCount > 0) {
+      skippedUnmatchedAnchor = ''
+    }
     const msg =
       updatedCount > 0
         ? `已同步更新 ${updatedCount} 个号池账号`
@@ -382,6 +457,8 @@ async function importAllCookiesToGateway({
       return { ok: false, status: resp.status, error: errText }
     }
     const data = await resp.json()
+    skippedUnmatchedAnchor = ''
+    lastPushedFingerprint = ''
     await chrome.storage.local.set({
       lastResult: {
         ok: Boolean(data.ok),
@@ -603,32 +680,35 @@ async function startLongPollLoop() {
   }
 }
 
+function schedulePassiveSync(reason, delayMs = 15000) {
+  passiveSyncReason = reason
+  if (passiveSyncTimer) clearTimeout(passiveSyncTimer)
+  passiveSyncTimer = setTimeout(() => {
+    passiveSyncTimer = null
+    const finalReason = passiveSyncReason || reason
+    passiveSyncReason = ''
+    pushCookiesToGateway(finalReason).catch(() => {})
+  }, delayMs)
+}
+
 if (chrome.cookies?.onChanged) {
   chrome.cookies.onChanged.addListener((changeInfo) => {
     const c = changeInfo.cookie
     if (!c || changeInfo.removed) return
     const dom = (c.domain || '').toLowerCase()
     if (!dom.endsWith('google.com')) return
-    // 仅针对核心登录或会话轮转凭据变更才防抖同步，避免常规浏览时的 *PSIDCC / 遥测 Cookie 频繁刷屏
-    const important = new Set([
+    // 仅监听稳定核心登录锚点变更（不再监听高频自动轮转的 *PSIDTS/*PSIDCC/HSID/SSID，
+    // 彻底杜绝正常浏览期间频繁触发扩展同步与并发探测）。
+    const coreLoginAnchors = new Set([
       'SID',
-      'HSID',
-      'SSID',
-      'APISID',
       'SAPISID',
       '__Secure-1PSID',
       '__Secure-3PSID',
       '__Secure-1PAPISID',
       '__Secure-3PAPISID',
-      '__Secure-1PSIDTS',
-      '__Secure-3PSIDTS',
     ])
-    if (!important.has(c.name)) return
-    if (changeTimer) clearTimeout(changeTimer)
-    changeTimer = setTimeout(() => {
-      changeTimer = null
-      pushCookiesToGateway('cookie-changed')
-    }, 5000)
+    if (!coreLoginAnchors.has(c.name)) return
+    schedulePassiveSync('cookie-changed', 15000)
   })
 }
 
@@ -638,11 +718,7 @@ if (chrome.tabs?.onUpdated) {
     const url = tab?.url || ''
     if (!url.startsWith('https://aistudio.google.com/')) return
     if (url.includes('/welcome')) return
-    if (tabCompleteTimer) clearTimeout(tabCompleteTimer)
-    tabCompleteTimer = setTimeout(() => {
-      tabCompleteTimer = null
-      pushCookiesToGateway('pg-tab-loaded')
-    }, 4000)
+    schedulePassiveSync('pg-tab-loaded', 10000)
   })
 }
 

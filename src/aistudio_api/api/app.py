@@ -105,9 +105,12 @@ async def lifespan(_app: FastAPI):
         accounts_to_check = [
             a
             for a in account_store.list_accounts()
-            if not a.email
-            or (a.tier_checked_at is None)
-            or (now_ts - (a.tier_checked_at or 0) > 86400 * 3)
+            if a.enabled
+            and (
+                not a.email
+                or (a.tier_checked_at is None)
+                or (now_ts - (a.tier_checked_at or 0) > 86400 * 3)
+            )
         ]
         if not accounts_to_check:
             return
@@ -115,7 +118,7 @@ async def lifespan(_app: FastAPI):
         logger.info("校验账号邮箱与订阅等级: 待检测=%d", len(accounts_to_check))
         upgraded_count = 0
         checked_count = 0
-        sem = asyncio.Semaphore(4)
+        sem = asyncio.Semaphore(1)
 
         async with httpx.AsyncClient(
             timeout=8.0, proxy=settings.proxy_url, follow_redirects=True
@@ -175,6 +178,7 @@ async def lifespan(_app: FastAPI):
                             )
                     except Exception as e:
                         logger.debug("账号 %s 订阅检测失败: %s", a.id, e)
+                    await asyncio.sleep(0.5)
 
             await asyncio.gather(*(_check_one(a) for a in accounts_to_check))
 

@@ -458,7 +458,47 @@ async def sync_pool_cookies_only(
             if apath is not None and compute_session_anchor(load_cookies_from_auth_file(apath)) == anchor:
                 matched_accounts.append(acc)
 
-    if not matched_accounts and any(acc.email for acc in existing_accounts):
+    # 第二优先级（纯本地 0 网络请求）：当用户在同一浏览器配置文件里重新登录导致 SAPISID 变更时，
+    # 直接通过 browser_instances.json 中该 instance_id 历史绑定的 account_ids / cookie_ids 匹配，
+    # 绝不发 Python httpx 请求去捅 ogs.google.com / aistudio.google.com！
+    clean_iid = str(instance_id or "").strip()
+    if not matched_accounts and clean_iid and clean_iid != "default":
+        records = _load_instance_records()
+        rec = records.get(clean_iid)
+        if isinstance(rec, dict):
+            bound_aids = {str(x) for x in (rec.get("account_ids") or []) if x}
+            bound_cids = {str(x) for x in (rec.get("cookie_ids") or []) if x}
+            for acc in existing_accounts:
+                if acc.id in bound_aids or (acc.cookie_id and acc.cookie_id in bound_cids):
+                    matched_accounts.append(acc)
+
+    # 第三优先级（严格限流与触发隔离）：
+    # 所有被动/自动同步（cookie-changed / pg-tab-loaded / alarm / startup / keepalive 等）
+    # 严禁调用 Python httpx 探测 ogs.google.com，彻底消除跨 TLS/UA 探测触发 Google 设备风控登出。
+    reason_lower = (reason or "").strip().lower()
+    is_passive_reason = (
+        reason_lower
+        in {
+            "cookie-changed",
+            "pg-tab-loaded",
+            "alarm",
+            "browser-startup",
+            "installed",
+            "startup",
+            "silent_keepalive",
+            "batch_keepalive",
+            "batch_startup",
+            "powershell_startup",
+            "gateway-command",
+            "extension",
+        }
+        or reason_lower.startswith(("keepalive", "batch_keepalive"))
+    )
+    if (
+        not matched_accounts
+        and not is_passive_reason
+        and any(acc.email for acc in existing_accounts)
+    ):
         try:
             emails_map = await probe_account_emails_map(cookie_dict, auth_user="0")
         except Exception:

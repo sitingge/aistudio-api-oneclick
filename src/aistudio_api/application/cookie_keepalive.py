@@ -327,9 +327,21 @@ async def refresh_all(
                                 "error": None,
                             }
 
-        # 自动保活/启动自检期间若扩展在线，严禁再用 Python httpx 直连 accounts.google.com/RotateCookies
-        # （避免与真实浏览器跨 TLS/UA 争抢轮换 PSIDTS 触发 Google 风控登出）。
-        skip_direct_rotation = ext_online and not force and reason in ("keepalive", "startup")
+        # 自动保活/启动自检期间严禁用 Python httpx 直连 accounts.google.com/RotateCookies
+        # （Python OpenSSL TLS + 伪造 UA 抢先轮换 PSIDTS/SIDCC 会直接与本机真实浏览器冲突，
+        # 触发 Google「设备不安全 / 疑似窃取 Cookie」并强制踢出全部账号）。
+        from aistudio_api.infrastructure.gateway.model_defaults import (
+            get_configured_cookie_keepalive,
+        )
+
+        allow_direct_rotate = bool(
+            get_configured_cookie_keepalive().get("allow_direct_rotate", False)
+        )
+        skip_direct_rotation = (not allow_direct_rotate) and (
+            not force or ext_online
+        )
+        if reason in ("keepalive", "startup") and not allow_direct_rotate:
+            skip_direct_rotation = True
         for acc in targets:
             if acc.id in ext_covered_ids:
                 continue
@@ -339,7 +351,11 @@ async def refresh_all(
                     "status": 200,
                     "changed": False,
                     "updated": [],
-                    "note": "扩展在线，跳过 Python 直连 RotateCookies（避免跨设备风控）",
+                    "note": (
+                        "扩展在线，跳过 Python 直连 RotateCookies（避免跨设备风控）"
+                        if ext_online
+                        else "已禁用 Python 直连 RotateCookies（防触发 Google 设备不安全登出，请通过浏览器扩展同步）"
+                    ),
                     "error": None,
                 }
                 continue
@@ -420,17 +436,26 @@ async def silent_browser_keepalive_loop() -> None:
 
 
 async def bootstrap_browser_cookies_on_startup() -> dict[str, Any]:
-    """启动时若浏览器扩展在线则触发一次无感知 PG 刷新，并对启用账号做轻量轮换自检。"""
+    """启动时等待浏览器扩展重连并被动同步本地 Cookie；绝不抢跑用 Python 直连 RotateCookies。"""
     from aistudio_api.api.state import runtime_state
     from aistudio_api.infrastructure.account.cookie_parser import (
         compute_session_anchor,
         load_cookies_from_auth_file,
     )
     from aistudio_api.infrastructure.browser import extension_bridge
+    from aistudio_api.infrastructure.gateway.model_defaults import (
+        get_configured_cookie_keepalive,
+    )
 
     service = runtime_state.account_service
     if service is None:
         return {"ok": False, "reason": "no_service"}
+
+    # 给浏览器扩展预留最多 12 秒重连时间（扩展断线重连退避为 5 秒），避免刚重启就误判扩展离线
+    for _ in range(12):
+        if extension_bridge.is_connected():
+            break
+        await asyncio.sleep(1.0)
 
     synced_from_browser = 0
     if extension_bridge.is_connected():
@@ -440,7 +465,6 @@ async def bootstrap_browser_cookies_on_startup() -> dict[str, Any]:
             timeout=15.0,
         )
         synced_from_browser = int(ext_res.get("updated_count") or 0)
-        # 扩展在线时只读浏览器已有 Cookie，不再用 Python httpx 直连 RotateCookies/aistudio
         return {
             "ok": True,
             "synced_from_browser": synced_from_browser,
@@ -448,7 +472,20 @@ async def bootstrap_browser_cookies_on_startup() -> dict[str, Any]:
             "refresh_result": {"ok": True, "results": {}},
         }
 
-    # 对当前启用的账号做一次轻量续期（按 anchor 去重，避免子账号重复请求）
+    # 默认严格禁止 Python httpx 在启动时直连 accounts.google.com/RotateCookies，
+    # 防止与本机 Edge/Chrome 跨 TLS 指纹争抢轮换 PSIDTS/SIDCC 触发 Google 风控全号登出。
+    if not bool(get_configured_cookie_keepalive().get("allow_direct_rotate", False)):
+        logger.info(
+            "启动自检未检测到扩展在线，已跳过 Python 直连 RotateCookies（防触发 Google 设备风控；扩展上线后会自动同步）"
+        )
+        return {
+            "ok": True,
+            "synced_from_browser": 0,
+            "refreshed": 0,
+            "refresh_result": {"ok": True, "results": {}},
+        }
+
+    # 仅在用户显式启用 allow_direct_rotate=true（例如无浏览器的纯 Docker/服务器环境）时才执行轻量续期
     accounts = [
         acc
         for acc in service.list_accounts()

@@ -490,15 +490,25 @@ class Auth403RetryManager:
             )
             return True
 
-        # 2. 后 2 次 403: 尝试轮换 Cookie 并重新生成签名
+        # 2. 后 2 次 403: 重新生成 WAA 签名（默认不再用 Python httpx 调 accounts.google.com/RotateCookies，
+        # 避免跨 TLS 指纹轮换 PSIDTS 触发 Google 设备风控登出）
         if self.count <= 4:
             self.current_prepared = None
             self.pinned_ctx = request_ctx
             if self.count == 3:
+                from aistudio_api.infrastructure.gateway.model_defaults import (
+                    get_configured_cookie_keepalive,
+                )
+
                 account_svc = runtime_state.account_service
                 active_acc, _ = _request_account(request_ctx)
                 if (
-                    account_svc is not None
+                    bool(
+                        get_configured_cookie_keepalive().get(
+                            "allow_direct_rotate", False
+                        )
+                    )
+                    and account_svc is not None
                     and active_acc is not None
                     and hasattr(account_svc, "rotate_account_cookies")
                 ):
@@ -953,37 +963,52 @@ async def handle_attempt_exception(
                             br.get("error"),
                         )
                 else:
-                    from aistudio_api.infrastructure.account.cookie_parser import (
-                        load_cookies_from_auth_file,
-                        probe_aistudio_session,
+                    from aistudio_api.infrastructure.gateway.model_defaults import (
+                        get_configured_cookie_keepalive,
                     )
 
-                    auth_path = account_svc.get_account_auth_path(active_acc.id)
-                    cdict = load_cookies_from_auth_file(auth_path) if auth_path else {}
-                    if cdict:
-                        alive, _ = await probe_aistudio_session(cdict)
-                        if not _is_request_generation_current(request_ctx):
-                            return True
-                        if alive and hasattr(account_svc, "rotate_account_cookies"):
-                            session = (
-                                runtime_state.client.session
-                                if runtime_state.client
-                                else None
-                            )
-                            rot_res = await account_svc.rotate_account_cookies(
-                                active_acc.id, session
-                            )
-                            if rot_res.get(
-                                "stale"
-                            ) is True or not _is_request_generation_current(request_ctx):
+                    if bool(
+                        get_configured_cookie_keepalive().get(
+                            "allow_direct_rotate", False
+                        )
+                    ):
+                        from aistudio_api.infrastructure.account.cookie_parser import (
+                            load_cookies_from_auth_file,
+                            probe_aistudio_session,
+                        )
+
+                        auth_path = account_svc.get_account_auth_path(active_acc.id)
+                        cdict = (
+                            load_cookies_from_auth_file(auth_path) if auth_path else {}
+                        )
+                        if cdict:
+                            alive, _ = await probe_aistudio_session(cdict)
+                            if not _is_request_generation_current(request_ctx):
                                 return True
-                            if rot_res.get("ok") and _allow_401_refresh(session_throttle_key):
-                                logger.info(
-                                    "账号 %s 触发 401 后完成 Cookie 轮换(updated=%s)，原地重试",
-                                    active_acc.id,
-                                    rot_res.get("updated"),
+                            if alive and hasattr(account_svc, "rotate_account_cookies"):
+                                session = (
+                                    runtime_state.client.session
+                                    if runtime_state.client
+                                    else None
                                 )
-                                return True
+                                rot_res = await account_svc.rotate_account_cookies(
+                                    active_acc.id, session
+                                )
+                                if rot_res.get(
+                                    "stale"
+                                ) is True or not _is_request_generation_current(
+                                    request_ctx
+                                ):
+                                    return True
+                                if rot_res.get("ok") and _allow_401_refresh(
+                                    session_throttle_key
+                                ):
+                                    logger.info(
+                                        "账号 %s 触发 401 后完成 Cookie 轮换(updated=%s)，原地重试",
+                                        active_acc.id,
+                                        rot_res.get("updated"),
+                                    )
+                                    return True
             except Exception as rot_err:
                 logger.debug("401 Cookie 轮换/浏览器刷新异常: %s", rot_err)
 

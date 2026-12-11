@@ -380,6 +380,10 @@ class HTTPStreamTransport:
             auth_file=auth_file,
             cookies=request_cookies,
         )
+        # 禁用上游 gzip 流式块压缩缓冲：httpx 默认发送 Accept-Encoding: gzip, deflate，
+        # Google MakerSuite 开启 gzip 后会攒满压缩缓冲区甚至等到流结束才一次性 flush，
+        # 导致真流式退化成“干等几十秒后 25ms 一次性全吐完”的假流体验。
+        merge_header_case_insensitive(clean_headers, "Accept-Encoding", "identity")
         logger.debug("建立流式请求: url=%s, u/%s", url, auth_user)
 
         force_http1 = False

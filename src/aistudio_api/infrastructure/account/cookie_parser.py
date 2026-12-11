@@ -563,7 +563,9 @@ async def probe_account_emails_map(
     from aistudio_api.config import settings
 
     u_index = str(auth_user or "0")
-    cookie_header = "; ".join(f"{k}={v}" for k, v in cookie_dict.items())
+    # 严格过滤掉设备绑定与遥测 Cookie（OSID/AEC/NID/DV/__Host-GAPS 等），避免跨浏览器指纹触发 Google 风控
+    minimal_cookies = filter_minimal_cookies(cookie_dict) or cookie_dict
+    cookie_header = "; ".join(f"{k}={v}" for k, v in minimal_cookies.items())
     headers = {
         "User-Agent": DEFAULT_BROWSER_USER_AGENT,
         "Cookie": cookie_header,

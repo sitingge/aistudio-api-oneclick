@@ -1515,6 +1515,8 @@ def set_cookie_keepalive(
         merged["enabled"] = payload["enabled"]
     if isinstance(payload.get("refresh_on_expired"), bool):
         merged["refresh_on_expired"] = payload["refresh_on_expired"]
+    if isinstance(payload.get("allow_direct_rotate"), bool):
+        merged["allow_direct_rotate"] = payload["allow_direct_rotate"]
     interval = payload.get("interval_minutes")
     if isinstance(interval, (int, float)) and not isinstance(interval, bool):
         merged["interval_minutes"] = max(1.0, min(240.0, float(interval)))
@@ -1553,6 +1555,10 @@ def get_configured_cookie_keepalive(
         "browser_interval_minutes": 60,
         # 浏览器扩展被动读取本地 Cookie 推送间隔（分钟，纯本地读取，不主动请求 Google）
         "extension_interval_minutes": 30,
+        # 是否允许 Python httpx 直连 accounts.google.com/RotateCookies 主动轮换 Cookie：
+        # 默认严格关闭！Python OpenSSL TLS + 伪造 UA 与真实浏览器争抢轮换 PSIDTS/SIDCC
+        # 是触发 Google「设备不安全/强制退出全部账号」的头号元凶。
+        "allow_direct_rotate": False,
     }
     config = _load_yaml_config(_resolve_config_path(config_path))
     raw = config.get("cookie_keepalive")
