@@ -302,6 +302,47 @@ def _extract_proxy_from_pac(pac_url: str) -> str | None:
     return None
 
 
+def _discover_macos_system_proxy() -> str | None:
+    """读取 macOS 系统代理设置（scutil --proxy，兼容 Clash / Surge / V2RayU 等）。"""
+    if sys.platform != "darwin":
+        return None
+    try:
+        import subprocess
+
+        out = subprocess.check_output(
+            ["scutil", "--proxy"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=1.5,
+        )
+    except Exception:
+        return None
+
+    kv: dict[str, str] = {}
+    for line in out.splitlines():
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        kv[k.strip()] = v.strip()
+
+    for enable_key, host_key, port_key, scheme in (
+        ("HTTPSEnable", "HTTPSProxy", "HTTPSPort", "http"),
+        ("HTTPEnable", "HTTPProxy", "HTTPPort", "http"),
+        ("SOCKSEnable", "SOCKSProxy", "SOCKSPort", "socks5"),
+    ):
+        if kv.get(enable_key) == "1" and kv.get(host_key) and kv.get(port_key):
+            normalized = _normalize_proxy_url(
+                f"{kv[host_key]}:{kv[port_key]}", default_scheme=scheme
+            )
+            if normalized:
+                return normalized
+    if kv.get("ProxyAutoConfigEnable") == "1" and kv.get("ProxyAutoConfigURLString"):
+        pac_proxy = _extract_proxy_from_pac(kv["ProxyAutoConfigURLString"])
+        if pac_proxy:
+            return pac_proxy
+    return None
+
+
 def _discover_windows_system_proxy() -> str | None:
     """读取 Windows 系统代理设置（支持 Clash / Clash Verge / v2rayN 等任意端口及 PAC，无需开 TUN）。"""
     sig = _read_windows_system_proxy_signature()
@@ -379,10 +420,14 @@ def discover_proxy_url(*, allow_port_probe: bool = True) -> str | None:
         if normalized_env:
             return normalized_env
 
-    # 优先读取 Windows 系统代理（兼容任意端口的 Clash / Clash Verge / v2rayN / Mihomo）
+    # 优先读取系统代理（Windows 注册表 / macOS scutil，兼容任意端口的代理软件，无需开 TUN）
     win_proxy = _discover_windows_system_proxy()
     if win_proxy:
         return win_proxy
+
+    mac_proxy = _discover_macos_system_proxy()
+    if mac_proxy:
+        return mac_proxy
 
     if allow_port_probe:
         return _probe_common_local_proxy_ports()

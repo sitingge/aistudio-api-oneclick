@@ -1,9 +1,17 @@
 #!/bin/sh
 set -e
 
-CONFIG_FILE="${AISTUDIO_CONFIG_FILE:-/app/data/config.yaml}"
+DATA_DIR="${AISTUDIO_DATA_DIR:-/app/data}"
+CONFIG_FILE="${AISTUDIO_CONFIG_FILE:-${DATA_DIR}/config.yaml}"
 TEMPLATE_FILE="/app/defaults/config.yaml"
 FALLBACK_TEMPLATE="/app/config.yaml"
+
+mkdir -p "${DATA_DIR}/accounts" "${DATA_DIR}/waa_workers"
+
+if [ -d "$CONFIG_FILE" ]; then
+    echo "[entrypoint][错误] $CONFIG_FILE 是一个目录而不是文件（通常是宿主机不存在 config.yaml 时直接挂载单文件导致）。请改为仅挂载 - ./data:/app/data 后重试。" >&2
+    exit 1
+fi
 
 if [ ! -f "$CONFIG_FILE" ]; then
     if [ -f "$TEMPLATE_FILE" ]; then

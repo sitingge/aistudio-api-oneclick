@@ -17,7 +17,9 @@ import contextlib
 import json
 import os
 import re
+import shutil
 import subprocess
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -962,56 +964,98 @@ async def request_refresh(
 
 
 def _browser_roots() -> list[tuple[str, str, Path]]:
-    local = Path(os.environ.get("LOCALAPPDATA", ""))
+    if sys.platform == "win32":
+        local = Path(os.environ.get("LOCALAPPDATA", ""))
+        return [
+            ("edge", "Microsoft Edge", local / "Microsoft" / "Edge" / "User Data"),
+            ("chrome", "Google Chrome", local / "Google" / "Chrome" / "User Data"),
+        ]
+    if sys.platform == "darwin":
+        app_support = Path.home() / "Library" / "Application Support"
+        return [
+            ("edge", "Microsoft Edge", app_support / "Microsoft Edge"),
+            ("chrome", "Google Chrome", app_support / "Google" / "Chrome"),
+            ("chrome", "Chromium", app_support / "Chromium"),
+        ]
+    cfg = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
     return [
-        ("edge", "Microsoft Edge", local / "Microsoft" / "Edge" / "User Data"),
-        ("chrome", "Google Chrome", local / "Google" / "Chrome" / "User Data"),
+        ("edge", "Microsoft Edge", cfg / "microsoft-edge"),
+        ("chrome", "Google Chrome", cfg / "google-chrome"),
+        ("chrome", "Chromium", cfg / "chromium"),
     ]
 
 
 def _firefox_app_root() -> Path:
-    appdata = os.environ.get("APPDATA", "")
-    return Path(appdata) / "Mozilla" / "Firefox" if appdata else Path()
+    if sys.platform == "win32":
+        appdata = os.environ.get("APPDATA", "")
+        return Path(appdata) / "Mozilla" / "Firefox" if appdata else Path()
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "Firefox"
+    for cand in (
+        Path.home() / ".mozilla" / "firefox",
+        Path.home() / "snap" / "firefox" / "common" / ".mozilla" / "firefox",
+        Path.home() / ".var" / "app" / "org.mozilla.firefox" / ".mozilla" / "firefox",
+    ):
+        if cand.is_dir():
+            return cand
+    return Path.home() / ".mozilla" / "firefox"
+
+
+def _firefox_app_roots() -> list[Path]:
+    primary = _firefox_app_root()
+    candidates: list[Path] = []
+    if str(primary):
+        candidates.append(primary)
+    if sys.platform not in ("win32", "darwin"):
+        for cand in (
+            Path.home() / ".mozilla" / "firefox",
+            Path.home() / "snap" / "firefox" / "common" / ".mozilla" / "firefox",
+            Path.home() / ".var" / "app" / "org.mozilla.firefox" / ".mozilla" / "firefox",
+        ):
+            if cand not in candidates:
+                candidates.append(cand)
+    return [p for p in candidates if str(p) and p.is_dir()]
 
 
 def _iter_firefox_profiles() -> list[tuple[str, Path]]:
     """解析 Firefox profiles.ini，返回 (profile_name, profile_dir_path) 列表。"""
-    ff_root = _firefox_app_root()
-    if not str(ff_root) or not ff_root.is_dir():
-        return []
     results: list[tuple[str, Path]] = []
     seen_paths: set[str] = set()
-    ini_path = ff_root / "profiles.ini"
-    if ini_path.is_file():
-        parser = configparser.RawConfigParser()
-        with contextlib.suppress(Exception):
-            parser.read(ini_path, encoding="utf-8")
-            for section in parser.sections():
-                if not section.lower().startswith("profile"):
+    for ff_root in _firefox_app_roots():
+        ini_path = ff_root / "profiles.ini"
+        if ini_path.is_file():
+            parser = configparser.RawConfigParser()
+            with contextlib.suppress(Exception):
+                parser.read(ini_path, encoding="utf-8")
+                for section in parser.sections():
+                    if not section.lower().startswith("profile"):
+                        continue
+                    raw_path = (parser.get(section, "Path", fallback="") or "").strip()
+                    if not raw_path:
+                        continue
+                    is_rel = (
+                        parser.get(section, "IsRelative", fallback="1") or "1"
+                    ).strip()
+                    prof_path = (ff_root / raw_path) if is_rel == "1" else Path(raw_path)
+                    if not prof_path.is_dir():
+                        continue
+                    prof_name = (
+                        parser.get(section, "Name", fallback=prof_path.name)
+                        or prof_path.name
+                    ).strip()
+                    key = str(prof_path.resolve()).lower()
+                    if key not in seen_paths:
+                        seen_paths.add(key)
+                        results.append((prof_name, prof_path))
+        profiles_dir = ff_root / "Profiles"
+        if profiles_dir.is_dir():
+            for entry in sorted(profiles_dir.iterdir()):
+                if not entry.is_dir():
                     continue
-                raw_path = (parser.get(section, "Path", fallback="") or "").strip()
-                if not raw_path:
-                    continue
-                is_rel = (parser.get(section, "IsRelative", fallback="1") or "1").strip()
-                prof_path = (ff_root / raw_path) if is_rel == "1" else Path(raw_path)
-                if not prof_path.is_dir():
-                    continue
-                prof_name = (
-                    parser.get(section, "Name", fallback=prof_path.name) or prof_path.name
-                ).strip()
-                key = str(prof_path.resolve()).lower()
+                key = str(entry.resolve()).lower()
                 if key not in seen_paths:
                     seen_paths.add(key)
-                    results.append((prof_name, prof_path))
-    profiles_dir = ff_root / "Profiles"
-    if profiles_dir.is_dir():
-        for entry in sorted(profiles_dir.iterdir()):
-            if not entry.is_dir():
-                continue
-            key = str(entry.resolve()).lower()
-            if key not in seen_paths:
-                seen_paths.add(key)
-                results.append((entry.name, entry))
+                    results.append((entry.name, entry))
     return results
 
 
@@ -1059,61 +1103,95 @@ def _read_firefox_profile_instance_ids(profile_path: Path) -> list[str]:
 
 
 def find_real_browser_executable(preferred: str | None = None) -> str | None:
-    """查找本机真实 Chrome / Edge / Firefox 可执行文件路径（不带自动化标志）。"""
+    """查找本机真实 Chrome / Edge / Firefox 可执行文件路径（跨 Windows / macOS / Linux）。"""
     prefs = load_launcher_prefs()
     choice = (preferred or str(prefs.get("browser") or "")).strip().lower()
 
-    edge_candidates = [
-        Path(os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)"))
-        / "Microsoft"
-        / "Edge"
-        / "Application"
-        / "msedge.exe",
-        Path(os.environ.get("PROGRAMFILES", r"C:\Program Files"))
-        / "Microsoft"
-        / "Edge"
-        / "Application"
-        / "msedge.exe",
-        Path(os.environ.get("LOCALAPPDATA", ""))
-        / "Microsoft"
-        / "Edge"
-        / "Application"
-        / "msedge.exe",
-    ]
-    chrome_candidates = [
-        Path(os.environ.get("PROGRAMFILES", r"C:\Program Files"))
-        / "Google"
-        / "Chrome"
-        / "Application"
-        / "chrome.exe",
-        Path(os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)"))
-        / "Google"
-        / "Chrome"
-        / "Application"
-        / "chrome.exe",
-        Path(os.environ.get("LOCALAPPDATA", ""))
-        / "Google"
-        / "Chrome"
-        / "Application"
-        / "chrome.exe",
-    ]
-    firefox_candidates = [
-        Path(os.environ.get("PROGRAMFILES", r"C:\Program Files"))
-        / "Mozilla Firefox"
-        / "firefox.exe",
-        Path(os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)"))
-        / "Mozilla Firefox"
-        / "firefox.exe",
-        Path(os.environ.get("LOCALAPPDATA", ""))
-        / "Mozilla Firefox"
-        / "firefox.exe",
-        Path(os.environ.get("PROGRAMFILES", r"C:\Program Files"))
-        / "Firefox Developer Edition"
-        / "firefox.exe",
-        Path(os.environ.get("PROGRAMFILES", r"C:\Program Files"))
-        / "Firefox Nightly"
-        / "firefox.exe",
-    ]
+    if sys.platform == "win32":
+        edge_candidates: list[Path | str] = [
+            Path(os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)"))
+            / "Microsoft"
+            / "Edge"
+            / "Application"
+            / "msedge.exe",
+            Path(os.environ.get("PROGRAMFILES", r"C:\Program Files"))
+            / "Microsoft"
+            / "Edge"
+            / "Application"
+            / "msedge.exe",
+            Path(os.environ.get("LOCALAPPDATA", ""))
+            / "Microsoft"
+            / "Edge"
+            / "Application"
+            / "msedge.exe",
+        ]
+        chrome_candidates: list[Path | str] = [
+            Path(os.environ.get("PROGRAMFILES", r"C:\Program Files"))
+            / "Google"
+            / "Chrome"
+            / "Application"
+            / "chrome.exe",
+            Path(os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)"))
+            / "Google"
+            / "Chrome"
+            / "Application"
+            / "chrome.exe",
+            Path(os.environ.get("LOCALAPPDATA", ""))
+            / "Google"
+            / "Chrome"
+            / "Application"
+            / "chrome.exe",
+        ]
+        firefox_candidates: list[Path | str] = [
+            Path(os.environ.get("PROGRAMFILES", r"C:\Program Files"))
+            / "Mozilla Firefox"
+            / "firefox.exe",
+            Path(os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)"))
+            / "Mozilla Firefox"
+            / "firefox.exe",
+            Path(os.environ.get("LOCALAPPDATA", ""))
+            / "Mozilla Firefox"
+            / "firefox.exe",
+            Path(os.environ.get("PROGRAMFILES", r"C:\Program Files"))
+            / "Firefox Developer Edition"
+            / "firefox.exe",
+            Path(os.environ.get("PROGRAMFILES", r"C:\Program Files"))
+            / "Firefox Nightly"
+            / "firefox.exe",
+        ]
+    elif sys.platform == "darwin":
+        edge_candidates = [
+            Path("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+            Path.home() / "Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        ]
+        chrome_candidates = [
+            Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            Path.home() / "Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            Path("/Applications/Chromium.app/Contents/MacOS/Chromium"),
+        ]
+        firefox_candidates = [
+            Path("/Applications/Firefox.app/Contents/MacOS/firefox"),
+            Path.home() / "Applications/Firefox.app/Contents/MacOS/firefox",
+            Path("/Applications/Firefox Developer Edition.app/Contents/MacOS/firefox"),
+            Path("/Applications/Firefox Nightly.app/Contents/MacOS/firefox"),
+        ]
+    else:
+        edge_candidates = [
+            p
+            for name in ("microsoft-edge", "microsoft-edge-stable", "microsoft-edge-beta")
+            if (p := shutil.which(name))
+        ]
+        chrome_candidates = [
+            p
+            for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser")
+            if (p := shutil.which(name))
+        ]
+        firefox_candidates = [
+            p
+            for name in ("firefox", "firefox-esr", "firefox-developer-edition")
+            if (p := shutil.which(name))
+        ]
+
     if choice == "firefox":
         ordered = firefox_candidates + edge_candidates + chrome_candidates
     elif choice == "chrome":
@@ -1121,8 +1199,9 @@ def find_real_browser_executable(preferred: str | None = None) -> str | None:
     else:
         ordered = edge_candidates + chrome_candidates + firefox_candidates
     for cand in ordered:
-        if str(cand) and cand.is_file():
-            return str(cand)
+        cand_path = Path(cand)
+        if str(cand_path) and cand_path.is_file():
+            return str(cand_path)
     return None
 
 
@@ -1466,7 +1545,7 @@ def open_pg_in_real_browser(
     try:
         if exe:
             is_firefox = (preferred_browser or "").strip().lower() == "firefox" or (
-                Path(exe).name.lower() == "firefox.exe"
+                Path(exe).stem.lower().startswith("firefox")
             )
             args = [exe]
             if profile_dir:
@@ -1484,6 +1563,20 @@ def open_pg_in_real_browser(
         if hasattr(os, "startfile"):
             os.startfile(url)  # type: ignore[attr-defined]
             return {"ok": True, "browser_exe": "system-default", "url": url}
+        if sys.platform == "darwin" and shutil.which("open"):
+            subprocess.Popen(
+                ["open", url],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return {"ok": True, "browser_exe": "open", "url": url}
+        if shutil.which("xdg-open"):
+            subprocess.Popen(
+                ["xdg-open", url],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return {"ok": True, "browser_exe": "xdg-open", "url": url}
         return {"ok": False, "error": "当前系统未找到 Chrome / Edge / Firefox 可执行文件"}
     except Exception as exc:
         return {"ok": False, "error": f"打开真实浏览器失败: {exc}"}

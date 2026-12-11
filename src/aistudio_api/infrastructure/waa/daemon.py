@@ -102,10 +102,9 @@ class LocalSignerProcess:
     def _build_command(
         self, bin_path: Path, *, proxy_override: str | None = None
     ) -> list[str]:
-        from aistudio_api.config import get_current_proxy_url
+        from aistudio_api.config import get_current_proxy_url, resolve_data_dir
 
-        root_dir = _repo_root()
-        state_dir = root_dir / "data" / "waa_workers"
+        state_dir = resolve_data_dir() / "waa_workers"
         state_dir.mkdir(parents=True, exist_ok=True)
         cmd = [str(bin_path), "-state-dir", str(state_dir)]
         proxy = (
@@ -157,6 +156,10 @@ class LocalSignerProcess:
                     for cert_cand in (
                         Path(prefix) / "etc" / "tls" / "cert.pem" if prefix else None,
                         Path("/data/data/com.termux/files/usr/etc/tls/cert.pem"),
+                        Path("/etc/ssl/certs/ca-certificates.crt"),
+                        Path("/etc/pki/tls/certs/ca-bundle.crt"),
+                        Path("/etc/ssl/ca-bundle.pem"),
+                        Path("/etc/ssl/cert.pem"),
                     ):
                         if cert_cand is not None and cert_cand.is_file():
                             child_env["SSL_CERT_FILE"] = str(cert_cand)
@@ -167,6 +170,7 @@ class LocalSignerProcess:
                         Path(prefix) / "etc" / "tls" / "certs" if prefix else None,
                         Path("/data/data/com.termux/files/usr/etc/tls/certs"),
                         Path("/system/etc/security/cacerts"),
+                        Path("/etc/ssl/certs"),
                     ):
                         if dir_cand is not None and dir_cand.is_dir():
                             child_env["SSL_CERT_DIR"] = str(dir_cand)

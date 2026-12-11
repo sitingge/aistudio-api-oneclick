@@ -1,24 +1,38 @@
 services:
   aistudio-api:
-    build: .
+    build:
+      context: .
+      dockerfile: Dockerfile
+      # 国内构建网络受限时可取消注释透传代理与 PyPI 镜像：
+      # args:
+      #   HTTP_PROXY: http://host.docker.internal:7897
+      #   HTTPS_PROXY: http://host.docker.internal:7897
+      #   PIP_INDEX_URL: https://pypi.tuna.tsinghua.edu.cn/simple
     container_name: aistudio-api
     restart: unless-stopped
     ports:
-      - "8080:8080"    # API server
+      - "${AISTUDIO_PORT:-8080}:${AISTUDIO_PORT:-8080}"
+    extra_hosts:
+      # 允许 Linux Docker 容器通过 host.docker.internal 访问宿主机代理（Clash / v2rayN 等）
+      - "host.docker.internal:host-gateway"
     volumes:
-      - ./data:/app/data           # Account data, stats.json and rotator_state.json persistence
-      - ./config.yaml:/app/config.yaml  # Model configuration file
-      - ./.env:/app/.env:ro        # Environment config (read-only)
+      # 统一持久化：账号池、统计、状态与 config.yaml 均保存在 ./data 中，首次启动自动初始化 config.yaml
+      - ./data:/app/data
     environment:
-      - AISTUDIO_PORT=8080
+      - AISTUDIO_PORT=${AISTUDIO_PORT:-8080}
       - AISTUDIO_DATA_DIR=/app/data
       - AISTUDIO_ACCOUNTS_DIR=/app/data/accounts
       - AISTUDIO_STATS_FILE=/app/data/stats.json
       - AISTUDIO_ROTATOR_STATE_FILE=/app/data/rotator_state.json
-      - AISTUDIO_CONFIG_FILE=/app/config.yaml
+      - AISTUDIO_CONFIG_FILE=/app/data/config.yaml
+      - AISTUDIO_TIMEZONE=${AISTUDIO_TIMEZONE:-Asia/Shanghai}
+      - AISTUDIO_WEB_PASSWORD=${AISTUDIO_WEB_PASSWORD:-}
+      - AISTUDIO_PROXY=${AISTUDIO_PROXY:-}
+      - HTTP_PROXY=${HTTP_PROXY:-}
+      - HTTPS_PROXY=${HTTPS_PROXY:-}
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8080/v1beta/models"]
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${AISTUDIO_PORT:-8080}/health || exit 1"]
       interval: 30s
       timeout: 10s
-      start_period: 10s
+      start_period: 15s
       retries: 3

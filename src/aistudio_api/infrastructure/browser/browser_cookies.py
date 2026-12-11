@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import sqlite3
+import sys
 import tempfile
 from pathlib import Path
 
@@ -40,54 +41,91 @@ GOOGLE_COOKIE_NAMES = {
 
 
 def _profile_roots() -> list[Path]:
-    local = os.environ.get("LOCALAPPDATA", "")
     roots: list[Path] = []
-    if local:
-        roots.append(Path(local) / "Google" / "Chrome" / "User Data")
-        roots.append(Path(local) / "Microsoft" / "Edge" / "User Data")
+    if sys.platform == "win32":
+        local = os.environ.get("LOCALAPPDATA", "")
+        if local:
+            roots.append(Path(local) / "Google" / "Chrome" / "User Data")
+            roots.append(Path(local) / "Microsoft" / "Edge" / "User Data")
+    elif sys.platform == "darwin":
+        app_support = Path.home() / "Library" / "Application Support"
+        roots.extend(
+            [
+                app_support / "Google" / "Chrome",
+                app_support / "Microsoft Edge",
+                app_support / "Chromium",
+            ]
+        )
+    else:
+        cfg = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+        roots.extend(
+            [
+                cfg / "google-chrome",
+                cfg / "microsoft-edge",
+                cfg / "chromium",
+            ]
+        )
+    return [r for r in roots if r.is_dir()]
+
+
+def _firefox_app_roots() -> list[Path]:
+    roots: list[Path] = []
+    if sys.platform == "win32":
+        appdata = os.environ.get("APPDATA", "")
+        if appdata:
+            roots.append(Path(appdata) / "Mozilla" / "Firefox")
+    elif sys.platform == "darwin":
+        roots.append(Path.home() / "Library" / "Application Support" / "Firefox")
+    else:
+        home = Path.home()
+        roots.extend(
+            [
+                home / ".mozilla" / "firefox",
+                home / "snap" / "firefox" / "common" / ".mozilla" / "firefox",
+                home / ".var" / "app" / "org.mozilla.firefox" / ".mozilla" / "firefox",
+            ]
+        )
     return [r for r in roots if r.is_dir()]
 
 
 def _firefox_profiles() -> list[tuple[str, Path]]:
-    appdata = os.environ.get("APPDATA", "")
-    if not appdata:
-        return []
-    ff_root = Path(appdata) / "Mozilla" / "Firefox"
-    if not ff_root.is_dir():
-        return []
     out: list[tuple[str, Path]] = []
     seen: set[str] = set()
-    ini_path = ff_root / "profiles.ini"
-    if ini_path.is_file():
-        parser = configparser.RawConfigParser()
-        with contextlib.suppress(Exception):
-            parser.read(ini_path, encoding="utf-8")
-            for section in parser.sections():
-                if not section.lower().startswith("profile"):
+    for ff_root in _firefox_app_roots():
+        ini_path = ff_root / "profiles.ini"
+        if ini_path.is_file():
+            parser = configparser.RawConfigParser()
+            with contextlib.suppress(Exception):
+                parser.read(ini_path, encoding="utf-8")
+                for section in parser.sections():
+                    if not section.lower().startswith("profile"):
+                        continue
+                    raw_path = (parser.get(section, "Path", fallback="") or "").strip()
+                    if not raw_path:
+                        continue
+                    is_rel = (
+                        parser.get(section, "IsRelative", fallback="1") or "1"
+                    ).strip()
+                    prof_path = (ff_root / raw_path) if is_rel == "1" else Path(raw_path)
+                    if not prof_path.is_dir():
+                        continue
+                    prof_name = (
+                        parser.get(section, "Name", fallback=prof_path.name)
+                        or prof_path.name
+                    ).strip()
+                    key = str(prof_path.resolve()).lower()
+                    if key not in seen:
+                        seen.add(key)
+                        out.append((prof_name, prof_path))
+        profiles_dir = ff_root / "Profiles"
+        if profiles_dir.is_dir():
+            for entry in sorted(profiles_dir.iterdir()):
+                if not entry.is_dir():
                     continue
-                raw_path = (parser.get(section, "Path", fallback="") or "").strip()
-                if not raw_path:
-                    continue
-                is_rel = (parser.get(section, "IsRelative", fallback="1") or "1").strip()
-                prof_path = (ff_root / raw_path) if is_rel == "1" else Path(raw_path)
-                if not prof_path.is_dir():
-                    continue
-                prof_name = (
-                    parser.get(section, "Name", fallback=prof_path.name) or prof_path.name
-                ).strip()
-                key = str(prof_path.resolve()).lower()
+                key = str(entry.resolve()).lower()
                 if key not in seen:
                     seen.add(key)
-                    out.append((prof_name, prof_path))
-    profiles_dir = ff_root / "Profiles"
-    if profiles_dir.is_dir():
-        for entry in sorted(profiles_dir.iterdir()):
-            if not entry.is_dir():
-                continue
-            key = str(entry.resolve()).lower()
-            if key not in seen:
-                seen.add(key)
-                out.append((entry.name, entry))
+                    out.append((entry.name, entry))
     return out
 
 
@@ -95,7 +133,7 @@ def list_browser_profiles() -> list[dict[str, object]]:
     """列出本机可用浏览器 profile（含 Chrome/Edge Cookies 与 Firefox cookies.sqlite 路径）。"""
     rows: list[dict[str, object]] = []
     for root in _profile_roots():
-        browser = "chrome" if "Chrome" in root.parts else "edge"
+        browser = "edge" if "edge" in str(root).lower() else "chrome"
         for entry in sorted(root.iterdir()):
             if not entry.is_dir():
                 continue
@@ -129,6 +167,8 @@ def list_browser_profiles() -> list[dict[str, object]]:
 
 def _dpapi_unprotect(blob: bytes) -> bytes:
     """用 Windows DPAPI 解出 Chrome/Edge 的 AES 主密钥。"""
+    if os.name != "nt":
+        raise OSError("非 Windows 平台不支持 DPAPI 解密")
     import ctypes
     from ctypes import wintypes
 
@@ -198,6 +238,8 @@ def _decrypt_value(encrypted: bytes, master_key: bytes | None) -> str:
 
 def _copy_shared(src: Path, dst: Path) -> bool:
     """按共享读方式复制文件（浏览器会独占 Cookies 数据库）。"""
+    if os.name != "nt":
+        return False
     import ctypes
     from ctypes import wintypes
 

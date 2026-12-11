@@ -81,7 +81,7 @@ if [ "$RUN_TESTS" -eq 1 ]; then
   echo ""
   echo "[验证] 运行 Go 与 Python 测试套件..."
   bash "${PROJECT_ROOT}/waa-signer/build.sh" --test "${PROXY_ARG[@]}"
-  uv run --no-sync pytest
+  uv run --no-sync --with pytest --with pytest-asyncio pytest
 fi
 
 echo ""

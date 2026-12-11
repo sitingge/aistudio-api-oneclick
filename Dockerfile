@@ -1,5 +1,18 @@
-# Stage 1: Build native Go WAA signer daemon
-FROM golang:1.27-bookworm AS signer-builder
+# Stage 1: Build native Go WAA signer daemon (static musl ELF binary)
+ARG GO_IMAGE=golang:1.27-bookworm
+FROM ${GO_IMAGE} AS signer-builder
+
+ARG ZIG_VERSION=0.17.1
+ARG HTTP_PROXY=""
+ARG HTTPS_PROXY=""
+ARG ALL_PROXY=""
+ARG GOPROXY=""
+
+ENV GOTOOLCHAIN=auto \
+    HTTP_PROXY=${HTTP_PROXY} \
+    HTTPS_PROXY=${HTTPS_PROXY} \
+    ALL_PROXY=${ALL_PROXY} \
+    GOPROXY=${GOPROXY}
 
 WORKDIR /build
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -9,65 +22,78 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     file \
     && rm -rf /var/lib/apt/lists/* \
-    && curl -fsSL https://ziglang.org/download/0.16.0/zig-$(uname -m)-linux-0.16.0.tar.xz | tar -xJ -C /opt \
-    && mv /opt/zig-* /opt/zig \
-    && ln -s /opt/zig/zig /usr/local/bin/zig
+    && ZIG_ARCH="$(uname -m)" \
+    && ZIG_TAR="zig-${ZIG_ARCH}-linux-${ZIG_VERSION}.tar.xz" \
+    && (curl -fsSL --retry 2 --connect-timeout 15 --max-time 240 "https://ziglang.org/download/${ZIG_VERSION}/${ZIG_TAR}" -o /tmp/zig.tar.xz \
+        || curl -fsSL --retry 2 --connect-timeout 15 --max-time 240 "https://ghproxy.net/https://ziglang.org/download/${ZIG_VERSION}/${ZIG_TAR}" -o /tmp/zig.tar.xz) \
+    && mkdir -p /opt/zig \
+    && tar -xJf /tmp/zig.tar.xz --strip-components=1 -C /opt/zig \
+    && rm -f /tmp/zig.tar.xz \
+    && ln -sf /opt/zig/zig /usr/local/bin/zig
 
 COPY waa-signer/ waa-signer/
 WORKDIR /build/waa-signer
-RUN if [ ! -f "bin/waa-signer" ] || ! file bin/waa-signer | grep -q "ELF"; then \
-        chmod +x build.sh && ./build.sh; \
-    fi
+RUN rm -f bin/waa-signer.exe \
+    && sed -i 's/\r$//' build.sh \
+    && chmod +x build.sh \
+    && if [ ! -f "bin/waa-signer" ] || ! file bin/waa-signer | grep -q "ELF"; then \
+        ./build.sh; \
+    fi \
+    && chmod +x bin/waa-signer \
+    && ./bin/waa-signer -check
 
 # Stage 2: Runtime Python environment
-# Use Debian 12 (bookworm) explicitly so package names stay stable.
-FROM python:3.11-slim-bookworm
+ARG PYTHON_IMAGE=python:3.11-slim-bookworm
+FROM ${PYTHON_IMAGE}
 
-# Set environment variables
+ARG PIP_INDEX_URL=""
+
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    AISTUDIO_PORT=8080 \
     AISTUDIO_DATA_DIR=/app/data \
+    AISTUDIO_ACCOUNTS_DIR=/app/data/accounts \
+    AISTUDIO_STATS_FILE=/app/data/stats.json \
+    AISTUDIO_ROTATOR_STATE_FILE=/app/data/rotator_state.json \
     AISTUDIO_CONFIG_FILE=/app/data/config.yaml
 
-# Install minimal system dependencies for HTTPS and healthchecks
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
     && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /app
 
-# Copy requirements first for better caching
-COPY requirements.txt .
+# Install Python runtime dependencies first for Docker layer caching
+COPY requirements.txt pyproject.toml ./
+RUN if [ -n "${PIP_INDEX_URL}" ]; then \
+        pip install --no-cache-dir -i "${PIP_INDEX_URL}" -r requirements.txt; \
+    else \
+        pip install --no-cache-dir -r requirements.txt; \
+    fi
 
-# Install Python dependencies
-RUN pip install --no-cache-dir -r requirements.txt
-
-# Copy application code and default configuration template
-# Copy precompiled native WAA signer service from builder stage
+# Copy precompiled native Linux WAA signer binary from builder stage
 COPY --from=signer-builder /build/waa-signer/bin/waa-signer /app/waa-signer/bin/waa-signer
-RUN chmod +x /app/waa-signer/bin/waa-signer
 
-# Copy application code and default configuration template
+# Copy application code, prebuilt Web UI static assets, extensions, and clean default config template
 COPY src/ src/
-COPY main.py .
-COPY config.yaml /app/defaults/config.yaml
-COPY config.yaml /app/config.yaml
+COPY extension/ extension/
+COPY extension-firefox/ extension-firefox/
+COPY scripts/updater.py scripts/updater.py
+COPY main.py VERSION.txt ./
+COPY defaults/config.yaml /app/defaults/config.yaml
 COPY docker-entrypoint.sh /app/docker-entrypoint.sh
-# Create necessary directories
-RUN mkdir -p /app/data /tmp
 
-# Set permissions
-RUN chmod +x /app/main.py /app/docker-entrypoint.sh
+RUN sed -i 's/\r$//' /app/docker-entrypoint.sh \
+    && mkdir -p /app/data/accounts /app/data/waa_workers /tmp \
+    && chmod +x /app/main.py /app/docker-entrypoint.sh /app/waa-signer/bin/waa-signer
 
-# Expose API server port
 EXPOSE 8080
 
-# Health check
-HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-    CMD curl -f http://localhost:8080/health || exit 1
+HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \
+    CMD curl -fsS "http://127.0.0.1:${AISTUDIO_PORT:-8080}/health" || exit 1
 
-# Container entrypoint and default command
 ENTRYPOINT ["/app/docker-entrypoint.sh"]
-CMD ["python3", "main.py", "server", "--port", "8080"]
+CMD ["sh", "-c", "exec python3 main.py server --port ${AISTUDIO_PORT:-8080}"]

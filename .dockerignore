@@ -8,41 +8,51 @@
 *.swp
 *.swo
 
-# Python
-__pycache__
+# Python & local environments
+.venv/
+__pycache__/
 *.pyc
 *.pyo
-*.egg-info
-dist
-build
-.pytest_cache
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
 
-# Environment (use .env.example as reference, mount .env at runtime)
+# Local runtime data, logs & dumps (never bake personal cookies/accounts into image)
+data/
+dumps/
+config.yaml
 .env
 .env.local
-
-# Logs
 *.log
 server.log
 server.pid
-
-# Test files
-test_*.py
-tests/
-
-# Temporary files
-/tmp
 snapshot_*.log
 
-# Documentation
+# Frontend source & node_modules (prebuilt UI is already in src/aistudio_api/static/)
+web/
+
+# Windows-only packaging & binaries
+*.bat
+*.cmd
+*.ps1
+*.zip
+waa-signer/.deps/
+waa-signer/bin/waa-signer.exe
+
+# Tests & docs
+test_*.py
+tests/
 docs/
 *.md
 !README.md
 
-# Development scripts
+# Local scripts (only scripts/updater.py is copied explicitly if needed)
 scripts/
+!scripts/updater.py
 
-# Docker
+# Docker files
 Dockerfile
-docker-compose.yml
+docker-compose*.yml
 .dockerignore
