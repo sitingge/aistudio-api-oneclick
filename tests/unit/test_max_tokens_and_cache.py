@@ -87,3 +87,35 @@ async def test_static_assets_return_no_cache_revalidate_header() -> None:
     cc = (resp.headers.get("cache-control") or "").lower()
     assert "no-cache" in cc
     assert "must-revalidate" in cc
+
+
+def test_dump_excludes_polling_and_extension_wait_paths() -> None:
+    from aistudio_api.api.app import _is_dump_excluded_path
+
+    # 25s 扩展长轮询、面板轮询与静态资源必须排除，避免 dumps/ 堆积垃圾文件
+    for excluded in (
+        "/pool/extension/wait",
+        "/pool/extension/sync",
+        "/pool/overview",
+        "/pool/activity",
+        "/pool/logs",
+        "/pool/quota-reset",
+        "/api/accounts",
+        "/health",
+        "/auth/check",
+        "/assets/index.js",
+        "/favicon.ico",
+        "/",
+        "/accounts",
+    ):
+        assert _is_dump_excluded_path(excluded) is True, excluded
+
+    # 真实模型 API 请求仍正常转储
+    for included in (
+        "/v1/chat/completions",
+        "/v1/models",
+        "/v1beta/models/gemini-4-neon:streamGenerateContent",
+        "/v1beta/models/gemini-3.8-flash:generateContent",
+        "/v1beta/decisions",
+    ):
+        assert _is_dump_excluded_path(included) is False, included

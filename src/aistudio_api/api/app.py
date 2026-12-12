@@ -358,6 +358,34 @@ _QUIET_PATHS = (
     "/health",
 )
 
+_DUMP_EXCLUDED_PREFIXES = (
+    *_QUIET_PATHS,
+    "/static",
+    "/assets",
+    "/pool/extension/",
+    "/pool/quota-reset",
+    "/pool/experimental-routing",
+    "/pool/network-info",
+    "/auth/",
+    "/stats",
+)
+_DUMP_EXCLUDED_EXACT = frozenset(
+    {
+        "/",
+        "/favicon.ico",
+        "/accounts",
+        "/cookies",
+        "/diagnostics",
+        "/settings",
+        "/login",
+    }
+)
+
+
+def _is_dump_excluded_path(path: str) -> bool:
+    """静态资源、前端 SPA 页面与后台/扩展长轮询接口不参与 dump，避免 dumps/ 每 25s 生成垃圾文件。"""
+    return path in _DUMP_EXCLUDED_EXACT or path.startswith(_DUMP_EXCLUDED_PREFIXES)
+
 
 def _log_request_line(request: Request, path: str, response, elapsed_ms: float) -> None:
     """轮询类接口的 2xx 只记 debug，避免日志被前端刷新刷屏；出错照常 info/warning。"""
@@ -589,8 +617,9 @@ async def logging_and_dump_middleware(request, call_next):
     path = request.url.path
 
     is_static = path.startswith(("/static", "/assets")) or path in ("/favicon.ico",)
-    console_dump = is_dump_requests_enabled() and not is_static
-    file_dump = is_dump_to_file_enabled() and not is_static
+    dump_excluded = _is_dump_excluded_path(path)
+    console_dump = is_dump_requests_enabled() and not dump_excluded
+    file_dump = is_dump_to_file_enabled() and not dump_excluded
     dump_enabled = console_dump or file_dump
 
     req_id = ""
