@@ -213,6 +213,10 @@ def _build_stream_response(
 
     async def event_stream() -> AsyncGenerator[str, None]:
         finish_reason: str | None = None
+        # Gemini 一个 SSE 事件只吐一个 functionCall，而 openai_compat 里的 index
+        # 是「本事件内」的序号，跨事件恒为 0。客户端按 index 累加 arguments，
+        # 会把多个不同 tool call 的参数拼成一条。这里统一改成跨事件全局递增。
+        tool_call_seq = 0
         role_sent = False
         last_usage: dict[str, Any] | None = None
         recovered_usage: dict[str, Any] | None = None
@@ -303,6 +307,12 @@ def _build_stream_response(
                 if fr:
                     finish_reason = fr
                 if delta:
+                    # 把本事件内从 0 开始的 index 重排到全局序号，避免跨事件撞车。
+                    pending_calls = delta.get("tool_calls")
+                    if pending_calls:
+                        for call in pending_calls:
+                            call["index"] = tool_call_seq
+                            tool_call_seq += 1
                     async for chunk in emit(delta):
                         yield chunk
         except Exception as exc:  # 流中断保留异常，稍后决定是重试还是报错
@@ -430,6 +440,10 @@ def _build_stream_response(
                 yield chunk
 
         final_finish = finish_reason or "stop"
+        # Gemini 把 functionCall 和 finishReason 拆在不同 SSE 事件里发，
+        # 事件内的 "tool_calls 覆盖 stop" 修正永远命中不到。流末尾统一补判。
+        if tool_call_seq > 0 and final_finish == "stop":
+            final_finish = "tool_calls"
         if final_finish not in ("stop", "length", "tool_calls"):
             final_finish = "stop"
         yield (
