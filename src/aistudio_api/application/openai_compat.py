@@ -215,6 +215,61 @@ def _tool_call_name_map(messages: list[dict[str, Any]]) -> dict[str, str]:
     return mapping
 
 
+def _sanitize_gemini_schema(node: Any) -> Any:
+    """净化 JSON Schema，剔除 Gemini GenerateContentRequest 会硬拒的写法。
+
+    Gemini 对 functionDeclarations[].parameters 的校验比 OpenAI 严格得多，
+    客户端（如 DeepSeek Harness）里合法的 schema 到这里会直接 400：
+      - enum 含空字符串 → "enum[0]: cannot be empty"
+      - enum 全被剥空 → 整个键必须删掉
+      - required 为空数组 → 部分版本拒收
+      - additionalProperties / $schema / $ref / definitions / const 不被支持
+    """
+    if isinstance(node, list):
+        return [_sanitize_gemini_schema(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+
+    cleaned: dict[str, Any] = {}
+    for key, value in node.items():
+        if key in ("$schema", "$id", "$comment", "additionalProperties", "definitions", "$defs"):
+            continue
+        if key == "const":
+            # Gemini 不认 const，退化成单值 enum
+            if isinstance(value, (str, int, float, bool)) and str(value) != "":
+                cleaned["enum"] = [value]
+            continue
+        if key == "enum":
+            if not isinstance(value, list):
+                continue
+            values = [
+                v
+                for v in value
+                if v is not None and not (isinstance(v, str) and v == "")
+            ]
+            if values:
+                cleaned["enum"] = [_sanitize_gemini_schema(v) for v in values]
+            # 全被剥空就丢掉这个键，而不是留一个空 enum
+            continue
+        if key == "required":
+            if isinstance(value, list):
+                values = [v for v in value if isinstance(v, str) and v]
+                if values:
+                    cleaned["required"] = values
+            continue
+        if key == "properties" and isinstance(value, dict):
+            props = {
+                k: _sanitize_gemini_schema(v)
+                for k, v in value.items()
+                if isinstance(k, str) and k
+            }
+            if props:
+                cleaned["properties"] = props
+            continue
+        cleaned[key] = _sanitize_gemini_schema(value)
+    return cleaned
+
+
 def _convert_tools(
     payload: dict[str, Any],
 ) -> tuple[list[GeminiTool] | None, dict[str, Any] | None]:
@@ -233,7 +288,8 @@ def _convert_tools(
             decl["description"] = desc
         params = func.get("parameters")
         if isinstance(params, dict) and params:
-            decl["parameters"] = params
+            # 必须深拷贝后再净化，否则会污染调用方传入的 payload
+            decl["parameters"] = _sanitize_gemini_schema(params)
         declarations.append(decl)
 
     # legacy functions 字段
@@ -247,7 +303,7 @@ def _convert_tools(
         if isinstance(func.get("description"), str):
             decl["description"] = func["description"]
         if isinstance(func.get("parameters"), dict):
-            decl["parameters"] = func["parameters"]
+            decl["parameters"] = _sanitize_gemini_schema(func["parameters"])
         declarations.append(decl)
 
     tools: list[GeminiTool] | None = (
