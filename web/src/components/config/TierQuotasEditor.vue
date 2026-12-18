@@ -40,9 +40,14 @@ const STANDARD_TIERS = ['Free', 'Plus', 'Pro', 'Ultra', 'Ultra_20X']
 const TOKEN_PRESETS = [
   { label: '500万', value: 5_000_000 },
   { label: '1000万', value: 10_000_000 },
+  { label: '1100万', value: 11_000_000 },
   { label: '1300万', value: 13_000_000 },
   { label: '1500万', value: 15_000_000 },
+  { label: '1600万', value: 16_000_000 },
+  { label: '2000万', value: 20_000_000 },
   { label: '2500万', value: 25_000_000 },
+  { label: '3000万', value: 30_000_000 },
+  { label: '3500万', value: 35_000_000 },
   { label: '不限', value: null },
 ]
 

@@ -283,22 +283,69 @@ tier_quotas:
 
 
 def test_repo_config_matches_playground_quotas_and_paid_tiers(monkeypatch):
-    repo_config = Path(__file__).resolve().parents[2] / "config.yaml"
+    repo_root = Path(__file__).resolve().parents[2]
+    repo_config = repo_root / "config.yaml"
+    defaults_config = repo_root / "defaults" / "config.yaml"
     monkeypatch.setenv("AISTUDIO_CONFIG_FILE", str(repo_config))
 
     invalidate_config_cache()
 
-    assert resolve_tier_quota_limits("Free", "gemini-4-hydrogen", config_path=repo_config) == (
-        resolve_tier_quota_limits("Free", "models/gemini-4-hydrogen", config_path=repo_config)
-    )
-    assert resolve_tier_quota_limits("Free", "gemini-4-hydrogen", config_path=repo_config).daily_limit == 50
-    assert resolve_tier_quota_limits("Free", "gemini-4-hydrogen", config_path=repo_config).daily_token_limit == 10_000_000
-    assert resolve_tier_quota_limits("Pro", "gemini-4-hydrogen", config_path=repo_config).daily_limit == 100
-    assert resolve_tier_quota_limits("Pro", "gemini-4-hydrogen", config_path=repo_config).daily_token_limit == 25_000_000
-    assert resolve_tier_quota_limits("Ultra", "gemini-4-carbon", config_path=repo_config).daily_limit == 200
-    assert resolve_tier_quota_limits("Ultra_20X", "gemini-4-carbon", config_path=repo_config).daily_limit == 200
-    assert resolve_tier_quota_limits("Ultra", "gemini-3.1-pro-preview", config_path=repo_config).daily_limit == 100
-    assert resolve_tier_quota_limits("Ultra_20X", "gemini-3.1-pro-preview", config_path=repo_config).daily_limit == 100
+    expected_quotas: dict[str, list[tuple[str, int, int]]] = {
+        "Free": [
+            ("gemini-4-hydrogen", 50, 10_000_000),
+            ("gemini-3.8-flash", 50, 5_000_000),
+            ("gemini-3.6-flash", 50, 5_000_000),
+            ("gemini-3-flash-preview", 50, 5_000_000),
+            ("gemini-3.5-flash-lite", 100, 11_000_000),
+            ("gemini-3.1-flash-lite", 100, 5_000_000),
+            ("gemini-3.1-flash-lite-preview", 100, 5_000_000),
+        ],
+        "Pro": [
+            ("gemini-4-argon", 50, 15_000_000),
+            ("gemini-4-neon", 50, 15_000_000),
+            ("gemini-4-hydrogen", 100, 25_000_000),
+            ("gemini-3.1-pro-preview", 50, 13_000_000),
+            ("gemini-3.8-flash", 100, 25_000_000),
+            ("gemini-3.6-flash", 100, 25_000_000),
+            ("gemini-3-flash-preview", 100, 11_000_000),
+            ("gemini-3.5-flash-lite", 100, 25_000_000),
+            ("gemini-3.1-flash-lite", 100, 11_000_000),
+        ],
+        "Ultra": [
+            ("gemini-4-argon", 150, 20_000_000),
+            ("gemini-4-carbon", 150, 20_000_000),
+            ("gemini-4-neon", 150, 20_000_000),
+            ("gemini-4-hydrogen", 150, 35_000_000),
+            ("gemini-3.1-pro-preview", 100, 16_000_000),
+            ("gemini-3.8-flash", 150, 30_000_000),
+            ("gemini-3.6-flash", 150, 30_000_000),
+            ("gemini-3-flash-preview", 150, 15_000_000),
+            ("gemini-3.5-flash-lite", 150, 30_000_000),
+            ("gemini-3.1-flash-lite", 150, 15_000_000),
+        ],
+        "Ultra_20X": [
+            ("gemini-4-argon", 150, 20_000_000),
+            ("gemini-4-carbon", 150, 20_000_000),
+            ("gemini-4-neon", 150, 20_000_000),
+            ("gemini-4-hydrogen", 150, 35_000_000),
+            ("gemini-3.1-pro-preview", 100, 16_000_000),
+            ("gemini-3.8-flash", 150, 30_000_000),
+            ("gemini-3.6-flash", 150, 30_000_000),
+            ("gemini-3-flash-preview", 150, 15_000_000),
+            ("gemini-3.5-flash-lite", 150, 30_000_000),
+            ("gemini-3.1-flash-lite", 150, 15_000_000),
+        ],
+    }
+
+    for cfg_file in (repo_config, defaults_config):
+        assert resolve_tier_quota_limits("Free", "gemini-4-hydrogen", config_path=cfg_file) == (
+            resolve_tier_quota_limits("Free", "models/gemini-4-hydrogen", config_path=cfg_file)
+        )
+        for tier, cases in expected_quotas.items():
+            for model_id, expected_daily, expected_tokens in cases:
+                got = resolve_tier_quota_limits(tier, model_id, config_path=cfg_file)
+                assert got.daily_limit == expected_daily, f"{cfg_file.name} {tier}/{model_id}"
+                assert got.daily_token_limit == expected_tokens, f"{cfg_file.name} {tier}/{model_id}"
 
     svc = ModelDiscoveryService()
     assert svc.is_paid_model("gemini-4-hydrogen") is False
@@ -306,6 +353,9 @@ def test_repo_config_matches_playground_quotas_and_paid_tiers(monkeypatch):
     assert svc.is_paid_model("gemini-4-argon") is True
     assert svc.is_model_allowed_for_tier("gemini-4-argon", "Free") is False
     assert svc.is_model_allowed_for_tier("gemini-4-argon", "Pro") is True
+    assert svc.is_paid_model("gemini-4-neon") is True
+    assert svc.is_model_allowed_for_tier("gemini-4-neon", "Free") is False
+    assert svc.is_model_allowed_for_tier("gemini-4-neon", "Pro") is True
     assert svc.is_paid_model("gemini-4-carbon") is True
     assert svc.is_model_allowed_for_tier("gemini-4-carbon", "Pro") is False
     assert svc.is_model_allowed_for_tier("gemini-4-carbon", "Ultra") is True

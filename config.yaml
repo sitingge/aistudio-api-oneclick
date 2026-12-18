@@ -103,6 +103,7 @@ paid_model_rules:
   pro_required:
     contains:
     - argon
+    - neon
     - image
     - imagen
     - nano-banana
@@ -159,6 +160,18 @@ tier_quotas:
         - hydrogen
       daily_limit: 50
       daily_token_limit: 10000000
+    flash_lite_35_models:
+      match:
+        contains:
+        - gemini-3.5-flash-lite
+      daily_limit: 100
+      daily_token_limit: 11000000
+    flash_lite_models:
+      match:
+        contains:
+        - flash-lite
+      daily_limit: 100
+      daily_token_limit: 5000000
     flash_models:
       match:
         contains:
@@ -178,6 +191,18 @@ tier_quotas:
         - hydrogen
       daily_limit: 50
       daily_token_limit: 10000000
+    flash_lite_35_models:
+      match:
+        contains:
+        - gemini-3.5-flash-lite
+      daily_limit: 100
+      daily_token_limit: 11000000
+    flash_lite_models:
+      match:
+        contains:
+        - flash-lite
+      daily_limit: 100
+      daily_token_limit: 5000000
     flash_models:
       match:
         contains:
@@ -203,6 +228,12 @@ tier_quotas:
         - argon
       daily_limit: 50
       daily_token_limit: 15000000
+    neon_models:
+      match:
+        contains:
+        - neon
+      daily_limit: 50
+      daily_token_limit: 15000000
     image_models:
       match:
         contains:
@@ -210,11 +241,18 @@ tier_quotas:
         - imagen
         - nano-banana
       daily_limit: 50
+    flash_30_31_models:
+      match:
+        contains:
+        - gemini-3-flash
+        - gemini-3.1-flash-lite
+      daily_limit: 100
+      daily_token_limit: 11000000
     flash_models:
       match:
         contains:
         - flash
-      daily_limit: 150
+      daily_limit: 100
       daily_token_limit: 25000000
     pro_models:
       match:
@@ -228,79 +266,115 @@ tier_quotas:
       match:
         contains:
         - hydrogen
-      daily_limit: 200
+      daily_limit: 150
+      daily_token_limit: 35000000
     argon_models:
       match:
         contains:
         - argon
-      daily_limit: 200
+      daily_limit: 150
+      daily_token_limit: 20000000
     carbon_models:
       match:
         contains:
         - carbon
-      daily_limit: 200
+      daily_limit: 150
+      daily_token_limit: 20000000
+    neon_models:
+      match:
+        contains:
+        - neon
+      daily_limit: 150
+      daily_token_limit: 20000000
     image_models:
       match:
         contains:
         - image
         - imagen
         - nano-banana
-      daily_limit: 200
+      daily_limit: 150
     video_models:
       match:
         contains:
         - veo
       daily_limit: 50
+    flash_30_31_models:
+      match:
+        contains:
+        - gemini-3-flash
+        - gemini-3.1-flash-lite
+      daily_limit: 150
+      daily_token_limit: 15000000
     flash_models:
       match:
         contains:
         - flash
-      daily_limit: 200
+      daily_limit: 150
+      daily_token_limit: 30000000
     pro_models:
       match:
         contains:
         - pro
       daily_limit: 100
-    default_limit: 200
+      daily_token_limit: 16000000
+    default_limit: 150
   Ultra_20X:
     hydrogen_models:
       match:
         contains:
         - hydrogen
-      daily_limit: 200
+      daily_limit: 150
+      daily_token_limit: 35000000
     argon_models:
       match:
         contains:
         - argon
-      daily_limit: 200
+      daily_limit: 150
+      daily_token_limit: 20000000
     carbon_models:
       match:
         contains:
         - carbon
-      daily_limit: 200
+      daily_limit: 150
+      daily_token_limit: 20000000
+    neon_models:
+      match:
+        contains:
+        - neon
+      daily_limit: 150
+      daily_token_limit: 20000000
     image_models:
       match:
         contains:
         - image
         - imagen
         - nano-banana
-      daily_limit: 200
+      daily_limit: 150
     video_models:
       match:
         contains:
         - veo
       daily_limit: 50
+    flash_30_31_models:
+      match:
+        contains:
+        - gemini-3-flash
+        - gemini-3.1-flash-lite
+      daily_limit: 150
+      daily_token_limit: 15000000
     flash_models:
       match:
         contains:
         - flash
-      daily_limit: 200
+      daily_limit: 150
+      daily_token_limit: 30000000
     pro_models:
       match:
         contains:
         - pro
       daily_limit: 100
-    default_limit: 200
+      daily_token_limit: 16000000
+    default_limit: 150
   overrides: {}
 account_presets:
 - id: preset_all

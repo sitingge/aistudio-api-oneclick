@@ -413,7 +413,14 @@ def _default_config() -> dict[str, object]:
                 "required_tiers": ["Ultra", "Ultra_20X"],
             },
             "pro_required": {
-                "contains": ["argon", "image", "imagen", "nano-banana", "gemini-3.1-pro"],
+                "contains": [
+                    "argon",
+                    "neon",
+                    "image",
+                    "imagen",
+                    "nano-banana",
+                    "gemini-3.1-pro",
+                ],
                 "required_tiers": ["Pro", "Ultra", "Ultra_20X"],
             },
         },
@@ -483,6 +490,16 @@ def _default_config() -> dict[str, object]:
                     "daily_limit": 50,
                     "daily_token_limit": 10_000_000,
                 },
+                "flash_lite_35_models": {
+                    "match": {"contains": ["gemini-3.5-flash-lite"]},
+                    "daily_limit": 100,
+                    "daily_token_limit": 11_000_000,
+                },
+                "flash_lite_models": {
+                    "match": {"contains": ["flash-lite"]},
+                    "daily_limit": 100,
+                    "daily_token_limit": 5_000_000,
+                },
                 "flash_models": {
                     "match": {"contains": ["flash"]},
                     "daily_limit": 50,
@@ -496,6 +513,16 @@ def _default_config() -> dict[str, object]:
                     "match": {"contains": ["hydrogen"]},
                     "daily_limit": 50,
                     "daily_token_limit": 10_000_000,
+                },
+                "flash_lite_35_models": {
+                    "match": {"contains": ["gemini-3.5-flash-lite"]},
+                    "daily_limit": 100,
+                    "daily_token_limit": 11_000_000,
+                },
+                "flash_lite_models": {
+                    "match": {"contains": ["flash-lite"]},
+                    "daily_limit": 100,
+                    "daily_token_limit": 5_000_000,
                 },
                 "flash_models": {
                     "match": {"contains": ["flash"]},
@@ -516,13 +543,23 @@ def _default_config() -> dict[str, object]:
                     "daily_limit": 50,
                     "daily_token_limit": 15_000_000,
                 },
+                "neon_models": {
+                    "match": {"contains": ["neon"]},
+                    "daily_limit": 50,
+                    "daily_token_limit": 15_000_000,
+                },
                 "image_models": {
                     "match": {"contains": ["image", "imagen", "nano-banana"]},
                     "daily_limit": 50,
                 },
+                "flash_30_31_models": {
+                    "match": {"contains": ["gemini-3-flash", "gemini-3.1-flash-lite"]},
+                    "daily_limit": 100,
+                    "daily_token_limit": 11_000_000,
+                },
                 "flash_models": {
                     "match": {"contains": ["flash"]},
-                    "daily_limit": 150,
+                    "daily_limit": 100,
                     "daily_token_limit": 25_000_000,
                 },
                 "pro_models": {
@@ -535,46 +572,88 @@ def _default_config() -> dict[str, object]:
             "Ultra": {
                 "hydrogen_models": {
                     "match": {"contains": ["hydrogen"]},
-                    "daily_limit": 200,
+                    "daily_limit": 150,
+                    "daily_token_limit": 35_000_000,
                 },
                 "argon_models": {
                     "match": {"contains": ["argon"]},
-                    "daily_limit": 200,
+                    "daily_limit": 150,
+                    "daily_token_limit": 20_000_000,
                 },
                 "carbon_models": {
                     "match": {"contains": ["carbon"]},
-                    "daily_limit": 200,
+                    "daily_limit": 150,
+                    "daily_token_limit": 20_000_000,
+                },
+                "neon_models": {
+                    "match": {"contains": ["neon"]},
+                    "daily_limit": 150,
+                    "daily_token_limit": 20_000_000,
                 },
                 "image_models": {
                     "match": {"contains": ["image", "imagen", "nano-banana"]},
-                    "daily_limit": 200,
+                    "daily_limit": 150,
                 },
                 "video_models": {"match": {"contains": ["veo"]}, "daily_limit": 50},
-                "flash_models": {"match": {"contains": ["flash"]}, "daily_limit": 200},
-                "pro_models": {"match": {"contains": ["pro"]}, "daily_limit": 100},
-                "default_limit": 200,
+                "flash_30_31_models": {
+                    "match": {"contains": ["gemini-3-flash", "gemini-3.1-flash-lite"]},
+                    "daily_limit": 150,
+                    "daily_token_limit": 15_000_000,
+                },
+                "flash_models": {
+                    "match": {"contains": ["flash"]},
+                    "daily_limit": 150,
+                    "daily_token_limit": 30_000_000,
+                },
+                "pro_models": {
+                    "match": {"contains": ["pro"]},
+                    "daily_limit": 100,
+                    "daily_token_limit": 16_000_000,
+                },
+                "default_limit": 150,
             },
             "Ultra_20X": {
                 "hydrogen_models": {
                     "match": {"contains": ["hydrogen"]},
-                    "daily_limit": 200,
+                    "daily_limit": 150,
+                    "daily_token_limit": 35_000_000,
                 },
                 "argon_models": {
                     "match": {"contains": ["argon"]},
-                    "daily_limit": 200,
+                    "daily_limit": 150,
+                    "daily_token_limit": 20_000_000,
                 },
                 "carbon_models": {
                     "match": {"contains": ["carbon"]},
-                    "daily_limit": 200,
+                    "daily_limit": 150,
+                    "daily_token_limit": 20_000_000,
+                },
+                "neon_models": {
+                    "match": {"contains": ["neon"]},
+                    "daily_limit": 150,
+                    "daily_token_limit": 20_000_000,
                 },
                 "image_models": {
                     "match": {"contains": ["image", "imagen", "nano-banana"]},
-                    "daily_limit": 200,
+                    "daily_limit": 150,
                 },
                 "video_models": {"match": {"contains": ["veo"]}, "daily_limit": 50},
-                "flash_models": {"match": {"contains": ["flash"]}, "daily_limit": 200},
-                "pro_models": {"match": {"contains": ["pro"]}, "daily_limit": 100},
-                "default_limit": 200,
+                "flash_30_31_models": {
+                    "match": {"contains": ["gemini-3-flash", "gemini-3.1-flash-lite"]},
+                    "daily_limit": 150,
+                    "daily_token_limit": 15_000_000,
+                },
+                "flash_models": {
+                    "match": {"contains": ["flash"]},
+                    "daily_limit": 150,
+                    "daily_token_limit": 30_000_000,
+                },
+                "pro_models": {
+                    "match": {"contains": ["pro"]},
+                    "daily_limit": 100,
+                    "daily_token_limit": 16_000_000,
+                },
+                "default_limit": 150,
             },
             "overrides": {},
         },
