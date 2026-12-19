@@ -347,7 +347,18 @@ def test_repo_config_matches_playground_quotas_and_paid_tiers(monkeypatch):
                 assert got.daily_limit == expected_daily, f"{cfg_file.name} {tier}/{model_id}"
                 assert got.daily_token_limit == expected_tokens, f"{cfg_file.name} {tier}/{model_id}"
 
+        assert resolve_tier_quota_limits("Free", "gemini-helium", config_path=cfg_file).daily_limit == 50
+        assert resolve_tier_quota_limits("Pro", "gemini-helium", config_path=cfg_file).daily_limit == 100
+        assert resolve_tier_quota_limits("Ultra", "gemini-helium", config_path=cfg_file).daily_limit == 150
+        assert resolve_tier_quota_limits("Ultra_20X", "gemini-helium", config_path=cfg_file).daily_limit == 150
+
+    from aistudio_api.application.enhancements import classify_model_category
+
+    assert classify_model_category("gemini-helium") == "gemini4"
+
     svc = ModelDiscoveryService()
+    assert svc.is_paid_model("gemini-helium") is False
+    assert svc.is_model_allowed_for_tier("gemini-helium", "Free") is True
     assert svc.is_paid_model("gemini-4-hydrogen") is False
     assert svc.is_model_allowed_for_tier("gemini-4-hydrogen", "Free") is True
     assert svc.is_paid_model("gemini-4-argon") is True

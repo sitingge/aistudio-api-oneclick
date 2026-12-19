@@ -38,6 +38,7 @@ GOOGLE_MODEL_HINTS: tuple[str, ...] = (
     "veo",
     "imagen",
     "hydrogen",
+    "helium",
     "argon",
     "carbon",
     "neon",

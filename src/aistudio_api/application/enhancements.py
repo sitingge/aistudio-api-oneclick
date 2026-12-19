@@ -69,7 +69,7 @@ MODEL_CATEGORIES: tuple[dict[str, str], ...] = (
     {
         "key": "gemini4",
         "label": "Gemini 4 旗舰",
-        "description": "包含 gemini-4-neon (4n)、gemini-4-hydrogen (4h)、argon、carbon",
+        "description": "包含 gemini-4-neon (4n)、gemini-4-hydrogen (4h)、gemini-helium、argon、carbon",
     },
     {
         "key": "chat_flash",
@@ -145,7 +145,7 @@ def classify_model_category(model_id: str) -> str:
     if "gemma" in lowered:
         return "gemma"
     if "gemini-4" in lowered or any(
-        token in lowered for token in ("neon", "hydrogen", "argon", "carbon")
+        token in lowered for token in ("neon", "hydrogen", "helium", "argon", "carbon")
     ):
         return "gemini4"
     if "flash" in lowered:
@@ -836,6 +836,7 @@ def is_chat_model(model_id: str) -> bool:
             "pro",
             "argon",
             "hydrogen",
+            "helium",
             "carbon",
             "neon",
         )

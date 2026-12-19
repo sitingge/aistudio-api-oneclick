@@ -160,6 +160,11 @@ tier_quotas:
         - hydrogen
       daily_limit: 50
       daily_token_limit: 10000000
+    helium_models:
+      match:
+        contains:
+        - helium
+      daily_limit: 50
     flash_lite_35_models:
       match:
         contains:
@@ -191,6 +196,11 @@ tier_quotas:
         - hydrogen
       daily_limit: 50
       daily_token_limit: 10000000
+    helium_models:
+      match:
+        contains:
+        - helium
+      daily_limit: 50
     flash_lite_35_models:
       match:
         contains:
@@ -222,6 +232,11 @@ tier_quotas:
         - hydrogen
       daily_limit: 100
       daily_token_limit: 25000000
+    helium_models:
+      match:
+        contains:
+        - helium
+      daily_limit: 100
     argon_models:
       match:
         contains:
@@ -268,6 +283,11 @@ tier_quotas:
         - hydrogen
       daily_limit: 150
       daily_token_limit: 35000000
+    helium_models:
+      match:
+        contains:
+        - helium
+      daily_limit: 150
     argon_models:
       match:
         contains:
@@ -325,6 +345,11 @@ tier_quotas:
         - hydrogen
       daily_limit: 150
       daily_token_limit: 35000000
+    helium_models:
+      match:
+        contains:
+        - helium
+      daily_limit: 150
     argon_models:
       match:
         contains:

@@ -490,6 +490,10 @@ def _default_config() -> dict[str, object]:
                     "daily_limit": 50,
                     "daily_token_limit": 10_000_000,
                 },
+                "helium_models": {
+                    "match": {"contains": ["helium"]},
+                    "daily_limit": 50,
+                },
                 "flash_lite_35_models": {
                     "match": {"contains": ["gemini-3.5-flash-lite"]},
                     "daily_limit": 100,
@@ -514,6 +518,10 @@ def _default_config() -> dict[str, object]:
                     "daily_limit": 50,
                     "daily_token_limit": 10_000_000,
                 },
+                "helium_models": {
+                    "match": {"contains": ["helium"]},
+                    "daily_limit": 50,
+                },
                 "flash_lite_35_models": {
                     "match": {"contains": ["gemini-3.5-flash-lite"]},
                     "daily_limit": 100,
@@ -537,6 +545,10 @@ def _default_config() -> dict[str, object]:
                     "match": {"contains": ["hydrogen"]},
                     "daily_limit": 100,
                     "daily_token_limit": 25_000_000,
+                },
+                "helium_models": {
+                    "match": {"contains": ["helium"]},
+                    "daily_limit": 100,
                 },
                 "argon_models": {
                     "match": {"contains": ["argon"]},
@@ -574,6 +586,10 @@ def _default_config() -> dict[str, object]:
                     "match": {"contains": ["hydrogen"]},
                     "daily_limit": 150,
                     "daily_token_limit": 35_000_000,
+                },
+                "helium_models": {
+                    "match": {"contains": ["helium"]},
+                    "daily_limit": 150,
                 },
                 "argon_models": {
                     "match": {"contains": ["argon"]},
@@ -617,6 +633,10 @@ def _default_config() -> dict[str, object]:
                     "match": {"contains": ["hydrogen"]},
                     "daily_limit": 150,
                     "daily_token_limit": 35_000_000,
+                },
+                "helium_models": {
+                    "match": {"contains": ["helium"]},
+                    "daily_limit": 150,
                 },
                 "argon_models": {
                     "match": {"contains": ["argon"]},
@@ -1833,6 +1853,7 @@ def resolve_model_token_limits(model_id: str | None) -> tuple[int, int]:
             "gemini-flash-lite-latest",
             "deep-research",
             "hydrogen",
+            "helium",
             "argon",
             "neon",
             "carbon",
