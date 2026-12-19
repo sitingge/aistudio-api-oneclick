@@ -216,6 +216,77 @@ def _tool_call_name_map(messages: list[dict[str, Any]]) -> dict[str, str]:
     return mapping
 
 
+def sanitize_json_schema_for_gemini(schema: Any) -> Any:
+    """递归清洗 OpenAI / Zod 工具或结构化输出 JSON Schema，补全 Gemini 强制要求的数组 items 字段。
+
+    - 仅在调用方传入 ``tools`` / ``response_format.json_schema`` / ``text.format`` 时执行，
+      普通聊天请求完全不触发，零流式延迟开销；
+    - 遇到 ``type: "array"``（含 ``["array", "null"]``）但缺失 ``items``、``items`` 为空列表
+      或 ``None`` 时，优先从 ``prefixItems[0]`` 推断，否则自动补齐 ``{"type": "string"}``，
+      避免 Gemini 上游返回 400 ``items: missing field``。
+    """
+    if isinstance(schema, list):
+        return [sanitize_json_schema_for_gemini(item) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+
+    out: dict[str, Any] = {}
+    for k, v in schema.items():
+        if k in ("properties", "$defs", "definitions") and isinstance(v, dict):
+            out[k] = {
+                str(pk): sanitize_json_schema_for_gemini(pv) for pk, pv in v.items()
+            }
+        elif k in ("anyOf", "oneOf", "allOf", "any_of", "one_of", "all_of") and isinstance(
+            v, list
+        ):
+            out[k] = [sanitize_json_schema_for_gemini(sub) for sub in v]
+        elif k in ("additionalProperties", "not", "not_") and isinstance(v, dict):
+            out[k] = sanitize_json_schema_for_gemini(v)
+        elif k in ("prefixItems", "prefix_items") and isinstance(v, list):
+            out[k] = [sanitize_json_schema_for_gemini(sub) for sub in v]
+        elif k == "items":
+            if isinstance(v, dict):
+                out[k] = sanitize_json_schema_for_gemini(v)
+            elif isinstance(v, list):
+                first_dict = next((sub for sub in v if isinstance(sub, dict)), None)
+                out[k] = (
+                    sanitize_json_schema_for_gemini(first_dict)
+                    if first_dict is not None
+                    else {"type": "string"}
+                )
+            elif v is True:
+                out[k] = {"type": "object"}
+            else:
+                out[k] = {"type": "string"}
+        else:
+            out[k] = v
+
+    raw_type = out.get("type")
+    is_array = False
+    if isinstance(raw_type, str) and raw_type.strip().lower() == "array":
+        is_array = True
+    elif isinstance(raw_type, list) and any(
+        isinstance(t, str) and t.strip().lower() == "array" for t in raw_type
+    ):
+        is_array = True
+
+    if is_array:
+        cur_items = out.get("items")
+        if not isinstance(cur_items, dict):
+            prefix = out.get("prefixItems") or out.get("prefix_items")
+            first_prefix = (
+                next((sub for sub in prefix if isinstance(sub, dict)), None)
+                if isinstance(prefix, list)
+                else None
+            )
+            out["items"] = (
+                sanitize_json_schema_for_gemini(first_prefix)
+                if first_prefix is not None
+                else {"type": "string"}
+            )
+    return out
+
+
 def _convert_tools(
     payload: dict[str, Any],
 ) -> tuple[list[GeminiTool] | None, dict[str, Any] | None]:
@@ -234,7 +305,7 @@ def _convert_tools(
             decl["description"] = desc
         params = func.get("parameters")
         if isinstance(params, dict) and params:
-            decl["parameters"] = params
+            decl["parameters"] = sanitize_json_schema_for_gemini(params)
         declarations.append(decl)
 
     # legacy functions 字段
@@ -248,7 +319,7 @@ def _convert_tools(
         if isinstance(func.get("description"), str):
             decl["description"] = func["description"]
         if isinstance(func.get("parameters"), dict):
-            decl["parameters"] = func["parameters"]
+            decl["parameters"] = sanitize_json_schema_for_gemini(func["parameters"])
         declarations.append(decl)
 
     tools: list[GeminiTool] | None = (
@@ -271,7 +342,7 @@ def _convert_tools(
             func = (
                 choice.get("function")
                 if isinstance(choice.get("function"), dict)
-                else {}
+                else choice
             )
             name = str(func.get("name") or "")
             if name:
@@ -298,12 +369,12 @@ def _convert_response_format(payload: dict[str, Any]) -> dict[str, Any]:
         return {"responseMimeType": "application/json"}
     if fmt_type == "json_schema":
         schema_obj = (
-            fmt.get("json_schema") if isinstance(fmt.get("json_schema"), dict) else {}
+            fmt.get("json_schema") if isinstance(fmt.get("json_schema"), dict) else fmt
         )
         schema = schema_obj.get("schema")
         result: dict[str, Any] = {"responseMimeType": "application/json"}
         if isinstance(schema, dict) and schema:
-            result["responseSchema"] = schema
+            result["responseSchema"] = sanitize_json_schema_for_gemini(schema)
         return result
     return {}
 
@@ -979,3 +1050,381 @@ def openai_error_payload(exc: Exception) -> tuple[int, dict[str, Any]]:
             "code": code,
         }
     }
+
+
+def _convert_responses_content_parts(raw_content: Any) -> Any:
+    """把 OpenAI Responses API 的 message.content（input_text / output_text / input_image / input_file）转换为 Chat Completions 内容格式。"""
+    if isinstance(raw_content, str):
+        return raw_content
+    if not isinstance(raw_content, list):
+        return "" if raw_content is None else str(raw_content)
+
+    parts: list[dict[str, Any]] = []
+    for item in raw_content:
+        if isinstance(item, str):
+            parts.append({"type": "text", "text": item})
+            continue
+        if not isinstance(item, dict):
+            continue
+        ptype = str(item.get("type") or "").strip().lower()
+        if ptype in ("input_text", "output_text", "text", "summary_text"):
+            text_val = item.get("text")
+            if isinstance(text_val, str):
+                parts.append({"type": "text", "text": text_val})
+        elif ptype in ("input_image", "image_url", "image"):
+            img_url = item.get("image_url")
+            if isinstance(img_url, dict):
+                img_url = img_url.get("url")
+            if isinstance(img_url, str) and img_url.strip():
+                parts.append(
+                    {"type": "image_url", "image_url": {"url": img_url.strip()}}
+                )
+        elif ptype == "input_file":
+            file_data = item.get("file_data")
+            if isinstance(file_data, str) and file_data.strip():
+                parts.append(
+                    {
+                        "type": "file",
+                        "file": {
+                            "file_data": file_data.strip(),
+                            "filename": item.get("filename"),
+                        },
+                    }
+                )
+        elif "text" in item and isinstance(item.get("text"), str):
+            parts.append({"type": "text", "text": item["text"]})
+    if len(parts) == 1 and parts[0].get("type") == "text":
+        return parts[0]["text"]
+    return parts
+
+
+def responses_request_to_chat_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """把 OpenAI Responses API（``/v1/responses``）请求体无损翻译成 Chat Completions 内部结构。"""
+    messages: list[dict[str, Any]] = []
+
+    instructions = payload.get("instructions")
+    if isinstance(instructions, str) and instructions.strip():
+        messages.append({"role": "system", "content": instructions})
+
+    raw_input = payload.get("input")
+    if isinstance(raw_input, str):
+        messages.append({"role": "user", "content": raw_input})
+    elif isinstance(raw_input, list):
+        pending_tool_calls: list[dict[str, Any]] = []
+
+        def _flush_pending_tool_calls() -> None:
+            if pending_tool_calls:
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": list(pending_tool_calls),
+                    }
+                )
+                pending_tool_calls.clear()
+
+        for item in raw_input:
+            if isinstance(item, str):
+                _flush_pending_tool_calls()
+                messages.append({"role": "user", "content": item})
+                continue
+            if not isinstance(item, dict):
+                continue
+
+            item_type = str(item.get("type") or "").strip().lower()
+            if item_type == "function_call":
+                call_id = str(
+                    item.get("call_id")
+                    or item.get("id")
+                    or f"call_{uuid.uuid4().hex[:16]}"
+                )
+                fn_name = str(item.get("name") or "")
+                raw_args = item.get("arguments")
+                args_str = (
+                    raw_args
+                    if isinstance(raw_args, str)
+                    else json.dumps(raw_args or {}, ensure_ascii=False)
+                )
+                if fn_name:
+                    pending_tool_calls.append(
+                        {
+                            "id": call_id,
+                            "type": "function",
+                            "function": {"name": fn_name, "arguments": args_str},
+                        }
+                    )
+                continue
+
+            _flush_pending_tool_calls()
+
+            if item_type == "function_call_output":
+                call_id = str(item.get("call_id") or item.get("id") or "")
+                raw_out = item.get("output")
+                out_str = (
+                    raw_out
+                    if isinstance(raw_out, str)
+                    else json.dumps(raw_out, ensure_ascii=False)
+                )
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": out_str,
+                    }
+                )
+                continue
+
+            if item_type in ("reasoning", "item_reference"):
+                continue
+
+            role = str(item.get("role") or "user").strip().lower()
+            if role not in ("system", "developer", "user", "assistant", "tool"):
+                role = "user"
+            content = _convert_responses_content_parts(item.get("content"))
+            msg: dict[str, Any] = {"role": role, "content": content}
+            if role == "tool" and item.get("tool_call_id"):
+                msg["tool_call_id"] = str(item["tool_call_id"])
+            if role == "assistant" and isinstance(item.get("tool_calls"), list):
+                msg["tool_calls"] = item["tool_calls"]
+            messages.append(msg)
+
+        _flush_pending_tool_calls()
+    elif isinstance(payload.get("messages"), list):
+        messages.extend(m for m in payload["messages"] if isinstance(m, dict))
+
+    if not messages:
+        messages.append({"role": "user", "content": ""})
+
+    chat_payload: dict[str, Any] = {
+        "model": payload.get("model"),
+        "messages": messages,
+        "stream": bool(payload.get("stream")),
+    }
+    for key in (
+        "temperature",
+        "top_p",
+        "stop",
+        "seed",
+        "tools",
+        "tool_choice",
+        "reasoning",
+        "reasoning_effort",
+        "reasoningEffort",
+        "thinking",
+        "thinking_level",
+        "thinkingLevel",
+        "thinking_budget",
+        "thinkingBudget",
+        "thinking_config",
+        "thinkingConfig",
+        "generationConfig",
+        "generation_config",
+        "google",
+        "extra_body",
+        "anti_truncation",
+        "fake_stream",
+        "fake_stream_chunk_chars",
+    ):
+        if key in payload and payload[key] is not None:
+            chat_payload[key] = payload[key]
+
+    if payload.get("max_output_tokens") is not None:
+        chat_payload["max_tokens"] = payload["max_output_tokens"]
+    elif payload.get("max_tokens") is not None:
+        chat_payload["max_tokens"] = payload["max_tokens"]
+
+    # Responses API text.format -> OpenAI response_format
+    text_cfg = payload.get("text")
+    if isinstance(text_cfg, dict) and isinstance(text_cfg.get("format"), dict):
+        fmt = text_cfg["format"]
+        fmt_type = str(fmt.get("type") or "").strip().lower()
+        if fmt_type == "json_object":
+            chat_payload["response_format"] = {"type": "json_object"}
+        elif fmt_type == "json_schema":
+            chat_payload["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": fmt.get("name") or "response",
+                    "schema": fmt.get("schema")
+                    if isinstance(fmt.get("schema"), dict)
+                    else {},
+                    "strict": fmt.get("strict"),
+                },
+            }
+    elif payload.get("response_format") is not None:
+        chat_payload["response_format"] = payload["response_format"]
+
+    return chat_payload
+
+
+def openai_usage_to_responses_usage(usage: dict[str, Any] | None) -> dict[str, Any]:
+    """把内部 OpenAI/Gemini usage 统计统一成 OpenAI Responses API 的 usage 结构。"""
+    src = usage if isinstance(usage, dict) else {}
+    input_tokens = int(
+        src.get("prompt_tokens")
+        or src.get("promptTokenCount")
+        or src.get("input_tokens")
+        or 0
+    )
+    output_tokens = int(
+        src.get("completion_tokens")
+        or src.get("candidatesTokenCount")
+        or src.get("output_tokens")
+        or 0
+    )
+    reasoning_tokens = int(
+        (
+            src.get("completion_tokens_details", {}).get("reasoning_tokens")
+            if isinstance(src.get("completion_tokens_details"), dict)
+            else 0
+        )
+        or src.get("thoughtsTokenCount")
+        or 0
+    )
+    cached_tokens = int(
+        (
+            src.get("prompt_tokens_details", {}).get("cached_tokens")
+            if isinstance(src.get("prompt_tokens_details"), dict)
+            else 0
+        )
+        or src.get("cachedContentTokenCount")
+        or 0
+    )
+    total_tokens = int(
+        src.get("total_tokens")
+        or src.get("totalTokenCount")
+        or (input_tokens + output_tokens)
+    )
+    return {
+        "input_tokens": input_tokens,
+        "input_tokens_details": {"cached_tokens": cached_tokens},
+        "output_tokens": output_tokens,
+        "output_tokens_details": {"reasoning_tokens": reasoning_tokens},
+        "total_tokens": total_tokens,
+    }
+
+
+def build_openai_response_object(
+    *,
+    response_id: str,
+    created_at: int,
+    model: str,
+    status: str = "completed",
+    output_items: list[dict[str, Any]] | None = None,
+    output_text: str = "",
+    usage: dict[str, Any] | None = None,
+    instructions: str | None = None,
+    error: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """构造标准 OpenAI Responses API 响应对象（同时用于非流式返回与流式生命周期事件）。"""
+    return {
+        "id": response_id,
+        "object": "response",
+        "created_at": created_at,
+        "status": status,
+        "error": error,
+        "incomplete_details": None,
+        "instructions": instructions,
+        "model": model,
+        "output": list(output_items or []),
+        "output_text": output_text,
+        "parallel_tool_calls": True,
+        "usage": openai_usage_to_responses_usage(usage) if usage is not None else None,
+    }
+
+
+def gemini_response_to_openai_responses(
+    resp: GeminiGenerateContentResponse,
+    *,
+    requested_model: str,
+    instructions: str | None = None,
+    response_id: str | None = None,
+) -> dict[str, Any]:
+    """把单次完整 Gemini 响应翻译为标准 OpenAI Responses API 对象。"""
+    chat_obj = gemini_response_to_openai(resp, requested_model=requested_model)
+    choice = (chat_obj.get("choices") or [{}])[0]
+    message = choice.get("message") if isinstance(choice, dict) else {}
+    if not isinstance(message, dict):
+        message = {}
+
+    rid = response_id or f"resp_{uuid.uuid4().hex[:24]}"
+    created_at = int(time.time())
+    output_items: list[dict[str, Any]] = []
+
+    reasoning = message.get("reasoning_content")
+    if isinstance(reasoning, str) and reasoning:
+        output_items.append(
+            {
+                "id": f"rs_{uuid.uuid4().hex[:24]}",
+                "type": "reasoning",
+                "status": "completed",
+                "summary": [{"type": "summary_text", "text": reasoning}],
+            }
+        )
+
+    raw_content = message.get("content")
+    text_out = ""
+    if isinstance(raw_content, str):
+        text_out = raw_content
+    elif isinstance(raw_content, list):
+        text_out = "".join(
+            str(p.get("text") or "")
+            for p in raw_content
+            if isinstance(p, dict) and p.get("type") == "text"
+        )
+
+    tool_calls = message.get("tool_calls")
+    has_tools = isinstance(tool_calls, list) and len(tool_calls) > 0
+    if text_out or not has_tools:
+        output_items.append(
+            {
+                "id": f"msg_{uuid.uuid4().hex[:24]}",
+                "type": "message",
+                "status": "completed",
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "output_text",
+                        "text": text_out,
+                        "annotations": [],
+                    }
+                ],
+            }
+        )
+
+    if has_tools:
+        for tc in tool_calls:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+            fn_name = str(fn.get("name") or "")
+            if not fn_name:
+                continue
+            call_id = str(tc.get("id") or f"call_{uuid.uuid4().hex[:16]}")
+            args = fn.get("arguments")
+            args_str = (
+                args
+                if isinstance(args, str)
+                else json.dumps(args or {}, ensure_ascii=False)
+            )
+            output_items.append(
+                {
+                    "id": f"fc_{uuid.uuid4().hex[:24]}",
+                    "type": "function_call",
+                    "status": "completed",
+                    "call_id": call_id,
+                    "name": fn_name,
+                    "arguments": args_str,
+                }
+            )
+
+    return build_openai_response_object(
+        response_id=rid,
+        created_at=created_at,
+        model=requested_model,
+        status="completed",
+        output_items=output_items,
+        output_text=text_out,
+        usage=chat_obj.get("usage"),
+        instructions=instructions,
+    )

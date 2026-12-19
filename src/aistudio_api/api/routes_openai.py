@@ -33,12 +33,15 @@ from aistudio_api.application.enhancements import (
     split_text_for_stream,
 )
 from aistudio_api.application.openai_compat import (
+    build_openai_response_object,
     gemini_response_to_openai,
+    gemini_response_to_openai_responses,
     gemini_sse_event_to_openai_deltas,
     make_chunk,
     openai_error_payload,
     openai_request_to_gemini,
     resolve_model_id,
+    responses_request_to_chat_payload,
 )
 from aistudio_api.config import DEFAULT_TEXT_MODEL
 from aistudio_api.infrastructure.gateway.client import AIStudioClient
@@ -993,6 +996,769 @@ async def chat_completions(
                 ],
             }
     return JSONResponse(content=content, headers=complete_replay_headers)
+
+
+def _responses_sse(event_type: str, payload: dict[str, Any]) -> str:
+    return (
+        f"event: {event_type}\n"
+        + "data: "
+        + json.dumps(payload, ensure_ascii=False)
+        + "\n\n"
+    )
+
+
+def _build_responses_stream_response(
+    *,
+    gemini_response: StreamingResponse,
+    requested_model: str,
+    instructions: str | None = None,
+    path: str = "/v1/responses",
+    request: Request | None = None,
+    extra_headers: dict[str, str] | None = None,
+) -> StreamingResponse:
+    """把上游 Gemini 真流式 SSE 实时翻译成 OpenAI Responses API SSE 事件流（零攒包延迟）。"""
+    response_id = f"resp_{uuid.uuid4().hex[:24]}"
+    created_at = int(time.time())
+    msg_item_id = f"msg_{uuid.uuid4().hex[:24]}"
+    reasoning_item_id = f"rs_{uuid.uuid4().hex[:24]}"
+
+    async def event_stream() -> AsyncGenerator[str, None]:
+        seq = 0
+
+        def _emit(event_type: str, data: dict[str, Any]) -> str:
+            nonlocal seq
+            payload = {"type": event_type, "sequence_number": seq, **data}
+            seq += 1
+            return _responses_sse(event_type, payload)
+
+        initial_resp = build_openai_response_object(
+            response_id=response_id,
+            created_at=created_at,
+            model=requested_model,
+            status="in_progress",
+            output_items=[],
+            output_text="",
+            usage=None,
+            instructions=instructions,
+        )
+        yield _emit("response.created", {"response": initial_resp})
+        yield _emit("response.in_progress", {"response": initial_resp})
+
+        output_items: list[dict[str, Any]] = []
+        reasoning_opened = False
+        reasoning_closed = False
+        reasoning_output_index = -1
+        reasoning_chunks: list[str] = []
+
+        msg_opened = False
+        msg_closed = False
+        msg_output_index = -1
+        text_chunks: list[str] = []
+
+        last_usage: dict[str, Any] | None = None
+        stream_failure: Exception | None = None
+        client_disconnected = False
+
+        def _close_reasoning() -> list[str]:
+            nonlocal reasoning_closed
+            if not reasoning_opened or reasoning_closed:
+                return []
+            reasoning_closed = True
+            full_r = "".join(reasoning_chunks)
+            part = {"type": "summary_text", "text": full_r}
+            item = {
+                "id": reasoning_item_id,
+                "type": "reasoning",
+                "status": "completed",
+                "summary": [part],
+            }
+            output_items[reasoning_output_index] = item
+            return [
+                _emit(
+                    "response.reasoning_summary_text.done",
+                    {
+                        "item_id": reasoning_item_id,
+                        "output_index": reasoning_output_index,
+                        "summary_index": 0,
+                        "text": full_r,
+                    },
+                ),
+                _emit(
+                    "response.reasoning_summary_part.done",
+                    {
+                        "item_id": reasoning_item_id,
+                        "output_index": reasoning_output_index,
+                        "summary_index": 0,
+                        "part": part,
+                    },
+                ),
+                _emit(
+                    "response.output_item.done",
+                    {"output_index": reasoning_output_index, "item": item},
+                ),
+            ]
+
+        def _close_message() -> list[str]:
+            nonlocal msg_closed
+            if not msg_opened or msg_closed:
+                return []
+            msg_closed = True
+            full_t = "".join(text_chunks)
+            part = {"type": "output_text", "text": full_t, "annotations": []}
+            item = {
+                "id": msg_item_id,
+                "type": "message",
+                "status": "completed",
+                "role": "assistant",
+                "content": [part],
+            }
+            output_items[msg_output_index] = item
+            return [
+                _emit(
+                    "response.output_text.done",
+                    {
+                        "item_id": msg_item_id,
+                        "output_index": msg_output_index,
+                        "content_index": 0,
+                        "text": full_t,
+                    },
+                ),
+                _emit(
+                    "response.content_part.done",
+                    {
+                        "item_id": msg_item_id,
+                        "output_index": msg_output_index,
+                        "content_index": 0,
+                        "part": part,
+                    },
+                ),
+                _emit(
+                    "response.output_item.done",
+                    {"output_index": msg_output_index, "item": item},
+                ),
+            ]
+
+        sse_iter = _sse_json(gemini_response)
+        pending_next: asyncio.Task[dict[str, Any]] | None = None
+        try:
+            while True:
+                if pending_next is None:
+                    pending_next = asyncio.create_task(sse_iter.__anext__())
+                done, _ = await asyncio.wait(
+                    {pending_next}, timeout=_SSE_KEEPALIVE_INTERVAL_SECONDS
+                )
+                if not done:
+                    if request is not None and await request.is_disconnected():
+                        client_disconnected = True
+                        break
+                    yield ": keepalive\n\n"
+                    continue
+                task = pending_next
+                pending_next = None
+                try:
+                    event = task.result()
+                except StopAsyncIteration:
+                    break
+
+                if "error" in event:
+                    err = (
+                        event.get("error")
+                        if isinstance(event.get("error"), dict)
+                        else {}
+                    )
+                    stream_failure = RuntimeError(
+                        str(err.get("message") or "upstream error")
+                    )
+                    break
+
+                usage = event.get("usageMetadata")
+                if isinstance(usage, dict):
+                    last_usage = usage
+
+                delta, _fr = gemini_sse_event_to_openai_deltas(event)
+                if not delta:
+                    continue
+
+                r_delta = delta.get("reasoning_content")
+                if isinstance(r_delta, str) and r_delta:
+                    if not reasoning_opened:
+                        reasoning_opened = True
+                        reasoning_output_index = len(output_items)
+                        r_item = {
+                            "id": reasoning_item_id,
+                            "type": "reasoning",
+                            "status": "in_progress",
+                            "summary": [],
+                        }
+                        output_items.append(r_item)
+                        yield _emit(
+                            "response.output_item.added",
+                            {"output_index": reasoning_output_index, "item": r_item},
+                        )
+                        yield _emit(
+                            "response.reasoning_summary_part.added",
+                            {
+                                "item_id": reasoning_item_id,
+                                "output_index": reasoning_output_index,
+                                "summary_index": 0,
+                                "part": {"type": "summary_text", "text": ""},
+                            },
+                        )
+                    reasoning_chunks.append(r_delta)
+                    yield _emit(
+                        "response.reasoning_summary_text.delta",
+                        {
+                            "item_id": reasoning_item_id,
+                            "output_index": reasoning_output_index,
+                            "summary_index": 0,
+                            "delta": r_delta,
+                        },
+                    )
+
+                c_delta = delta.get("content")
+                if isinstance(c_delta, str) and c_delta:
+                    for ev in _close_reasoning():
+                        yield ev
+                    if not msg_opened:
+                        msg_opened = True
+                        msg_output_index = len(output_items)
+                        m_item = {
+                            "id": msg_item_id,
+                            "type": "message",
+                            "status": "in_progress",
+                            "role": "assistant",
+                            "content": [],
+                        }
+                        output_items.append(m_item)
+                        yield _emit(
+                            "response.output_item.added",
+                            {"output_index": msg_output_index, "item": m_item},
+                        )
+                        yield _emit(
+                            "response.content_part.added",
+                            {
+                                "item_id": msg_item_id,
+                                "output_index": msg_output_index,
+                                "content_index": 0,
+                                "part": {
+                                    "type": "output_text",
+                                    "text": "",
+                                    "annotations": [],
+                                },
+                            },
+                        )
+                    text_chunks.append(c_delta)
+                    yield _emit(
+                        "response.output_text.delta",
+                        {
+                            "item_id": msg_item_id,
+                            "output_index": msg_output_index,
+                            "content_index": 0,
+                            "delta": c_delta,
+                        },
+                    )
+
+                t_calls = delta.get("tool_calls")
+                if isinstance(t_calls, list) and t_calls:
+                    for ev in _close_reasoning():
+                        yield ev
+                    for ev in _close_message():
+                        yield ev
+                    for tc in t_calls:
+                        if not isinstance(tc, dict):
+                            continue
+                        fn = (
+                            tc.get("function")
+                            if isinstance(tc.get("function"), dict)
+                            else {}
+                        )
+                        fn_name = str(fn.get("name") or "")
+                        if not fn_name:
+                            continue
+                        call_id = str(tc.get("id") or f"call_{uuid.uuid4().hex[:16]}")
+                        fc_item_id = f"fc_{uuid.uuid4().hex[:24]}"
+                        args_str = str(fn.get("arguments") or "{}")
+                        fc_idx = len(output_items)
+                        fc_in_progress = {
+                            "id": fc_item_id,
+                            "type": "function_call",
+                            "status": "in_progress",
+                            "call_id": call_id,
+                            "name": fn_name,
+                            "arguments": "",
+                        }
+                        output_items.append(fc_in_progress)
+                        yield _emit(
+                            "response.output_item.added",
+                            {"output_index": fc_idx, "item": fc_in_progress},
+                        )
+                        if args_str:
+                            yield _emit(
+                                "response.function_call_arguments.delta",
+                                {
+                                    "item_id": fc_item_id,
+                                    "output_index": fc_idx,
+                                    "delta": args_str,
+                                },
+                            )
+                        yield _emit(
+                            "response.function_call_arguments.done",
+                            {
+                                "item_id": fc_item_id,
+                                "output_index": fc_idx,
+                                "arguments": args_str,
+                            },
+                        )
+                        fc_done = {
+                            **fc_in_progress,
+                            "status": "completed",
+                            "arguments": args_str,
+                        }
+                        output_items[fc_idx] = fc_done
+                        yield _emit(
+                            "response.output_item.done",
+                            {"output_index": fc_idx, "item": fc_done},
+                        )
+        except Exception as exc:
+            stream_failure = exc
+        finally:
+            with CancelScope(shield=True):
+                if pending_next is not None:
+                    if not pending_next.done():
+                        pending_next.cancel()
+                    await asyncio.gather(pending_next, return_exceptions=True)
+                await sse_iter.aclose()
+                body_iter = getattr(gemini_response, "body_iterator", None)
+                if body_iter is not None and hasattr(body_iter, "aclose"):
+                    await body_iter.aclose()
+
+        if client_disconnected:
+            return
+
+        for ev in _close_reasoning():
+            yield ev
+        for ev in _close_message():
+            yield ev
+
+        if stream_failure is not None:
+            from aistudio_api.infrastructure.utils.error_log import record_error
+
+            status, body = openai_error_payload(stream_failure)
+            err_dict = body.get("error") if isinstance(body, dict) else {}
+            if not isinstance(err_dict, dict):
+                err_dict = {"message": str(stream_failure), "code": "stream_error"}
+            _err = record_error(
+                path=path,
+                method="POST",
+                status=status,
+                message=str(err_dict.get("message") or stream_failure),
+                code=str(err_dict.get("type") or "stream_error"),
+                model=requested_model,
+                exc=stream_failure,
+                source="openai_responses_stream",
+            )
+            err_payload = {
+                "code": str(err_dict.get("code") or "stream_error"),
+                "message": str(err_dict.get("message") or stream_failure),
+                "error_id": _err["id"],
+            }
+            failed_resp = build_openai_response_object(
+                response_id=response_id,
+                created_at=created_at,
+                model=requested_model,
+                status="failed",
+                output_items=output_items,
+                output_text="".join(text_chunks),
+                usage=last_usage,
+                instructions=instructions,
+                error=err_payload,
+            )
+            yield _emit("response.failed", {"response": failed_resp})
+            yield _emit("error", {"error": err_payload})
+            return
+
+        final_resp = build_openai_response_object(
+            response_id=response_id,
+            created_at=created_at,
+            model=requested_model,
+            status="completed",
+            output_items=output_items,
+            output_text="".join(text_chunks),
+            usage=last_usage or {},
+            instructions=instructions,
+        )
+        yield _emit("response.completed", {"response": final_resp})
+
+    headers = {
+        "Cache-Control": "no-cache",
+        "Connection": "keep-alive",
+        "X-Accel-Buffering": "no",
+    }
+    if extra_headers:
+        headers.update(extra_headers)
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers=headers,
+    )
+
+
+async def _fake_responses_stream_response(
+    *,
+    client: AIStudioClient,
+    gemini_req: GeminiGenerateContentRequest,
+    model_id: str,
+    requested_model: str,
+    flags: EnhancementFlags,
+    instructions: str | None = None,
+    request: Request | None = None,
+) -> StreamingResponse:
+    """假流式 / 抗截断变体在 /v1/responses 下的完整结果切片推送。"""
+    from aistudio_api.application.api_service_gemini import generate_complete
+
+    response_id = f"resp_{uuid.uuid4().hex[:24]}"
+    created_at = int(time.time())
+    gen_task = asyncio.create_task(generate_complete(model_id, gemini_req, client, flags))
+
+    async def event_stream() -> AsyncGenerator[str, None]:
+        seq = 0
+
+        def _emit(event_type: str, data: dict[str, Any]) -> str:
+            nonlocal seq
+            payload = {"type": event_type, "sequence_number": seq, **data}
+            seq += 1
+            return _responses_sse(event_type, payload)
+
+        initial_resp = build_openai_response_object(
+            response_id=response_id,
+            created_at=created_at,
+            model=requested_model,
+            status="in_progress",
+            output_items=[],
+            output_text="",
+            usage=None,
+            instructions=instructions,
+        )
+        yield _emit("response.created", {"response": initial_resp})
+        yield _emit("response.in_progress", {"response": initial_resp})
+
+        try:
+            while not gen_task.done():
+                await asyncio.wait({gen_task}, timeout=_SSE_KEEPALIVE_INTERVAL_SECONDS)
+                if not gen_task.done():
+                    if request is not None and await request.is_disconnected():
+                        return
+                    yield ": keepalive\n\n"
+            resp = await gen_task
+            final_obj = gemini_response_to_openai_responses(
+                resp,
+                requested_model=requested_model,
+                instructions=instructions,
+                response_id=response_id,
+            )
+            delay = sleep_seconds_for_chunk(flags)
+            for out_idx, item in enumerate(final_obj.get("output") or []):
+                itype = item.get("type")
+                iid = str(item.get("id") or f"item_{uuid.uuid4().hex[:16]}")
+                if itype == "reasoning":
+                    summary_text = ""
+                    summary_list = item.get("summary")
+                    if isinstance(summary_list, list) and summary_list:
+                        summary_text = str(summary_list[0].get("text") or "")
+                    yield _emit(
+                        "response.output_item.added",
+                        {
+                            "output_index": out_idx,
+                            "item": {
+                                "id": iid,
+                                "type": "reasoning",
+                                "status": "in_progress",
+                                "summary": [],
+                            },
+                        },
+                    )
+                    yield _emit(
+                        "response.reasoning_summary_part.added",
+                        {
+                            "item_id": iid,
+                            "output_index": out_idx,
+                            "summary_index": 0,
+                            "part": {"type": "summary_text", "text": ""},
+                        },
+                    )
+                    for piece in split_text_for_stream(summary_text, flags.chunk_chars):
+                        yield _emit(
+                            "response.reasoning_summary_text.delta",
+                            {
+                                "item_id": iid,
+                                "output_index": out_idx,
+                                "summary_index": 0,
+                                "delta": piece,
+                            },
+                        )
+                        if delay > 0:
+                            await asyncio.sleep(delay)
+                    yield _emit(
+                        "response.reasoning_summary_text.done",
+                        {
+                            "item_id": iid,
+                            "output_index": out_idx,
+                            "summary_index": 0,
+                            "text": summary_text,
+                        },
+                    )
+                    yield _emit(
+                        "response.reasoning_summary_part.done",
+                        {
+                            "item_id": iid,
+                            "output_index": out_idx,
+                            "summary_index": 0,
+                            "part": {"type": "summary_text", "text": summary_text},
+                        },
+                    )
+                    yield _emit(
+                        "response.output_item.done",
+                        {"output_index": out_idx, "item": item},
+                    )
+                elif itype == "message":
+                    text_out = ""
+                    content_list = item.get("content")
+                    if isinstance(content_list, list) and content_list:
+                        text_out = str(content_list[0].get("text") or "")
+                    yield _emit(
+                        "response.output_item.added",
+                        {
+                            "output_index": out_idx,
+                            "item": {
+                                "id": iid,
+                                "type": "message",
+                                "status": "in_progress",
+                                "role": "assistant",
+                                "content": [],
+                            },
+                        },
+                    )
+                    yield _emit(
+                        "response.content_part.added",
+                        {
+                            "item_id": iid,
+                            "output_index": out_idx,
+                            "content_index": 0,
+                            "part": {
+                                "type": "output_text",
+                                "text": "",
+                                "annotations": [],
+                            },
+                        },
+                    )
+                    for piece in split_text_for_stream(text_out, flags.chunk_chars):
+                        yield _emit(
+                            "response.output_text.delta",
+                            {
+                                "item_id": iid,
+                                "output_index": out_idx,
+                                "content_index": 0,
+                                "delta": piece,
+                            },
+                        )
+                        if delay > 0:
+                            await asyncio.sleep(delay)
+                    yield _emit(
+                        "response.output_text.done",
+                        {
+                            "item_id": iid,
+                            "output_index": out_idx,
+                            "content_index": 0,
+                            "text": text_out,
+                        },
+                    )
+                    yield _emit(
+                        "response.content_part.done",
+                        {
+                            "item_id": iid,
+                            "output_index": out_idx,
+                            "content_index": 0,
+                            "part": {
+                                "type": "output_text",
+                                "text": text_out,
+                                "annotations": [],
+                            },
+                        },
+                    )
+                    yield _emit(
+                        "response.output_item.done",
+                        {"output_index": out_idx, "item": item},
+                    )
+                elif itype == "function_call":
+                    args_str = str(item.get("arguments") or "{}")
+                    yield _emit(
+                        "response.output_item.added",
+                        {
+                            "output_index": out_idx,
+                            "item": {
+                                **item,
+                                "status": "in_progress",
+                                "arguments": "",
+                            },
+                        },
+                    )
+                    if args_str:
+                        yield _emit(
+                            "response.function_call_arguments.delta",
+                            {
+                                "item_id": iid,
+                                "output_index": out_idx,
+                                "delta": args_str,
+                            },
+                        )
+                    yield _emit(
+                        "response.function_call_arguments.done",
+                        {
+                            "item_id": iid,
+                            "output_index": out_idx,
+                            "arguments": args_str,
+                        },
+                    )
+                    yield _emit(
+                        "response.output_item.done",
+                        {"output_index": out_idx, "item": item},
+                    )
+            yield _emit("response.completed", {"response": final_obj})
+        except Exception as exc:
+            status, body = openai_error_payload(exc)
+            err_dict = body.get("error") if isinstance(body, dict) else {}
+            if not isinstance(err_dict, dict):
+                err_dict = {"message": str(exc), "code": str(status)}
+            err_payload = {
+                "code": str(err_dict.get("code") or status),
+                "message": str(err_dict.get("message") or exc),
+            }
+            failed_resp = build_openai_response_object(
+                response_id=response_id,
+                created_at=created_at,
+                model=requested_model,
+                status="failed",
+                output_items=[],
+                output_text="",
+                usage=None,
+                instructions=instructions,
+                error=err_payload,
+            )
+            yield _emit("response.failed", {"response": failed_resp})
+            yield _emit("error", {"error": err_payload})
+        finally:
+            await _close_generation_task(gen_task)
+
+    return _RequestStreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        generation_task=gen_task,
+    )
+
+
+@router.post("/v1/responses/", include_in_schema=False)
+@router.post("/v1/responses")
+async def openai_responses(
+    request: Request,
+    client: AIStudioClient = Depends(get_client),
+):
+    """OpenAI Responses API（``POST /v1/responses``）：适配 Kilo / Codex / 新版 @ai-sdk/openai。
+
+    独立路由，不影响 ``/v1/chat/completions`` 与 ``/v1beta`` 热路径；默认走真流式透传，零额外攒包延迟。
+    """
+    from aistudio_api.application.api_key_policy import enforce_api_key_policy
+    from aistudio_api.application.api_service_gemini import (
+        generate_complete,
+        handle_gemini_generate_content,
+    )
+    from aistudio_api.infrastructure.utils import activity_log
+
+    activity_log.set_protocol("openai")
+
+    try:
+        payload: Any = await request.json()
+    except Exception:
+        return _error_response(400, "请求体必须是合法 JSON", request=request)
+    if not isinstance(payload, dict):
+        return _error_response(400, "请求体必须是 JSON 对象", request=request)
+
+    requested_model = str(payload.get("model") or DEFAULT_TEXT_MODEL)
+    flags = resolve_flags(model_id=requested_model, payload=payload)
+    stream = bool(payload.get("stream"))
+    instructions = (
+        payload.get("instructions")
+        if isinstance(payload.get("instructions"), str)
+        else None
+    )
+
+    try:
+        model_id = resolve_model_id(flags.model_hint or requested_model)
+        chat_payload = responses_request_to_chat_payload(payload)
+        gemini_req = openai_request_to_gemini(chat_payload, model_id)
+        from aistudio_api.application.enhancements import apply_flags_to_request
+
+        gemini_req = apply_flags_to_request(gemini_req, flags, model_id=model_id)  # type: ignore[assignment]
+    except Exception as exc:
+        return _error_from_exc(exc, request)
+
+    try:
+        enforce_api_key_policy(request, model_id)
+    except HTTPException as exc:
+        resp_err = _error_from_exc(exc, request)
+        if exc.headers:
+            for hk, hv in exc.headers.items():
+                resp_err.headers[hk] = hv
+        return resp_err
+
+    logger.info(
+        "OpenAI Responses 请求: model=%s -> %s, stream=%s, fake_stream=%s, anti_trunc=%s, contents=%d",
+        requested_model,
+        model_id,
+        stream,
+        flags.fake_stream,
+        bool(flags.anti_truncation and flags.explicit_anti_truncation),
+        len(gemini_req.contents),
+    )
+
+    if stream and not flags.force_stream and (
+        flags.fake_stream
+        or (flags.anti_truncation and flags.explicit_anti_truncation)
+    ):
+        return await _fake_responses_stream_response(
+            client=client,
+            gemini_req=gemini_req,
+            model_id=model_id,
+            requested_model=requested_model,
+            flags=flags,
+            instructions=instructions,
+            request=request,
+        )
+
+    if stream:
+        try:
+            gemini_response = await handle_gemini_generate_content(
+                model_id, gemini_req, client, stream=True, flags=flags
+            )
+        except Exception as exc:
+            return _error_from_exc(exc, request)
+        return _build_responses_stream_response(
+            gemini_response=gemini_response,
+            requested_model=requested_model,
+            instructions=instructions,
+            path=request.url.path,
+            request=request,
+        )
+
+    try:
+        resp = await generate_complete(model_id, gemini_req, client, flags)
+        body = gemini_response_to_openai_responses(
+            resp,
+            requested_model=requested_model,
+            instructions=instructions,
+        )
+    except Exception as exc:
+        return _error_from_exc(exc, request)
+    return JSONResponse(content=body)
 
 
 @router.post("/v1/completions")

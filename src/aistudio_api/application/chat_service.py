@@ -214,6 +214,21 @@ def encode_schema_to_wire(
             )
         elif items is True:
             wire[SchemaIndex.ITEMS] = [6]
+        elif schema_type == "array":
+            # Gemini 强制要求 ARRAY Schema 必须携带 items（否则报 400 items: missing field）；
+            # OpenAI / Zod 转出的无类型数组（如 tasks / answers）优先取 prefixItems，否则兜底为 STRING。
+            prefix_items = schema.get("prefixItems") or schema.get("prefix_items")
+            if (
+                isinstance(prefix_items, list)
+                and prefix_items
+                and isinstance(prefix_items[0], dict)
+            ):
+                wire[SchemaIndex.ITEMS] = encode_schema_to_wire(
+                    prefix_items[0],
+                    include_required=include_required,
+                )
+            else:
+                wire[SchemaIndex.ITEMS] = [1]
 
     properties = schema.get("properties")
     if isinstance(properties, dict):

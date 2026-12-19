@@ -487,9 +487,12 @@ def enforce_api_key_policy(request: Request | None, model_id: str) -> None:
     """在模型调用入口强制执行当前 API Key 的权限、次数与每分钟速率限制。"""
     if request is None:
         return
-    if getattr(request.state, "is_admin_api_token", False):
+    req_state = getattr(request, "state", None)
+    if req_state is None:
         return
-    token = getattr(request.state, "api_key_token", None)
+    if getattr(req_state, "is_admin_api_token", False):
+        return
+    token = getattr(req_state, "api_key_token", None)
     if not token:
         return
     policy = get_api_key_policy_for_token(str(token))
@@ -509,7 +512,10 @@ def filter_model_items_for_request(
     from aistudio_api.config import settings
     import secrets
 
-    token = getattr(request.state, "api_key_token", None) or _extract_request_token(request)
+    req_state = getattr(request, "state", None)
+    token = (
+        getattr(req_state, "api_key_token", None) if req_state is not None else None
+    ) or _extract_request_token(request)
     if not token:
         return items
     if (
