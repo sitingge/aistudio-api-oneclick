@@ -583,7 +583,9 @@ async def test_model_discovery_failover_and_401_extension_recovery(
     # 共享同一 SID/SAPISID 的两个兄弟号（Pro u/0 与 Free u/2）在首轮只发 1 次请求，不重复锤击 401
     assert len(seen_401_before_recovery) == 1
     assert [c["force_tab"] for c in refresh_calls] == [False, True]
-    assert all(c["strict_account_binding"] is True for c in refresh_calls)
+    # Stage 1 纯本地认亲（0 Google 请求）允许 strict_account_binding=False；Stage 2 刷标签页必须强绑定归属浏览器
+    assert refresh_calls[0]["strict_account_binding"] is False
+    assert refresh_calls[1]["strict_account_binding"] is True
     assert refresh_calls[0]["account_id"] == acc1.id
     assert refresh_calls[1]["account_id"] == acc1.id
 

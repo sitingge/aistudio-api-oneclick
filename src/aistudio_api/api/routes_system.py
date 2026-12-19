@@ -182,10 +182,22 @@ async def clear_cooldown(
     if rotator is None:
         raise HTTPException(503, detail="调度器未初始化")
 
+    from aistudio_api.application.session_recovery import clear_recovery_throttle
+
     if req.account_id:
         rotator.clear_cooldown(req.account_id, model=req.model, reset_network=True)
+        acc_meta = (
+            runtime_state.account_service.get_account(req.account_id)
+            if runtime_state.account_service is not None
+            else None
+        )
+        clear_recovery_throttle(
+            account_id=req.account_id,
+            cookie_id=getattr(acc_meta, "cookie_id", None) if acc_meta else None,
+        )
     else:
         rotator.clear_all_cooldowns(reset_network=True)
+        clear_recovery_throttle()
     logger.info(
         "已清除冷却状态: 账号=%s, 模型=%s",
         req.account_id or "全部",

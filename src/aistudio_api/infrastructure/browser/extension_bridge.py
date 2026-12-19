@@ -1018,18 +1018,40 @@ async def request_refresh(
         target_instances = subset
     elif account_id:
         from aistudio_api.api.state import runtime_state
+        from aistudio_api.infrastructure.account.cookie_parser import (
+            compute_session_anchor,
+            load_cookies_from_auth_file,
+        )
 
         records = _load_instance_records()
         acc_cookie_id: str | None = None
+        acc_anchor: str = ""
         if runtime_state.account_service is not None:
             acc_meta = runtime_state.account_service.get_account(account_id)
             if acc_meta is not None and acc_meta.cookie_id:
                 acc_cookie_id = str(acc_meta.cookie_id)
+            get_apath = getattr(
+                runtime_state.account_service, "get_account_auth_path", None
+            )
+            if callable(get_apath):
+                apath = get_apath(account_id)
+                if apath is not None:
+                    acc_anchor = compute_session_anchor(
+                        load_cookies_from_auth_file(apath)
+                    )
         matched_iids = {
             iid
             for iid, rec in records.items()
             if (account_id in (rec.get("account_ids") or []))
-            or (acc_cookie_id is not None and acc_cookie_id in (rec.get("cookie_ids") or []))
+            or (
+                acc_cookie_id is not None
+                and acc_cookie_id in (rec.get("cookie_ids") or [])
+            )
+            or (
+                acc_anchor
+                and isinstance(rec.get("anchor"), str)
+                and rec.get("anchor") == acc_anchor
+            )
         }
         subset = (
             [i for i in active_instances if i["instance_id"] in matched_iids]

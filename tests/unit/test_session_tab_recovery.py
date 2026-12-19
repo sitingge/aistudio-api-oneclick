@@ -331,7 +331,50 @@ async def test_concurrent_chat_and_model_discovery_401_share_single_flight_and_c
     assert [r_chat.recovered, r_models.recovered].count(True) == 1
     assert len(calls) == 2
     assert [c["force_tab"] for c in calls] == [False, True]
-    assert all(c["strict_account_binding"] is True for c in calls)
+    assert calls[0]["strict_account_binding"] is False
+    assert calls[1]["strict_account_binding"] is True
+
+
+@pytest.mark.asyncio
+async def test_manual_clear_cooldown_resets_session_recovery_throttle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """用户在控制台手动点「恢复」清除冷却后，必须同步清除 10m/15m 续票冷却，允许立即再次尝试后台刷新网页。"""
+    import httpx
+
+    from aistudio_api.api.app import app
+    from aistudio_api.application import session_recovery
+
+    acc = _make_fake_account("acc_manual_recover", "cookie_manual_grp")
+    fake_svc = SimpleNamespace(
+        get_active_account=lambda: acc,
+        get_account=lambda _id: acc,
+        is_cookie_generation_current=lambda _id, _cid: True,
+    )
+    fake_rotator = SimpleNamespace(
+        clear_cooldown=lambda *_a, **_kw: None,
+        clear_all_cooldowns=lambda *_a, **_kw: None,
+        get_all_stats=lambda: {},
+    )
+    monkeypatch.setattr(runtime_state, "account_service", fake_svc)
+    monkeypatch.setattr(runtime_state, "rotator", fake_rotator)
+
+    session_recovery.LAST_LOCAL_SYNC["cookie_manual_grp"] = 1e12
+    session_recovery.LAST_TAB_RECOVERY["cookie_manual_grp"] = 1e12
+    session_recovery.LAST_NEEDS_LOGIN["cookie_manual_grp"] = 1e12
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        resp = await client.post(
+            "/rotation/clear-cooldown",
+            json={"account_id": "acc_manual_recover"},
+        )
+        assert resp.status_code == 200
+
+    assert "cookie_manual_grp" not in session_recovery.LAST_LOCAL_SYNC
+    assert "cookie_manual_grp" not in session_recovery.LAST_TAB_RECOVERY
+    assert "cookie_manual_grp" not in session_recovery.LAST_NEEDS_LOGIN
 
 
 

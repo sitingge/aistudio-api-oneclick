@@ -53,6 +53,33 @@ def reset_recovery_throttles() -> None:
     LAST_NEEDS_LOGIN.clear()
 
 
+def clear_recovery_throttle(
+    *, account_id: str | None = None, cookie_id: str | None = None
+) -> None:
+    """清除指定账号/会话组（或全部）的 401 自动续票冷却，供用户手动点「恢复」后立即生效。"""
+    if not account_id and not cookie_id:
+        reset_recovery_throttles()
+        return
+    keys: set[str] = set()
+    if account_id:
+        keys.add(str(account_id))
+        keys.add(resolve_session_throttle_key(account_id, cookie_id))
+    if cookie_id:
+        keys.add(str(cookie_id))
+    for k in keys:
+        LAST_LOCAL_SYNC.pop(k, None)
+        LAST_TAB_RECOVERY.pop(k, None)
+        LAST_NEEDS_LOGIN.pop(k, None)
+
+
+def _remaining_cooldown(table: dict[str, float], key: str, seconds: float) -> int:
+    last = table.get(key, 0.0)
+    if last <= 0.0:
+        return 0
+    rem = seconds - (time.time() - last)
+    return max(0, int(rem))
+
+
 def _get_session_lock(session_key: str) -> asyncio.Lock:
     lock = _SESSION_LOCKS.get(session_key)
     if lock is None:
@@ -166,12 +193,14 @@ async def recover_session_on_401(
         last_err: str | None = None
 
         # Stage 1：纯本地读取扩展 Cookie（0 次 Google 请求，10 分钟冷却）
+        # Stage 1 不操作任何标签页、不请求 Google，允许按会话指纹纯本地认亲并自动补写归属浏览器绑定，
+        # 避免粘贴导入或重装扩展后因缺少绑定记录而把 Stage 2 误拦为 owner_browser_offline。
         if allow_local_sync(session_key):
             try:
                 br = await extension_bridge.request_refresh(
                     account_id=account_id,
                     force_tab=False,
-                    strict_account_binding=True,
+                    strict_account_binding=False,
                     reason=local_reason,
                     timeout=15.0,
                 )
@@ -237,102 +266,112 @@ async def recover_session_on_401(
                 )
 
         # Stage 2：低频静默 PG 标签页续票（与 Stage 1 冷却解耦；15 分钟全局冷却 + 归属浏览器强绑定）
-        if (
-            allow_tab_fallback
-            and local_sync_ok_without_login_err
-            and _is_refresh_on_expired_enabled()
-            and allow_force_tab_recovery(session_key)
-        ):
-            logger.info(
-                "账号 %s 纯本地同步未能恢复登录态，启动低频续票（15 分钟冷却，reason=%s）：通知归属浏览器后台刷新/新建 PG 标签页",
-                account_id,
-                tab_reason,
-            )
-            try:
-                tab_br = await extension_bridge.request_refresh(
-                    account_id=account_id,
-                    force_tab=True,
-                    strict_account_binding=True,
-                    reason=tab_reason,
-                    timeout=28.0,
+        if allow_tab_fallback and local_sync_ok_without_login_err:
+            if not _is_refresh_on_expired_enabled():
+                logger.info(
+                    "账号 %s 未触发后台刷新 PG 标签页：设置项 cookie_keepalive.refresh_on_expired 已关闭",
+                    account_id,
                 )
-            except Exception as exc:
-                logger.warning(
-                    "账号 %s 后台刷新/新建 PG 标签页异常(reason=%s): %s",
+            elif not allow_force_tab_recovery(session_key):
+                rem_login = _remaining_cooldown(LAST_NEEDS_LOGIN, session_key, 300.0)
+                rem_tab = _remaining_cooldown(LAST_TAB_RECOVERY, session_key, 900.0)
+                logger.info(
+                    "账号 %s 跳过后台刷新 PG 标签页（防风控冷却中：needs_login熔断剩%ds / 刷页冷却剩%ds，点控制台「恢复」可重置）",
+                    account_id,
+                    rem_login,
+                    rem_tab,
+                )
+            else:
+                logger.info(
+                    "账号 %s 纯本地同步未能恢复登录态，启动低频续票（15 分钟冷却，reason=%s）：通知归属浏览器后台刷新/新建 PG 标签页",
                     account_id,
                     tab_reason,
-                    exc,
                 )
-                return SessionRecoveryResult(
-                    recovered=False,
-                    stage="force_tab",
-                    via="exception",
-                    error=str(exc),
-                )
+                try:
+                    tab_br = await extension_bridge.request_refresh(
+                        account_id=account_id,
+                        force_tab=True,
+                        strict_account_binding=True,
+                        reason=tab_reason,
+                        timeout=35.0,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "账号 %s 后台刷新/新建 PG 标签页异常(reason=%s): %s",
+                        account_id,
+                        tab_reason,
+                        exc,
+                    )
+                    return SessionRecoveryResult(
+                        recovered=False,
+                        stage="force_tab",
+                        via="exception",
+                        error=str(exc),
+                    )
 
-            tab_changed_cnt = _extract_changed_count(tab_br)
-            tab_updated_cnt = _extract_updated_count(tab_br)
-            tab_via = str(tab_br.get("via")) if tab_br.get("via") else None
-            tab_err = str(tab_br.get("error")) if tab_br.get("error") else None
+                tab_changed_cnt = _extract_changed_count(tab_br)
+                tab_updated_cnt = _extract_updated_count(tab_br)
+                tab_via = str(tab_br.get("via")) if tab_br.get("via") else None
+                tab_err = str(tab_br.get("error")) if tab_br.get("error") else None
 
-            if tab_br.get("needs_login"):
-                LAST_NEEDS_LOGIN[session_key] = time.time()
+                if tab_br.get("needs_login"):
+                    LAST_NEEDS_LOGIN[session_key] = time.time()
+                    logger.warning(
+                        "账号 %s 后台刷新 PG 标签页检测到浏览器已退出登录(reason=%s): %s",
+                        account_id,
+                        tab_reason,
+                        tab_err,
+                    )
+                    return SessionRecoveryResult(
+                        recovered=False,
+                        stage="force_tab",
+                        needs_login=True,
+                        changed_count=tab_changed_cnt,
+                        updated_count=tab_updated_cnt,
+                        via=tab_via,
+                        error=tab_err,
+                    )
+
+                if tab_br.get("ok") and (
+                    tab_changed_cnt > 0
+                    or (accept_updated_on_tab and tab_updated_cnt > 0)
+                ):
+                    LAST_NEEDS_LOGIN.pop(session_key, None)
+                    logger.info(
+                        "账号 %s 归属浏览器后台刷新/新建 PG 标签页续票成功（变更 %d / 更新 %d，reason=%s），准备原地重试",
+                        account_id,
+                        tab_changed_cnt,
+                        tab_updated_cnt,
+                        tab_reason,
+                    )
+                    return SessionRecoveryResult(
+                        recovered=True,
+                        stage="force_tab",
+                        needs_login=False,
+                        changed_count=tab_changed_cnt,
+                        updated_count=tab_updated_cnt,
+                        via=tab_via,
+                    )
+
                 logger.warning(
-                    "账号 %s 后台刷新 PG 标签页检测到浏览器已退出登录(reason=%s): %s",
+                    "账号 %s 后台刷新 PG 标签页未获得新 Cookie(reason=%s): ok=%s, via=%s, changed=%d, needs_login=%s, error=%s",
                     account_id,
                     tab_reason,
+                    tab_br.get("ok"),
+                    tab_via,
+                    tab_changed_cnt,
+                    tab_br.get("needs_login"),
                     tab_err,
                 )
                 return SessionRecoveryResult(
                     recovered=False,
                     stage="force_tab",
-                    needs_login=True,
+                    needs_login=False,
                     changed_count=tab_changed_cnt,
                     updated_count=tab_updated_cnt,
                     via=tab_via,
                     error=tab_err,
                 )
-
-            if tab_br.get("ok") and (
-                tab_changed_cnt > 0
-                or (accept_updated_on_tab and tab_updated_cnt > 0)
-            ):
-                LAST_NEEDS_LOGIN.pop(session_key, None)
-                logger.info(
-                    "账号 %s 归属浏览器后台刷新/新建 PG 标签页续票成功（变更 %d / 更新 %d，reason=%s），准备原地重试",
-                    account_id,
-                    tab_changed_cnt,
-                    tab_updated_cnt,
-                    tab_reason,
-                )
-                return SessionRecoveryResult(
-                    recovered=True,
-                    stage="force_tab",
-                    needs_login=False,
-                    changed_count=tab_changed_cnt,
-                    updated_count=tab_updated_cnt,
-                    via=tab_via,
-                )
-
-            logger.warning(
-                "账号 %s 后台刷新 PG 标签页未获得新 Cookie(reason=%s): ok=%s, via=%s, changed=%d, needs_login=%s, error=%s",
-                account_id,
-                tab_reason,
-                tab_br.get("ok"),
-                tab_via,
-                tab_changed_cnt,
-                tab_br.get("needs_login"),
-                tab_err,
-            )
-            return SessionRecoveryResult(
-                recovered=False,
-                stage="force_tab",
-                needs_login=False,
-                changed_count=tab_changed_cnt,
-                updated_count=tab_updated_cnt,
-                via=tab_via,
-                error=tab_err,
-            )
 
         return SessionRecoveryResult(
             recovered=False,

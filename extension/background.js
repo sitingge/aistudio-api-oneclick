@@ -13,7 +13,7 @@ const DEFAULT_BASE_URL = 'http://127.0.0.1:8080'
 const ALARM_SYNC = 'aistudio-pg-periodic-sync'
 const ALARM_KEEPALIVE = 'aistudio-pg-bridge-keepalive'
 const DEFAULT_INTERVAL_MINUTES = 30
-const EXTENSION_VERSION = '2.3.2'
+const EXTENSION_VERSION = '2.3.3'
 const PASSIVE_MIN_COOLDOWN_MS = 60_000
 
 let pollLoopRunning = false
@@ -266,6 +266,8 @@ function buildCoreCookieFingerprint(items) {
     '__Secure-1PSIDTS',
     '__Secure-3PSIDTS',
     'SIDCC',
+    '__Secure-1PSIDCC',
+    '__Secure-3PSIDCC',
   ]
   const byName = new Map()
   for (const c of items || []) {
@@ -503,9 +505,10 @@ async function reportRefreshResult(requestId, ok, loggedIn, message) {
   }
 }
 
-function waitForTabComplete(tabId, timeoutMs = 18000) {
+function waitForTabComplete(tabId, timeoutMs = 20000, { expectReload = false } = {}) {
   return new Promise((resolve) => {
     let settled = false
+    let sawLoading = !expectReload
     const finish = (timedOut) => {
       if (settled) return
       settled = true
@@ -513,20 +516,54 @@ function waitForTabComplete(tabId, timeoutMs = 18000) {
       clearTimeout(timer)
       resolve({ timedOut })
     }
-    const onUpdated = (id, info) => {
-      if (id === tabId && info.status === 'complete') {
+    const isFinalPgUrl = (url) => {
+      if (!url) return true
+      // 若正在 accounts.google.com 静默续票重定向中，继续等它跳回 aistudio.google.com
+      if (url.startsWith('https://accounts.google.com/')) return false
+      return true
+    }
+    const onUpdated = (id, info, tab) => {
+      if (id !== tabId) return
+      if (info.status === 'loading') {
+        sawLoading = true
+        return
+      }
+      if (info.status === 'complete' && sawLoading && isFinalPgUrl(tab?.url || info.url || '')) {
         finish(false)
       }
     }
     const timer = setTimeout(() => finish(true), timeoutMs)
     chrome.tabs.onUpdated.addListener(onUpdated)
-    chrome.tabs
-      .get(tabId)
-      .then((t) => {
-        if (t && t.status === 'complete') finish(false)
-      })
-      .catch(() => finish(true))
+    if (!expectReload) {
+      chrome.tabs
+        .get(tabId)
+        .then((t) => {
+          if (t && t.status === 'complete' && isFinalPgUrl(t.url || '')) {
+            finish(false)
+          }
+        })
+        .catch(() => finish(true))
+    }
   })
+}
+
+async function waitForCookieRotation(beforeFingerprint, maxWaitMs = 8000) {
+  const deadline = Date.now() + maxWaitMs
+  // 至少等待 1.5s 让 PG 首屏 XHR/Set-Cookie 落盘
+  await sleep(1500)
+  while (Date.now() < deadline) {
+    try {
+      const latest = await collectGooglePgCookies()
+      const fp = buildCoreCookieFingerprint(latest)
+      if (fp && beforeFingerprint && fp !== beforeFingerprint) {
+        return true
+      }
+    } catch {
+      // ignore
+    }
+    await sleep(500)
+  }
+  return false
 }
 
 function sleep(ms) {
@@ -537,7 +574,7 @@ async function performSilentPgRefresh({ forceTab = false, reason = 'refresh', re
   if (refreshingNow) {
     return pushCookiesToGateway(reason, requestId)
   }
-  // 被动保活 / 定时同步 / 401 恢复时，不主动向 Google 发 fetch，也不在后台新建/关闭标签页，
+  // 被动保活 / 定时同步 / 401 Stage 1 恢复时，不主动向 Google 发 fetch，也不在后台新建/关闭标签页，
   // 仅读取浏览器当前已有的本地 Cookie 同步给网关（0 次额外请求 Google，避免触发风控登出）。
   if (!forceTab) {
     return pushCookiesToGateway(reason, requestId)
@@ -545,9 +582,11 @@ async function performSilentPgRefresh({ forceTab = false, reason = 'refresh', re
   refreshingNow = true
   try {
     let watchedTabId = null
+    const beforeItems = await collectGooglePgCookies().catch(() => [])
+    const beforeFingerprint = buildCoreCookieFingerprint(beforeItems)
     try {
       // 仅在过期兜底（forceTab=true）时触发，全程不切页、不激活、不抢焦点（窗口最小化亦可静默执行）：
-      // 1. 优先查找已打开的 PG 标签页并原地后台 reload（多页时优先选非激活/非聚焦窗口中的 PG 页）；
+      // 1. 优先查找已打开的 PG 标签页并原地后台 reload（先监听 loading->complete 再触发 reload，防止把旧页 complete 当完成）；
       // 2. 绝不调用 tabs.update({ active: true }) 或 windows.update({ focused: true })；
       // 3. 若归属浏览器当前未打开任何 PG 标签页，则在归属浏览器已有窗口里后台新建一个 PG 标签页（active: false）并保留，
       //    不秒关标签页（既避免“秒开秒关”触发风控，后续续票也能直接复用该 PG 标签页）。
@@ -572,9 +611,11 @@ async function performSilentPgRefresh({ forceTab = false, reason = 'refresh', re
         if (bgTab && typeof bgTab.id === 'number') {
           watchedTabId = bgTab.id
           silentTempTabIds.add(watchedTabId)
+          // 关键：先挂监听（expectReload=true），再执行 reload，避免读到旧页面 status='complete' 提前返回
+          const loadPromise = waitForTabComplete(watchedTabId, 20000, { expectReload: true })
           await chrome.tabs.reload(watchedTabId)
-          await waitForTabComplete(watchedTabId, 18000)
-          await sleep(2200)
+          await loadPromise
+          await waitForCookieRotation(beforeFingerprint, 8000)
         }
       } else {
         const createOpts = {
@@ -598,8 +639,8 @@ async function performSilentPgRefresh({ forceTab = false, reason = 'refresh', re
         if (createdTabId !== null) {
           watchedTabId = createdTabId
           silentTempTabIds.add(watchedTabId)
-          await waitForTabComplete(createdTabId, 18000)
-          await sleep(2200)
+          await waitForTabComplete(createdTabId, 20000, { expectReload: false })
+          await waitForCookieRotation(beforeFingerprint, 8000)
         }
       }
     } catch (err) {
