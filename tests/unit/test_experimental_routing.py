@@ -122,6 +122,9 @@ async def _setup_pool(
         lambda: tmp_path / "rotator_state.json",
     )
     model_defaults.invalidate_config_cache()
+    monkeypatch.setattr(model_discovery, "_cached_models", [])
+    monkeypatch.setattr(model_discovery, "_last_fetched_at", 0.0)
+    monkeypatch.setattr(model_discovery, "_is_fallback", False)
 
     store = AccountStore(accounts_dir=tmp_path / "accounts")
     service = AccountService(store)

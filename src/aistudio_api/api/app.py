@@ -383,6 +383,7 @@ _DUMP_EXCLUDED_PREFIXES = (
     "/pool/quota-reset",
     "/pool/experimental-routing",
     "/pool/network-info",
+    "/pool/network-access",
     "/auth/",
     "/stats",
 )

@@ -13,6 +13,7 @@ import type {
   LiveModelsResponse,
   ModelCatalogConfig,
   ModelQuotasResponse,
+  NetworkAccessConfig,
   NetworkInfoResponse,
   PoolAccountRow,
   PoolBulkResult,
@@ -271,5 +272,14 @@ export const poolApi = {
 
   networkInfo(): Promise<NetworkInfoResponse> {
     return request<NetworkInfoResponse>('/pool/network-info')
+  },
+
+  updateNetworkAccess(
+    payload: Partial<NetworkAccessConfig>,
+  ): Promise<{ ok: boolean; network_access: NetworkAccessConfig }> {
+    return request<{ ok: boolean; network_access: NetworkAccessConfig }>('/pool/network-access', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    })
   },
 }

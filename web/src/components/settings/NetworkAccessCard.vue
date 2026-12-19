@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { poolApi } from '@/api/pool.ts'
 import { useClipboard } from '@/composables/useClipboard.ts'
-import type { NetworkInfoResponse } from '@/types/pool.ts'
+import type { NetworkAccessConfig, NetworkInfoResponse } from '@/types/pool.ts'
 import {
   Check,
   Copy,
@@ -13,11 +13,94 @@ import {
   Wifi,
 } from 'lucide-vue-next'
 
+const STORAGE_KEY = 'aistudio_network_access_v1'
+
 const { copied, copy } = useClipboard()
 const netInfo = ref<NetworkInfoResponse | null>(null)
 const activeMode = ref<'lan' | 'public' | 'domain'>('lan')
 const customPublicHost = ref('')
-const customDomain = ref('api.example.com')
+const customDomain = ref('')
+const saveState = ref<'idle' | 'saving' | 'saved' | 'local'>('idle')
+const hydrating = ref(true)
+let saveTimer: ReturnType<typeof setTimeout> | null = null
+let lastSavedPayload = ''
+
+function readLocalAccess(): Partial<NetworkAccessConfig> | null {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as Partial<NetworkAccessConfig>
+    return parsed && typeof parsed === 'object' ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+function writeLocalAccess(cfg: NetworkAccessConfig) {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(cfg))
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function currentAccessPayload(): NetworkAccessConfig {
+  return {
+    mode: activeMode.value,
+    public_host: customPublicHost.value.trim(),
+    custom_domain: customDomain.value.trim(),
+  }
+}
+
+async function persistAccessToBackend(immediate = false) {
+  if (saveTimer) {
+    clearTimeout(saveTimer)
+    saveTimer = null
+  }
+  const payload = currentAccessPayload()
+  writeLocalAccess(payload)
+  const serialized = JSON.stringify(payload)
+  if (!immediate && serialized === lastSavedPayload) {
+    return
+  }
+
+  const doSave = async () => {
+    const latest = currentAccessPayload()
+    const latestKey = JSON.stringify(latest)
+    if (latestKey === lastSavedPayload) {
+      saveState.value = 'saved'
+      return
+    }
+    saveState.value = 'saving'
+    try {
+      await poolApi.updateNetworkAccess(latest)
+      lastSavedPayload = latestKey
+      saveState.value = 'saved'
+    } catch {
+      saveState.value = 'local'
+    }
+  }
+
+  if (immediate) {
+    await doSave()
+  } else {
+    saveState.value = 'saving'
+    saveTimer = setTimeout(() => {
+      saveTimer = null
+      void doSave()
+    }, 500)
+  }
+}
+
+watch([activeMode, customPublicHost, customDomain], () => {
+  if (hydrating.value) return
+  void persistAccessToBackend(false)
+})
+
+function handleInputBlur() {
+  if (hydrating.value) return
+  void persistAccessToBackend(true)
+}
 
 const port = computed(() => netInfo.value?.port || 8080)
 
@@ -82,10 +165,50 @@ const curlSnippet = computed(() => `curl ${activeBaseUrl.value}/v1/chat/completi
   -d '{"model":"gemini-3.8-flash","messages":[{"role":"user","content":"你好"}],"stream":false}'`)
 
 async function loadNetwork() {
+  hydrating.value = true
+  const localSaved = readLocalAccess()
+  if (localSaved) {
+    if (localSaved.mode === 'lan' || localSaved.mode === 'public' || localSaved.mode === 'domain') {
+      activeMode.value = localSaved.mode
+    }
+    if (typeof localSaved.public_host === 'string') {
+      customPublicHost.value = localSaved.public_host
+    }
+    if (typeof localSaved.custom_domain === 'string') {
+      customDomain.value = localSaved.custom_domain
+    }
+  }
   try {
-    netInfo.value = await poolApi.networkInfo()
+    const info = await poolApi.networkInfo()
+    netInfo.value = info
+    const remote = info.network_access
+    if (remote) {
+      const hasRemote = Boolean(
+        remote.public_host || remote.custom_domain || (remote.mode && remote.mode !== 'lan'),
+      )
+      const hasLocal = Boolean(
+        localSaved && (localSaved.public_host || localSaved.custom_domain || (localSaved.mode && localSaved.mode !== 'lan')),
+      )
+      if (hasRemote) {
+        activeMode.value = remote.mode
+        customPublicHost.value = remote.public_host || ''
+        customDomain.value = remote.custom_domain || ''
+        lastSavedPayload = JSON.stringify(currentAccessPayload())
+        writeLocalAccess(currentAccessPayload())
+        saveState.value = 'saved'
+      } else if (hasLocal) {
+        // 首次从本地缓存自动同步到服务端 config.yaml
+        hydrating.value = false
+        await persistAccessToBackend(true)
+        return
+      } else {
+        lastSavedPayload = JSON.stringify(currentAccessPayload())
+      }
+    }
   } catch {
     // 忽略失败
+  } finally {
+    hydrating.value = false
   }
 }
 
@@ -96,6 +219,14 @@ function handleCopy(text: string, key: string) {
 onMounted(() => {
   void loadNetwork()
 })
+
+onBeforeUnmount(() => {
+  if (saveTimer) {
+    clearTimeout(saveTimer)
+    saveTimer = null
+    void persistAccessToBackend(true)
+  }
+})
 </script>
 
 <template>
@@ -104,6 +235,25 @@ onMounted(() => {
       <div class="flex items-center gap-2">
         <Network class="w-4 h-4 text-brand-600" />
         <h3 class="text-sm font-semibold text-slate-900">局域网 / 公网 / 域名调用接入指南</h3>
+        <span
+          v-if="saveState === 'saving'"
+          class="inline-flex items-center rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5 text-[10px] font-medium text-slate-500"
+        >
+          自动保存中...
+        </span>
+        <span
+          v-else-if="saveState === 'saved'"
+          class="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-medium text-emerald-700"
+        >
+          <Check class="w-2.5 h-2.5" />
+          已自动保存
+        </span>
+        <span
+          v-else-if="saveState === 'local'"
+          class="inline-flex items-center rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-medium text-amber-700"
+        >
+          已保存在本机浏览器
+        </span>
       </div>
       <div v-if="netInfo" class="flex flex-wrap items-center gap-2 text-[11px]">
         <span
@@ -215,8 +365,9 @@ onMounted(() => {
         <input
           v-model="customPublicHost"
           type="text"
-          placeholder="例如 123.45.67.89 或 123.45.67.89:18080"
+          placeholder="例如 123.45.67.89 或 123.45.67.89:18080（输入即自动保存）"
           class="flex-1 rounded-lg border border-slate-200 px-3 py-1.5 font-mono text-xs"
+          @blur="handleInputBlur"
         >
       </div>
     </div>
@@ -228,8 +379,9 @@ onMounted(() => {
         <input
           v-model="customDomain"
           type="text"
-          placeholder="例如 api.example.com"
+          placeholder="例如 api.example.com（输入即自动保存）"
           class="flex-1 rounded-lg border border-slate-200 px-3 py-1.5 font-mono text-xs"
+          @blur="handleInputBlur"
         >
       </div>
 

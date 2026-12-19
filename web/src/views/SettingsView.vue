@@ -39,6 +39,8 @@ const proxySourceLabel = computed(
 )
 const proxyRuntimeDirect = computed(() => Boolean(config.value?.proxy?.runtime_direct))
 const liveModels = ref<LiveModel[]>([])
+const liveWarnings = ref<string[]>([])
+const liveSource = ref<string>('')
 const liveLoading = ref(false)
 const liveChatOnly = ref(false)
 const cacheReplayStats = ref<{ active: number; ready: number } | null>(null)
@@ -134,7 +136,13 @@ async function loadLiveModels(probe = false) {
   try {
     const res = await poolApi.liveModels(probe)
     liveModels.value = res.models
-    toast.success(`已拉取 ${res.count} 个模型（${Math.round(res.elapsed_ms)}ms）`)
+    liveWarnings.value = res.warnings || []
+    liveSource.value = res.source || ''
+    if (res.source === 'fallback') {
+      toast.info(`上游实时拉取失败，请检查 Cookie 登录态或代理连接（当前展示 ${res.count} 个本地默认项）`)
+    } else {
+      toast.success(`已拉取 ${res.count} 个模型（${Math.round(res.elapsed_ms)}ms）`)
+    }
   } catch (err) {
     toast.error(err instanceof Error ? err.message : '拉取失败')
   } finally {
@@ -316,6 +324,18 @@ onMounted(() => {
           <div class="flex items-center gap-2">
             <Layers class="w-4 h-4 text-brand-600" />
             <h3 class="text-sm font-semibold text-slate-900">实时上游模型探测</h3>
+            <span
+              v-if="liveSource === 'fallback'"
+              class="rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-medium text-amber-800"
+            >
+              兜底列表
+            </span>
+            <span
+              v-else-if="liveSource === 'upstream'"
+              class="rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-medium text-emerald-700"
+            >
+              上游实时
+            </span>
           </div>
           <div class="flex items-center gap-2">
             <label class="inline-flex items-center gap-1.5 text-xs text-slate-600 cursor-pointer">
@@ -329,6 +349,13 @@ onMounted(() => {
               <span>逐个探活</span>
             </Button>
           </div>
+        </div>
+
+        <div
+          v-if="liveWarnings.length"
+          class="rounded-xl border border-amber-200 bg-amber-50/80 px-3.5 py-2.5 text-xs text-amber-900 space-y-1"
+        >
+          <div v-for="(w, idx) in liveWarnings" :key="idx">{{ w }}</div>
         </div>
 
         <div class="overflow-x-auto rounded-xl border border-slate-200">

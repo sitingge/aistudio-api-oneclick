@@ -219,6 +219,16 @@ class Registry:
         )
 
 
+def _invalidate_model_discovery_cache() -> None:
+    """账号增删、等级更新、启停或 Cookie 刷新后清掉模型发现缓存，避免旧列表滞留。"""
+    try:
+        from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
+
+        model_discovery.invalidate_cache()
+    except Exception:
+        pass
+
+
 class AccountStore:
     """账号存储管理器（线程安全单例，支持原子文件替换）。"""
 
@@ -443,6 +453,7 @@ class AccountStore:
             registry.active_account_id = safe_id
         self._sync_sibling_cookies_locked(registry, preferred_account_id=safe_id)
         self._save_registry(registry)
+        _invalidate_model_discovery_cache()
         return meta
 
     def delete_account(self, account_id: str) -> bool:
@@ -461,6 +472,7 @@ class AccountStore:
         if registry.active_account_id == safe_id:
             registry.active_account_id = next(iter(registry.accounts), None)
         self._save_registry(registry)
+        _invalidate_model_discovery_cache()
         return True
 
     def update_account(self, account_id: str, name: str) -> AccountMeta | None:
@@ -514,6 +526,8 @@ class AccountStore:
         if meta_path.exists():
             _atomic_write_json(meta_path, acc.to_dict())
         self._save_registry(registry)
+        if changed:
+            _invalidate_model_discovery_cache()
         return changed
 
     def _sync_sibling_cookies_locked(
@@ -737,6 +751,8 @@ class AccountStore:
 
         if meta_changed:
             self._save_registry(registry)
+        if updated_ids:
+            _invalidate_model_discovery_cache()
         return updated_ids
 
     def get_auth_path(self, account_id: str) -> Path | None:
@@ -770,6 +786,7 @@ class AccountStore:
         if meta_path.exists():
             _atomic_write_json(meta_path, acc.to_dict())
         self._save_registry(registry)
+        _invalidate_model_discovery_cache()
         return acc
 
     def mark_needs_verification(
@@ -806,6 +823,7 @@ class AccountStore:
         if meta_path.exists():
             _atomic_write_json(meta_path, acc.to_dict())
         self._save_registry(registry)
+        _invalidate_model_discovery_cache()
         return acc
 
     def list_needing_verification(self) -> list[AccountMeta]:

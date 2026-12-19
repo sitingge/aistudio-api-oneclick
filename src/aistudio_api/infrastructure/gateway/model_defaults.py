@@ -2043,3 +2043,56 @@ def get_configured_paid_model_rules(
     if isinstance(def_rules, dict):
         return def_rules
     return {}
+
+
+def normalize_network_access_settings(raw: object) -> dict[str, str]:
+    """规范化公网/域名调用接入偏好（mode / public_host / custom_domain）。"""
+    src = raw if isinstance(raw, dict) else {}
+    mode = str(src.get("mode") or "lan").strip().lower()
+    if mode not in ("lan", "public", "domain"):
+        mode = "lan"
+    public_host = str(src.get("public_host") or "").strip()[:255]
+    custom_domain = str(src.get("custom_domain") or "").strip()[:255]
+    return {
+        "mode": mode,
+        "public_host": public_host,
+        "custom_domain": custom_domain,
+    }
+
+
+def get_configured_network_access(
+    config_path: str | os.PathLike[str] | None = None,
+) -> dict[str, str]:
+    """读取 config.yaml 中持久化保存的公网 IP / 域名调用设置。"""
+    resolved_path = _resolve_config_path(config_path)
+    config = _load_yaml_config(resolved_path)
+    return normalize_network_access_settings(config.get("network_access"))
+
+
+def update_configured_network_access(
+    payload: dict[str, object],
+    config_path: str | os.PathLike[str] | None = None,
+) -> dict[str, str]:
+    """持久化保存公网 IP / 域名调用设置到 config.yaml。"""
+    target = _resolve_config_path(config_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        raw_text = target.read_text(encoding="utf-8")
+        parsed = yaml.safe_load(raw_text) or {}
+    else:
+        parsed = _default_config()
+    if not isinstance(parsed, dict):
+        parsed = {}
+
+    current = normalize_network_access_settings(parsed.get("network_access"))
+    merged: dict[str, object] = dict(current)
+    for key in ("mode", "public_host", "custom_domain"):
+        if key in payload and payload[key] is not None:
+            merged[key] = payload[key]
+    normalized = normalize_network_access_settings(merged)
+    parsed["network_access"] = normalized
+    target.write_text(
+        yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    invalidate_config_cache()
+    return normalized

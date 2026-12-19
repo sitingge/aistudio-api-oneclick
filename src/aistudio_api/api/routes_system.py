@@ -1071,6 +1071,17 @@ async def pool_models_live(
         session=session, force_refresh=bool(refresh)
     )
     warnings: list[str] = []
+    if model_discovery.is_fallback:
+        reason = model_discovery.last_error or "上游不可达或暂无有效登录态"
+        warnings.append(
+            f"上游实时拉取失败（{reason}），已尝试扩展自动续票；如浏览器尚未登录或扩展离线，请在浏览器刷新 Google AI Studio 后重试"
+        )
+    elif model_discovery.failed_tiers:
+        failed_label = ", ".join(model_discovery.failed_tiers)
+        reason = model_discovery.last_error or "Cookie 失效或网络异常"
+        warnings.append(
+            f"部分订阅等级账号拉取模型失败（{failed_label}: {reason}），对应等级新增模型可能未完全同步"
+        )
     replies: dict[str, str] = {}
     if probe and client is not None:
         import asyncio
@@ -1158,7 +1169,9 @@ async def pool_models_live(
         "ok": True,
         "count": len(rows),
         "elapsed_ms": round((time.perf_counter() - started) * 1000, 1),
-        "source": "upstream" if refresh else "cache",
+        "source": "fallback"
+        if model_discovery.is_fallback
+        else ("upstream" if refresh else "cache"),
         "probed": bool(probe),
         "account": {
             "id": getattr(account, "id", None),
@@ -2603,6 +2616,7 @@ async def pool_network_info(request: Request) -> dict[str, object]:
     from aistudio_api.config import settings
     from aistudio_api.infrastructure.gateway.model_defaults import (
         get_configured_api_keys,
+        get_configured_network_access,
     )
 
     lan_ips = _detect_lan_ipv4_addresses()
@@ -2628,11 +2642,31 @@ async def pool_network_info(request: Request) -> dict[str, object]:
         "api_key_configured": bool(configured_keys),
         "api_key_count": len(configured_keys),
         "web_password_configured": bool(settings.auth_enabled),
+        "network_access": get_configured_network_access(),
         "firewall_cmd_ps": (
             f'New-NetFirewallRule -DisplayName "aistudio-api-{port}" '
             f"-Direction Inbound -Protocol TCP -LocalPort {port} -Action Allow -Profile Private"
         ),
     }
+
+
+class NetworkAccessUpdateRequest(BaseModel):
+    mode: str | None = None
+    public_host: str | None = None
+    custom_domain: str | None = None
+
+
+@protected_router.put("/pool/network-access")
+async def update_pool_network_access(
+    req: NetworkAccessUpdateRequest,
+) -> dict[str, object]:
+    """自动保存用户的局域网/公网 IP/域名调用偏好到 config.yaml。"""
+    from aistudio_api.infrastructure.gateway.model_defaults import (
+        update_configured_network_access,
+    )
+
+    saved = update_configured_network_access(req.model_dump(exclude_none=True))
+    return {"ok": True, "network_access": saved}
 
 
 _UPDATE_APPLY_LOCK: Any = None

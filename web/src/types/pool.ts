@@ -506,6 +506,12 @@ export interface PoolAccountRow {
   last_rate_limited: string | null
 }
 
+export interface NetworkAccessConfig {
+  mode: 'lan' | 'public' | 'domain'
+  public_host: string
+  custom_domain: string
+}
+
 export interface NetworkInfoResponse {
   port: number
   listen_host: string
@@ -515,5 +521,6 @@ export interface NetworkInfoResponse {
   api_key_configured: boolean
   api_key_count: number
   web_password_configured: boolean
+  network_access?: NetworkAccessConfig
   firewall_cmd_ps: string
 }

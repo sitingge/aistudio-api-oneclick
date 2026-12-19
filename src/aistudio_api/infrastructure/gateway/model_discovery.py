@@ -247,14 +247,31 @@ class ModelDiscoveryService:
         self._cached_models: list[dict[str, object]] = []
         self._last_fetched_at: float = 0.0
         self._is_fallback: bool = False
+        self._last_error: str | None = None
+        self._last_status_code: int | None = None
+        self._failed_tiers: list[str] = []
         self._quota_family_map: dict[str, str] = {}
         self._quota_family_members: dict[str, list[str]] = {}
         self._lock = asyncio.Lock()
+
+    @property
+    def is_fallback(self) -> bool:
+        return self._is_fallback
+
+    @property
+    def last_error(self) -> str | None:
+        return self._last_error
+
+    @property
+    def failed_tiers(self) -> list[str]:
+        return list(self._failed_tiers)
 
     def invalidate_cache(self) -> None:
         """Clear cached upstream model list so next discovery uses updated account/tier."""
         self._last_fetched_at = 0.0
         self._is_fallback = False
+        self._last_error = None
+        self._failed_tiers = []
 
     @staticmethod
     def _merge_discovered_models(
@@ -302,12 +319,23 @@ class ModelDiscoveryService:
                     existing["defaultThinkingLevel"] = item["defaultThinkingLevel"]
         return merged
 
-    def _collect_discovery_credentials(
+    def _collect_discovery_credentials_by_tier(
         self, session: GatewaySession | None
-    ) -> list[tuple[dict[str, str], str, str]]:
-        """收集用于拉取模型列表的凭据（按订阅等级去重，兼顾多等级号池与单测会话）。"""
-        creds: list[tuple[dict[str, str], str, str]] = []
+    ) -> list[tuple[str, list[tuple[dict[str, str], str, str, str | None]]]]:
+        """按订阅等级分组收集拉取模型凭据（同等级保留所有健康备选账号，首个失败自动顺延重试）。"""
+        grouped: dict[str, list[tuple[dict[str, str], str, str, str | None]]] = {}
         seen_files: set[str] = set()
+
+        def _add(
+            tier_name: str,
+            ck: dict[str, str],
+            au: str,
+            acc_id: str | None = None,
+        ) -> None:
+            key = (tier_name or "Free").strip().lower() or "free"
+            grouped.setdefault(key, []).append(
+                (ck, str(au or "0"), tier_name or "Free", acc_id)
+            )
 
         session_auth_file = (
             getattr(session, "_auth_file", None) if session is not None else None
@@ -325,7 +353,7 @@ class ModelDiscoveryService:
                     if session is not None and hasattr(session, "get_current_tier")
                     else "Free"
                 )
-                creds.append((session_cookies, str(s_user or "0"), str(s_tier or "Free")))
+                _add(str(s_tier or "Free"), session_cookies, str(s_user or "0"), None)
                 seen_files.add(str(session_auth_file))
 
         try:
@@ -335,7 +363,21 @@ class ModelDiscoveryService:
             active = store.get_active_account()
             accounts = store.list_accounts()
         except Exception:
-            return creds
+            accounts = []
+            active = None
+            store = None  # type: ignore[assignment]
+
+        expired_ids: set[str] = set()
+        try:
+            from aistudio_api.api.state import runtime_state
+
+            rotator = getattr(runtime_state, "rotator", None)
+            if rotator is not None:
+                for acc_id, st in rotator.get_all_stats().items():
+                    if isinstance(st, dict) and st.get("session_expired"):
+                        expired_ids.add(str(acc_id))
+        except Exception:
+            pass
 
         tier_rank = {
             "ultra_20x": 5,
@@ -353,25 +395,176 @@ class ModelDiscoveryService:
             ],
             key=lambda a: (
                 -tier_rank.get(str(getattr(a, "tier", "Free") or "Free").lower(), 0),
+                1 if a.id in expired_ids else 0,
                 0 if active and a.id == active.id else 1,
             ),
         )
-        seen_tiers: set[str] = {c[2].strip().lower() for c in creds}
         for acc in ordered_accounts:
-            acc_tier = str(getattr(acc, "tier", "Free") or "Free")
-            tier_key = acc_tier.strip().lower()
-            if creds and tier_key in seen_tiers:
-                continue
+            if store is None:
+                break
             auth_path = store.get_auth_path_optional(acc.id, require_exists=True)
-            if not auth_path or str(auth_path) in seen_files:
+            if not auth_path:
+                continue
+            if str(auth_path) in seen_files:
+                # 补齐 session 首项缺失的 account_id，方便 401 时路由到所属浏览器扩展
+                for cands in grouped.values():
+                    for idx, item in enumerate(cands):
+                        if item[3] is None and item[1] == str(acc.auth_user or "0"):
+                            cands[idx] = (item[0], item[1], item[2], acc.id)
+                            break
                 continue
             acc_cookies = load_cookies_from_auth_file(str(auth_path)) or None
             if not acc_cookies:
                 continue
             seen_files.add(str(auth_path))
-            seen_tiers.add(tier_key)
-            creds.append((acc_cookies, str(acc.auth_user or "0"), acc_tier))
-        return creds
+            acc_tier = str(getattr(acc, "tier", "Free") or "Free")
+            _add(acc_tier, acc_cookies, str(acc.auth_user or "0"), acc.id)
+
+        ordered_groups = sorted(
+            grouped.items(),
+            key=lambda item: -tier_rank.get(item[0], 0),
+        )
+        return ordered_groups
+
+    def _collect_discovery_credentials(
+        self, session: GatewaySession | None
+    ) -> list[tuple[dict[str, str], str, str]]:
+        """兼容方法：每个订阅等级返回首选的一份凭据。"""
+        groups = self._collect_discovery_credentials_by_tier(session)
+        return [(cands[0][0], cands[0][1], cands[0][2]) for _, cands in groups if cands]
+
+    async def _fetch_tier_with_failover(
+        self,
+        tier_key: str,
+        candidates: list[tuple[dict[str, str], str, str, str | None]],
+        *,
+        failed_401_sessions: set[str] | None = None,
+    ) -> tuple[
+        str,
+        list[dict[str, object]],
+        tuple[dict[str, str], str, str] | None,
+        str | None,
+        bool,
+        list[str],
+    ]:
+        """在同一订阅等级内按顺序尝试候选账号，首个拉取成功即停止。
+
+        对共享同一 Google 浏览器登录态（相同 SID/SAPISID 锚点）的多登兄弟号做 401 去重：
+        一旦该登录态返回 401，立即跳过同会话其余子号，避免短时间连打多次 401 触发风控。
+        """
+        from aistudio_api.infrastructure.account.cookie_parser import (
+            compute_session_anchor,
+        )
+
+        last_err: str | None = None
+        saw_401 = False
+        failed_401_account_ids: list[str] = []
+        for c_cookies, c_user, c_tier, c_acc_id in candidates:
+            anchor = compute_session_anchor(c_cookies)
+            if (
+                failed_401_sessions is not None
+                and anchor
+                and anchor in failed_401_sessions
+            ):
+                saw_401 = True
+                if c_acc_id and c_acc_id not in failed_401_account_ids:
+                    failed_401_account_ids.append(c_acc_id)
+                continue
+
+            self._last_status_code = None
+            try:
+                res = await self._fetch_via_http(c_cookies, c_user, tier=c_tier)
+                if res:
+                    return (
+                        tier_key,
+                        res,
+                        (c_cookies, c_user, c_tier),
+                        None,
+                        False,
+                        [],
+                    )
+                if self._last_status_code == 401 or (
+                    self._last_error and "401" in self._last_error
+                ):
+                    saw_401 = True
+                    if failed_401_sessions is not None and anchor:
+                        failed_401_sessions.add(anchor)
+                    if c_acc_id and c_acc_id not in failed_401_account_ids:
+                        failed_401_account_ids.append(c_acc_id)
+                if self._last_error:
+                    last_err = self._last_error
+            except Exception as e:
+                last_err = f"{type(e).__name__}: {e}"
+                logger.warning(
+                    "拉取模型列表失败(tier=%s, auth_user=%s): %s",
+                    c_tier,
+                    c_user,
+                    e,
+                )
+        return tier_key, [], None, last_err, saw_401, failed_401_account_ids
+
+    async def _try_recover_401_via_extension(
+        self,
+        account_ids: list[str],
+    ) -> tuple[bool, bool, str]:
+        """委托统一的防风控 401 续票协调器（单飞 + 归属浏览器强绑定 + 全局 10m/15m 冷却）。"""
+        from aistudio_api.application.session_recovery import recover_session_on_401
+
+        target_acc_id = next((aid for aid in account_ids if aid), None)
+        if not target_acc_id:
+            return False, False, "none"
+
+        res = await recover_session_on_401(
+            account_id=target_acc_id,
+            local_reason="model_discovery_401",
+            tab_reason="model_discovery_401_tab",
+            allow_tab_fallback=True,
+            accept_updated_on_tab=True,
+        )
+        return res.recovered, res.needs_login, res.stage
+
+    async def _run_tier_discovery(
+        self,
+        tier_groups: list[tuple[str, list[tuple[dict[str, str], str, str, str | None]]]],
+    ) -> tuple[
+        list[list[dict[str, object]]],
+        tuple[dict[str, str], str, str] | None,
+        list[str],
+        list[str],
+        bool,
+        list[str],
+    ]:
+        batches: list[list[dict[str, object]]] = []
+        first_ok_cred: tuple[dict[str, str], str, str] | None = None
+        failed_tiers: list[str] = []
+        tier_errors: list[str] = []
+        any_401 = False
+        failed_401_ids: list[str] = []
+        # 跨档共享已确认 401 的浏览器会话锚点，避免同会话多登子号被并发连打多次 401
+        failed_401_sessions: set[str] = set()
+
+        for t_key, cands in tier_groups:
+            _, res, ok_cred, err, saw_401, acc_401_ids = (
+                await self._fetch_tier_with_failover(
+                    t_key,
+                    cands,
+                    failed_401_sessions=failed_401_sessions,
+                )
+            )
+            if res:
+                batches.append(res)
+                if first_ok_cred is None and ok_cred is not None:
+                    first_ok_cred = ok_cred
+            else:
+                failed_tiers.append(t_key)
+                if err:
+                    tier_errors.append(f"{t_key}: {err}")
+                if saw_401:
+                    any_401 = True
+                    for aid in acc_401_ids:
+                        if aid not in failed_401_ids:
+                            failed_401_ids.append(aid)
+        return batches, first_ok_cred, failed_tiers, tier_errors, any_401, failed_401_ids
 
     async def get_models(
         self,
@@ -381,7 +574,7 @@ class ModelDiscoveryService:
         auth_user: str = "0",
         session: GatewaySession | None = None,
     ) -> list[dict[str, object]]:
-        """获取可用模型列表（优先聚合号池各等级账号所见模型）。"""
+        """获取可用模型列表（优先聚合号池各等级账号所见模型；401 时通过扩展自动续票并原地重试）。"""
         now = time.time()
         if (
             not force_refresh
@@ -401,44 +594,63 @@ class ModelDiscoveryService:
             ):
                 return self._cached_models
 
-            # 1. 通过直接 HTTP 协议拉取
-            credentials: list[tuple[dict[str, str], str, str]] = (
-                [(cookies, auth_user or "0", "Free")]
+            # 1. 按订阅等级分组拉取，每档内首个账号失效自动顺延尝试同档其他账号
+            self._last_error = None
+            self._last_status_code = None
+            self._failed_tiers = []
+            tier_groups: list[
+                tuple[str, list[tuple[dict[str, str], str, str, str | None]]]
+            ] = (
+                [("free", [(cookies, auth_user or "0", "Free", None)])]
                 if cookies
-                else self._collect_discovery_credentials(session)
+                else self._collect_discovery_credentials_by_tier(session)
             )
 
-            if credentials:
-                batches: list[list[dict[str, object]]] = []
-                first_ok_cred: tuple[dict[str, str], str, str] | None = None
-                if len(credentials) == 1:
-                    c_cookies, c_user, c_tier = credentials[0]
-                    try:
-                        res = await self._fetch_via_http(
-                            c_cookies, c_user, tier=c_tier
+            if tier_groups:
+                (
+                    batches,
+                    first_ok_cred,
+                    failed_tiers,
+                    tier_errors,
+                    any_401,
+                    failed_401_ids,
+                ) = await self._run_tier_discovery(tier_groups)
+
+                # 2. 遇到 401 SESSION_COOKIE_INVALID 且未传入显式测试 Cookie 时，
+                # 复用统一的防风控 401 自动续票协调器（最多两轮：纯本地同步 -> 若仍 401 则解耦升级至静默刷新/新建 PG 标签页）
+                if not cookies and any_401 and (not batches or failed_tiers):
+                    for _recovery_round in range(2):
+                        recovered, needs_login, stage = (
+                            await self._try_recover_401_via_extension(failed_401_ids)
                         )
-                        if res:
-                            batches.append(res)
-                            first_ok_cred = credentials[0]
-                    except Exception as e:
-                        logger.debug("拉取模型列表失败: %s", e)
-                else:
-                    results = await asyncio.gather(
-                        *[
-                            self._fetch_via_http(c_cookies, c_user, tier=c_tier)
-                            for c_cookies, c_user, c_tier in credentials
-                        ],
-                        return_exceptions=True,
-                    )
-                    for cred, res in zip(credentials, results, strict=False):
-                        if isinstance(res, list) and res:
-                            batches.append(res)
-                            if first_ok_cred is None:
-                                first_ok_cred = cred
-                        elif isinstance(res, Exception):
-                            logger.debug(
-                                "拉取模型列表失败(tier=%s): %s", cred[2], res
-                            )
+                        if not recovered:
+                            break
+                        reloaded_groups = self._collect_discovery_credentials_by_tier(
+                            session
+                        )
+                        if not reloaded_groups:
+                            break
+                        (
+                            batches,
+                            first_ok_cred,
+                            failed_tiers,
+                            tier_errors,
+                            any_401,
+                            failed_401_ids,
+                        ) = await self._run_tier_discovery(reloaded_groups)
+                        if (
+                            needs_login
+                            or not any_401
+                            or (batches and not failed_tiers)
+                            or stage == "force_tab"
+                        ):
+                            break
+
+                self._failed_tiers = failed_tiers
+                if tier_errors:
+                    self._last_error = "; ".join(tier_errors)
+                elif batches:
+                    self._last_error = None
 
                 models = self._merge_discovered_models(batches) if batches else []
                 if models:
@@ -446,9 +658,10 @@ class ModelDiscoveryService:
                     self._last_fetched_at = time.time()
                     self._is_fallback = False
                     logger.info(
-                        "已更新上游模型列表: count=%d (sources=%d)",
+                        "已更新上游模型列表: count=%d (sources=%d, failed_tiers=%s)",
                         len(models),
                         len(batches),
+                        failed_tiers or "none",
                     )
                     if first_ok_cred is not None:
                         try:
@@ -460,7 +673,7 @@ class ModelDiscoveryService:
                         except Exception as qe:
                             logger.debug("拉取配额分组列表失败: %s", qe)
                     return models
-            if not self._cached_models:
+            if not self._cached_models or self._is_fallback:
                 self._cached_models = [dict(m) for m in _FALLBACK_MODELS]
                 self._last_fetched_at = time.time()
                 self._is_fallback = True
@@ -760,39 +973,69 @@ class ModelDiscoveryService:
             tier=tier,
             include_visit_id=True,
         )
-        from aistudio_api.config import settings
+        from aistudio_api.config import refresh_proxy_on_network_error, settings
 
         url = "https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/ListModels"
-        pages: list[list[dict[str, object]]] = []
-        seen_tokens: set[str] = set()
-        page_token: str | None = None
-        async with httpx.AsyncClient(timeout=10.0, proxy=settings.proxy_url) as client:
-            for _ in range(10):
-                body = (
-                    "[]"
-                    if not page_token
-                    else json.dumps([None, page_token], separators=(",", ":"))
+
+        async def _run_with_proxy(proxy_url: str | None) -> list[dict[str, object]]:
+            pages: list[list[dict[str, object]]] = []
+            seen_tokens: set[str] = set()
+            page_token: str | None = None
+            async with httpx.AsyncClient(timeout=10.0, proxy=proxy_url) as client:
+                for _ in range(10):
+                    body = (
+                        "[]"
+                        if not page_token
+                        else json.dumps([None, page_token], separators=(",", ":"))
+                    )
+                    resp = await client.post(url, headers=headers, content=body)
+                    if resp.status_code != 200:
+                        self._last_status_code = resp.status_code
+                        reason = (
+                            "登录态已失效(401)"
+                            if resp.status_code == 401
+                            else f"HTTP {resp.status_code}"
+                        )
+                        self._last_error = reason
+                        logger.warning(
+                            "ListModels 拉取失败(tier=%s, auth_user=%s, status=%d)",
+                            tier,
+                            auth_user,
+                            resp.status_code,
+                        )
+                        break
+                    raw_json = resp.json()
+                    parsed = self._parse_raw_models(raw_json)
+                    if parsed:
+                        pages.append(parsed)
+                    next_token = (
+                        raw_json[1].strip()
+                        if isinstance(raw_json, list)
+                        and len(raw_json) > 1
+                        and isinstance(raw_json[1], str)
+                        and raw_json[1].strip()
+                        else ""
+                    )
+                    if not next_token or next_token in seen_tokens:
+                        break
+                    seen_tokens.add(next_token)
+                    page_token = next_token
+            return self._merge_discovered_models(pages) if pages else []
+
+        current_proxy = settings.proxy_url
+        try:
+            return await _run_with_proxy(current_proxy)
+        except httpx.TransportError as first_err:
+            new_proxy, changed = refresh_proxy_on_network_error(
+                failed_proxy=current_proxy
+            )
+            if changed:
+                logger.info(
+                    "ListModels 网络异常，检测到代理变更(%s)，自动重试一次",
+                    new_proxy or "直连/TUN",
                 )
-                resp = await client.post(url, headers=headers, content=body)
-                if resp.status_code != 200:
-                    break
-                raw_json = resp.json()
-                parsed = self._parse_raw_models(raw_json)
-                if parsed:
-                    pages.append(parsed)
-                next_token = (
-                    raw_json[1].strip()
-                    if isinstance(raw_json, list)
-                    and len(raw_json) > 1
-                    and isinstance(raw_json[1], str)
-                    and raw_json[1].strip()
-                    else ""
-                )
-                if not next_token or next_token in seen_tokens:
-                    break
-                seen_tokens.add(next_token)
-                page_token = next_token
-        return self._merge_discovered_models(pages) if pages else []
+                return await _run_with_proxy(new_proxy)
+            raise first_err
 
     async def _fetch_quota_models_via_http(
         self,

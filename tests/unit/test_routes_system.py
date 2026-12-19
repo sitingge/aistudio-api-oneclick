@@ -406,4 +406,51 @@ async def test_system_update_check_and_apply_endpoints(
         assert len(restart_calls) == 1
 
 
+@pytest.mark.asyncio
+async def test_pool_network_access_autosave_roundtrip(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """公网 IP / 域名调用接入设置支持自动保存到 config.yaml 并随 /pool/network-info 回显。"""
+    from aistudio_api.infrastructure.gateway import model_defaults
+
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("api_keys: []\n", encoding="utf-8")
+    monkeypatch.setenv("AISTUDIO_CONFIG_FILE", str(cfg))
+    model_defaults.invalidate_config_cache()
+
+    async with _client() as client:
+        r0 = await client.get("/pool/network-info")
+        assert r0.status_code == 200
+        assert r0.json()["network_access"] == {
+            "mode": "lan",
+            "public_host": "",
+            "custom_domain": "",
+        }
+
+        r_put = await client.put(
+            "/pool/network-access",
+            json={
+                "mode": "domain",
+                "public_host": "123.45.67.89:18080",
+                "custom_domain": "api.my-domain.com",
+            },
+        )
+        assert r_put.status_code == 200
+        assert r_put.json()["ok"] is True
+        assert r_put.json()["network_access"] == {
+            "mode": "domain",
+            "public_host": "123.45.67.89:18080",
+            "custom_domain": "api.my-domain.com",
+        }
+
+        r1 = await client.get("/pool/network-info")
+        assert r1.status_code == 200
+        assert r1.json()["network_access"] == {
+            "mode": "domain",
+            "public_host": "123.45.67.89:18080",
+            "custom_domain": "api.my-domain.com",
+        }
+
+
+
 

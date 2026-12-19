@@ -287,3 +287,51 @@ async def test_local_sync_changed_but_still_401_immediately_escalates_to_force_t
     assert len(calls) == 2
 
 
+@pytest.mark.asyncio
+async def test_concurrent_chat_and_model_discovery_401_share_single_flight_and_cooldown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """对话链路与模型拉取并发遇到同一浏览器会话 401 时，必须共用单飞锁与全局冷却，绝不重复向扩展发刷新指令。"""
+    import asyncio
+
+    from aistudio_api.application.session_recovery import recover_session_on_401
+
+    calls: list[dict[str, object]] = []
+
+    async def fake_request_refresh(**kwargs):
+        calls.append(kwargs)
+        await asyncio.sleep(0.05)
+        if kwargs.get("force_tab"):
+            return {"ok": True, "needs_login": False, "changed_count": 4, "updated_count": 4}
+        return {"ok": True, "needs_login": False, "changed_count": 0, "updated_count": 0}
+
+    with (
+        patch("aistudio_api.infrastructure.browser.extension_bridge.is_connected", return_value=True),
+        patch(
+            "aistudio_api.infrastructure.browser.extension_bridge.request_refresh",
+            new=AsyncMock(side_effect=fake_request_refresh),
+        ),
+    ):
+        r_chat, r_models = await asyncio.gather(
+            recover_session_on_401(
+                account_id="acc_u0",
+                cookie_id="cookie_shared_browser",
+                local_reason="401_recovery",
+                tab_reason="401_tab_recovery",
+            ),
+            recover_session_on_401(
+                account_id="acc_u2",
+                cookie_id="cookie_shared_browser",
+                local_reason="model_discovery_401",
+                tab_reason="model_discovery_401_tab",
+            ),
+        )
+
+    # 先拿到锁的一方完成 Stage 1 + Stage 2；等待方进锁后两级冷却都已占用，零重复请求
+    assert [r_chat.recovered, r_models.recovered].count(True) == 1
+    assert len(calls) == 2
+    assert [c["force_tab"] for c in calls] == [False, True]
+    assert all(c["strict_account_binding"] is True for c in calls)
+
+
+

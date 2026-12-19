@@ -207,28 +207,35 @@ async def refresh_account(
         else:
             ok = False
             note = f"会话已失效：{probe_note or '探活失败'}"
-            # 统一走真实浏览器扩展无感知刷新（不再启 Playwright 触发 Google 安全拦截）
+            # 统一走防风控 401 扩展续票协调器（强绑定归属浏览器 + 共用全局冷却，绝不起 Playwright）
+            from aistudio_api.application.session_recovery import (
+                recover_session_on_401,
+            )
             from aistudio_api.infrastructure.browser import extension_bridge
 
-            if extension_bridge.is_connected() and allow_browser_attempt(account_id):
-                br = await extension_bridge.request_refresh(
+            if extension_bridge.is_connected():
+                rec = await recover_session_on_401(
                     account_id=account_id,
-                    force_tab=force,
-                    reason=f"keepalive_{reason}",
-                    timeout=18.0,
+                    cookie_id=getattr(acc_meta, "cookie_id", None)
+                    if "acc_meta" in locals() and acc_meta is not None
+                    else None,
+                    local_reason=f"keepalive_{reason}",
+                    tab_reason=f"keepalive_{reason}_tab",
+                    allow_tab_fallback=bool(force or reason != "startup"),
+                    accept_updated_on_tab=True,
                 )
-                if br.get("ok") and not br.get("needs_login"):
+                if rec.recovered and not rec.needs_login:
                     ok = True
-                    changed = bool(br.get("changed") or br.get("updated_count"))
+                    changed = bool(rec.changed_count or rec.updated_count)
                     status = 200
                     note = (
-                        f"真实浏览器扩展刷新成功，更新 {br.get('updated_count', 0)} 个号池账号"
+                        f"归属浏览器扩展续票成功（{rec.stage}，更新 {rec.updated_count or rec.changed_count} 个号池账号）"
                     )
-                elif br.get("needs_login"):
+                elif rec.needs_login:
                     note = "真实浏览器里也是未登录，请在您自己的浏览器打开 Google PG 登录一次"
                 else:
-                    note = f"浏览器扩展刷新未成功：{br.get('error') or '未知原因'}"
-            elif not extension_bridge.is_connected():
+                    note = f"归属浏览器扩展续票未成功：{rec.error or '处于防风控冷却或未检测到新 Cookie'}"
+            else:
                 note = "会话已失效且未检测到扩展在线，请在您的浏览器打开 Google PG 同步或手动导入 Cookie"
 
     if ok and runtime_state.rotator is not None:

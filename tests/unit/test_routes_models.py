@@ -214,6 +214,7 @@ async def test_model_discovery_merges_tiers_and_paginates(tmp_path, monkeypatch)
     )
 
     monkeypatch.setattr(settings, "data_dir", tmp_path)
+    monkeypatch.setenv("AISTUDIO_ACCOUNTS_DIR", str(tmp_path / "accounts"))
     store = AccountStore()
     store.save_account(
         name="FreeAcc",
@@ -437,3 +438,163 @@ async def test_models_report_accurate_input_and_output_token_limits(monkeypatch)
         v1 = {m["id"]: m for m in (await client.get("/v1/models")).json()["data"]}
         assert v1["gemini-3.1-flash-image-流式"]["context_length"] == 65536
         assert v1["gemini-3.1-flash-image-流式"]["max_output_tokens"] == 32768
+
+
+@pytest.mark.asyncio
+async def test_model_discovery_failover_and_401_extension_recovery(
+    tmp_path, monkeypatch
+):
+    """同订阅等级首个账号 401 时顺延试同档账号；全档 401 时通过扩展自动续票（先本地同步再静默刷新 PG 标签页）并原地重试拉取上游模型。"""
+    from aistudio_api.infrastructure.account.account_store import AccountStore
+    from aistudio_api.infrastructure.browser import extension_bridge
+    from aistudio_api.infrastructure.gateway.model_discovery import (
+        ModelDiscoveryService,
+    )
+
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    monkeypatch.setenv("AISTUDIO_ACCOUNTS_DIR", str(tmp_path / "accounts"))
+    store = AccountStore()
+    acc1 = store.save_account(
+        name="ProExpired",
+        email="pro1@example.com",
+        storage_state={"cookies": [{"name": "SAPISID", "value": "bad_pro_1"}]},
+        tier="Pro",
+        auth_user="0",
+    )
+    store.save_account(
+        name="ProHealthy",
+        email="pro2@example.com",
+        storage_state={"cookies": [{"name": "SAPISID", "value": "good_pro_2"}]},
+        tier="Pro",
+        auth_user="1",
+    )
+
+    # 场景 1：同档内 1 号 401，自动顺延到 2 号拉取成功
+    svc = ModelDiscoveryService()
+    tried_cookies: list[str] = []
+
+    async def fake_fetch_failover(cookies, auth_user="0", *, tier="Free"):
+        del auth_user, tier
+        val = str(cookies.get("SAPISID") or "")
+        tried_cookies.append(val)
+        if val == "bad_pro_1":
+            svc._last_status_code = 401
+            svc._last_error = "登录态已失效(401)"
+            return []
+        return [
+            {"id": "gemini-4-carbon", "displayName": "Gemini 4 Carbon"},
+            {"id": "gemini-helium", "displayName": "Gemini Helium"},
+        ]
+
+    async def fake_quota(*_a, **_kw):
+        return {}
+
+    svc._fetch_via_http = fake_fetch_failover  # type: ignore[method-assign]
+    svc._fetch_quota_models_via_http = fake_quota  # type: ignore[method-assign]
+
+    models = await svc.get_models(force_refresh=True)
+    ids = [str(m["id"]) for m in models]
+    assert ids == ["gemini-4-carbon", "gemini-helium"]
+    assert svc.is_fallback is False
+    assert tried_cookies == ["bad_pro_1", "good_pro_2"]
+
+    # 场景 2：同浏览器多登兄弟号 401 去重 + 严格归属绑定 + 共用 15 分钟冷却
+    from aistudio_api.application import session_recovery
+
+    session_recovery.reset_recovery_throttles()
+
+    # 新增一个与 acc1 共享同一 SAPISID/SID 的 Free 兄弟号，确认 401 时不会连打两次
+    store.save_account(
+        name="FreeSibling",
+        email="free_sib@example.com",
+        storage_state={
+            "cookies": [
+                {"name": "SAPISID", "value": "bad_pro_1"},
+                {"name": "SID", "value": "shared_sid_1"},
+            ]
+        },
+        tier="Free",
+        auth_user="2",
+    )
+    store.update_account_cookies(
+        account_id=acc1.id,
+        new_cookies={"SAPISID": "bad_pro_1", "SID": "shared_sid_1"},
+    )
+
+    svc2 = ModelDiscoveryService()
+    refresh_calls: list[dict[str, object]] = []
+    seen_401_before_recovery: list[str] = []
+
+    monkeypatch.setattr(extension_bridge, "is_connected", lambda: True)
+
+    async def fake_request_refresh(
+        *,
+        account_id=None,
+        force_tab=False,
+        strict_account_binding=False,
+        reason="",
+        timeout=15.0,
+        **_kw,
+    ):
+        refresh_calls.append(
+            {
+                "account_id": account_id,
+                "force_tab": force_tab,
+                "strict_account_binding": strict_account_binding,
+                "reason": reason,
+            }
+        )
+        if not force_tab:
+            return {"ok": True, "changed": 0, "changed_count": 0, "updated_count": 0}
+        # 模拟扩展静默刷新标签页后把新 Cookie 写入磁盘
+        store.update_account_cookies(
+            account_id=acc1.id,
+            new_cookies={"SAPISID": "fresh_after_tab", "SID": "shared_sid_1"},
+        )
+        return {"ok": True, "changed": 1, "changed_count": 1, "updated_count": 1}
+
+    monkeypatch.setattr(extension_bridge, "request_refresh", fake_request_refresh)
+
+    async def fake_fetch_recover(cookies, auth_user="0", *, tier="Free"):
+        del tier
+        val = str(cookies.get("SAPISID") or "")
+        if val != "fresh_after_tab":
+            if val == "bad_pro_1" and not refresh_calls:
+                seen_401_before_recovery.append(auth_user)
+            svc2._last_status_code = 401
+            svc2._last_error = "登录态已失效(401)"
+            return []
+        return [
+            {"id": "gemini-4-carbon", "displayName": "Gemini 4 Carbon"},
+            {"id": "gemini-4-neon", "displayName": "Gemini 4 Neon"},
+            {"id": "gemini-helium", "displayName": "Gemini Helium"},
+        ]
+
+    svc2._fetch_via_http = fake_fetch_recover  # type: ignore[method-assign]
+    svc2._fetch_quota_models_via_http = fake_quota  # type: ignore[method-assign]
+
+    recovered = await svc2.get_models(force_refresh=True)
+    assert [str(m["id"]) for m in recovered] == [
+        "gemini-4-carbon",
+        "gemini-4-neon",
+        "gemini-helium",
+    ]
+    assert svc2.is_fallback is False
+    # 共享同一 SID/SAPISID 的两个兄弟号（Pro u/0 与 Free u/2）在首轮只发 1 次请求，不重复锤击 401
+    assert len(seen_401_before_recovery) == 1
+    assert [c["force_tab"] for c in refresh_calls] == [False, True]
+    assert all(c["strict_account_binding"] is True for c in refresh_calls)
+    assert refresh_calls[0]["account_id"] == acc1.id
+    assert refresh_calls[1]["account_id"] == acc1.id
+
+    # 15 分钟冷却内再次 401，绝不重复触发浏览器刷新
+    store.update_account_cookies(
+        account_id=acc1.id,
+        new_cookies={"SAPISID": "expired_again", "SID": "shared_sid_1"},
+    )
+    svc2.invalidate_cache()
+    await svc2.get_models(force_refresh=True)
+    assert len(refresh_calls) == 2
+
+
+

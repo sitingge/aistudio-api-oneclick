@@ -13,7 +13,7 @@ const DEFAULT_BASE_URL = 'http://127.0.0.1:8080'
 const ALARM_SYNC = 'aistudio-pg-periodic-sync'
 const ALARM_KEEPALIVE = 'aistudio-pg-bridge-keepalive'
 const DEFAULT_INTERVAL_MINUTES = 30
-const EXTENSION_VERSION = '2.3.1'
+const EXTENSION_VERSION = '2.3.2'
 const PASSIVE_MIN_COOLDOWN_MS = 60_000
 
 let pollLoopRunning = false
@@ -544,13 +544,13 @@ async function performSilentPgRefresh({ forceTab = false, reason = 'refresh', re
   }
   refreshingNow = true
   try {
-    let tempTabId = null
     let watchedTabId = null
     try {
       // 仅在过期兜底（forceTab=true）时触发，全程不切页、不激活、不抢焦点（窗口最小化亦可静默执行）：
       // 1. 优先查找已打开的 PG 标签页并原地后台 reload（多页时优先选非激活/非聚焦窗口中的 PG 页）；
       // 2. 绝不调用 tabs.update({ active: true }) 或 windows.update({ focused: true })；
-      // 3. 若当前未打开任何 PG 标签页，才在后台创建临时非激活标签页（active: false），续票后立即关闭。
+      // 3. 若归属浏览器当前未打开任何 PG 标签页，则在归属浏览器已有窗口里后台新建一个 PG 标签页（active: false）并保留，
+      //    不秒关标签页（既避免“秒开秒关”触发风控，后续续票也能直接复用该 PG 标签页）。
       const existingTabs = await chrome.tabs
         .query({ url: 'https://aistudio.google.com/*' })
         .catch(() => [])
@@ -578,7 +578,7 @@ async function performSilentPgRefresh({ forceTab = false, reason = 'refresh', re
         }
       } else {
         const createOpts = {
-          url: TARGET_PG_REFRESH_URL,
+          url: TARGET_PG_URL,
           active: false,
           pinned: false,
         }
@@ -594,11 +594,11 @@ async function performSilentPgRefresh({ forceTab = false, reason = 'refresh', re
           }
         }
         const created = await chrome.tabs.create(createOpts)
-        tempTabId = created?.id ?? null
-        if (tempTabId !== null) {
-          watchedTabId = tempTabId
+        const createdTabId = created?.id ?? null
+        if (createdTabId !== null) {
+          watchedTabId = createdTabId
           silentTempTabIds.add(watchedTabId)
-          await waitForTabComplete(tempTabId, 18000)
+          await waitForTabComplete(createdTabId, 18000)
           await sleep(2200)
         }
       }
@@ -607,9 +607,6 @@ async function performSilentPgRefresh({ forceTab = false, reason = 'refresh', re
     } finally {
       if (watchedTabId !== null) {
         silentTempTabIds.delete(watchedTabId)
-      }
-      if (tempTabId !== null) {
-        chrome.tabs.remove(tempTabId).catch(() => {})
       }
     }
 
