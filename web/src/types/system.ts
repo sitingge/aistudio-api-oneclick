@@ -65,10 +65,13 @@ export interface ApiKeyUsageSummary {
   models: Record<string, ApiKeyModelUsage>
 }
 
+export type ApiKeyExpireUnit = 'none' | 'minutes' | 'hours' | 'days'
+
 export interface ApiKeyItem {
   name: string
   key: string
   created_at?: string | null
+  expires_at?: string | null
   enabled?: boolean
   allowed_models?: string[]
   rpm_limit?: number
@@ -81,12 +84,18 @@ export interface ApiKeyItem {
 export interface CreateApiKeyRequest {
   name?: string
   key?: string
+  template_id?: string | null
   enabled?: boolean
   allowed_models?: string[]
   rpm_limit?: number
   daily_limit?: number
   total_limit?: number
   model_limits?: Record<string, ApiKeyModelLimit>
+  expires_at?: string | null
+  expires_in_minutes?: number | null
+  expires_in_hours?: number | null
+  expires_in_days?: number | null
+  never_expire?: boolean
 }
 
 export interface UpdateApiKeyRequest {
@@ -97,6 +106,80 @@ export interface UpdateApiKeyRequest {
   daily_limit?: number
   total_limit?: number
   model_limits?: Record<string, ApiKeyModelLimit>
+  expires_at?: string | null
+  expires_in_minutes?: number | null
+  expires_in_hours?: number | null
+  expires_in_days?: number | null
+  clear_expires_at?: boolean
+}
+
+export interface ApiKeyTemplate {
+  id: string
+  name: string
+  description?: string
+  key_name_prefix: string
+  enabled: boolean
+  allowed_models: string[]
+  rpm_limit: number
+  daily_limit: number
+  total_limit: number
+  model_limits: Record<string, ApiKeyModelLimit>
+  default_expire_value: number
+  default_expire_unit: ApiKeyExpireUnit
+  created_at?: string | null
+  updated_at?: string | null
+}
+
+export interface CreateApiKeyTemplateRequest {
+  name: string
+  description?: string
+  key_name_prefix?: string
+  enabled?: boolean
+  allowed_models?: string[]
+  rpm_limit?: number
+  daily_limit?: number
+  total_limit?: number
+  model_limits?: Record<string, ApiKeyModelLimit>
+  default_expire_value?: number
+  default_expire_unit?: ApiKeyExpireUnit
+}
+
+export interface UpdateApiKeyTemplateRequest {
+  name?: string
+  description?: string
+  key_name_prefix?: string
+  enabled?: boolean
+  allowed_models?: string[]
+  rpm_limit?: number
+  daily_limit?: number
+  total_limit?: number
+  model_limits?: Record<string, ApiKeyModelLimit>
+  default_expire_value?: number
+  default_expire_unit?: ApiKeyExpireUnit
+}
+
+export interface BatchCreateApiKeysRequest {
+  count: number
+  template_id?: string | null
+  name_prefix?: string
+  key_prefix?: string
+  enabled?: boolean
+  allowed_models?: string[]
+  rpm_limit?: number
+  daily_limit?: number
+  total_limit?: number
+  model_limits?: Record<string, ApiKeyModelLimit>
+  expires_at?: string | null
+  expires_in_minutes?: number | null
+  expires_in_hours?: number | null
+  expires_in_days?: number | null
+  never_expire?: boolean
+}
+
+export interface BatchCreateApiKeysResponse {
+  ok: boolean
+  count: number
+  items: ApiKeyItem[]
 }
 
 export interface LocalVersionInfo {

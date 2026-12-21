@@ -357,3 +357,199 @@ async def test_api_key_crud_preserves_rules_and_enforces_on_routes(
     finally:
         app.dependency_overrides.pop(require_web_auth, None)
         app.dependency_overrides.pop(get_client, None)
+
+
+@pytest.mark.asyncio
+async def test_api_key_templates_and_batch_create_and_delete(isolated_env) -> None:
+    """配置设定模板 CRUD + 按模板批量创建同配置密钥 + 批量删除。"""
+    cfg_file, _ = isolated_env
+    app.dependency_overrides[require_web_auth] = lambda: None
+    try:
+        async with _http_client() as client:
+            # 1) 创建配置模板
+            tpl_resp = await client.post(
+                "/api-keys/templates",
+                json={
+                    "name": "7天体验卡",
+                    "description": "群友试用",
+                    "key_name_prefix": "体验卡",
+                    "allowed_models": ["gemini-3.8-flash", "gemini-4-hydrogen"],
+                    "rpm_limit": 5,
+                    "daily_limit": 30,
+                    "total_limit": 100,
+                    "model_limits": {
+                        "gemini-4-hydrogen": {
+                            "rpm_limit": 2,
+                            "daily_limit": 10,
+                            "total_limit": 20,
+                        }
+                    },
+                    "default_expire_value": 7,
+                    "default_expire_unit": "days",
+                },
+            )
+            assert tpl_resp.status_code == 200
+            tpl = tpl_resp.json()
+            tpl_id = tpl["id"]
+            assert tpl["name"] == "7天体验卡"
+            assert tpl["default_expire_value"] == 7
+            assert tpl["default_expire_unit"] == "days"
+
+            # 2) 更新模板
+            upd_tpl = await client.put(
+                f"/api-keys/templates/{tpl_id}",
+                json={"daily_limit": 40, "default_expire_value": 3, "default_expire_unit": "days"},
+            )
+            assert upd_tpl.status_code == 200
+            assert upd_tpl.json()["daily_limit"] == 40
+            assert upd_tpl.json()["default_expire_value"] == 3
+
+            # 3) 按模板批量创建 4 个同配置密钥
+            batch_resp = await client.post(
+                "/api-keys/batch",
+                json={"count": 4, "template_id": tpl_id},
+            )
+            assert batch_resp.status_code == 200
+            batch_data = batch_resp.json()
+            assert batch_data["ok"] is True
+            assert batch_data["count"] == 4
+            items = batch_data["items"]
+            assert len(items) == 4
+            keys = [it["key"] for it in items]
+            assert len(set(keys)) == 4
+            for idx, it in enumerate(items, start=1):
+                assert it["name"] == f"体验卡 #{idx}"
+                assert it["allowed_models"] == ["gemini-3.8-flash", "gemini-4-hydrogen"]
+                assert it["rpm_limit"] == 5
+                assert it["daily_limit"] == 40
+                assert it["total_limit"] == 100
+                assert it["model_limits"]["gemini-4-hydrogen"]["daily_limit"] == 10
+                assert it["expires_at"] is not None
+
+            # 4) 批量创建时可显式覆盖为永不过期
+            batch_never = await client.post(
+                "/api-keys/batch",
+                json={
+                    "count": 2,
+                    "template_id": tpl_id,
+                    "name_prefix": "永久VIP",
+                    "never_expire": True,
+                },
+            )
+            assert batch_never.status_code == 200
+            assert all(it["expires_at"] is None for it in batch_never.json()["items"])
+
+            # 5) 批量删除前 3 个密钥
+            del_resp = await client.post(
+                "/api-keys/batch-delete",
+                json={"keys": keys[:3]},
+            )
+            assert del_resp.status_code == 200
+            assert del_resp.json()["deleted_count"] == 3
+
+            listed = await client.get("/api-keys")
+            assert listed.status_code == 200
+            assert len(listed.json()) == 3  # 剩 1 个体验卡 + 2 个永久VIP
+
+            # 6) 删除模板（不影响已创建的密钥）
+            del_tpl = await client.delete(f"/api-keys/templates/{tpl_id}")
+            assert del_tpl.status_code == 200
+            assert (await client.get("/api-keys/templates")).json() == []
+            assert len((await client.get("/api-keys")).json()) == 3
+            assert cfg_file.exists()
+    finally:
+        app.dependency_overrides.pop(require_web_auth, None)
+
+
+@pytest.mark.asyncio
+async def test_expired_api_key_auto_deleted_and_blocked_with_401(
+    isolated_env,
+) -> None:
+    """密钥到期后：调用鉴权立即返回 401 并自动从 config.yaml 删除，列表拉取也会自动清理。"""
+    import yaml
+    from datetime import UTC, datetime, timedelta
+
+    cfg_file, _ = isolated_env
+    past_iso = (datetime.now(UTC) - timedelta(minutes=5)).isoformat(timespec="seconds")
+    future_iso = (datetime.now(UTC) + timedelta(days=2)).isoformat(timespec="seconds")
+
+    # 场景 A：仅有一把已过期 Key 时，带该 Key 请求仍必须被 401 拒绝并自动删除，绝不能误放行
+    cfg_file.write_text(
+        yaml.dump(
+            {
+                "api_keys": [
+                    {
+                        "name": "唯一过期卡",
+                        "key": "sk-expired-only-one",
+                        "created_at": "2026-12-20 00:00:00",
+                        "expires_at": past_iso,
+                    }
+                ]
+            },
+            allow_unicode=True,
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    invalidate_config_cache()
+
+    app.dependency_overrides[require_web_auth] = lambda: None
+    app.dependency_overrides[get_client] = lambda: object()
+    try:
+        async with _http_client() as client:
+            resp = await client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": "Bearer sk-expired-only-one"},
+                json={
+                    "model": "gemini-3-flash",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "stream": False,
+                },
+            )
+            assert resp.status_code == 401
+            # 已自动从 config.yaml 中删除
+            parsed_after = yaml.safe_load(cfg_file.read_text(encoding="utf-8")) or {}
+            assert parsed_after.get("api_keys") == []
+
+            # 场景 B：混合过期与未过期 Key，GET /api-keys 自动清理过期项、保留有效项
+            cfg_file.write_text(
+                yaml.dump(
+                    {
+                        "api_keys": [
+                            {
+                                "name": "过期卡",
+                                "key": "sk-expired-mix",
+                                "created_at": "2026-12-20 00:00:00",
+                                "expires_at": past_iso,
+                            },
+                            {
+                                "name": "有效卡",
+                                "key": "sk-valid-mix",
+                                "created_at": "2026-12-20 00:00:00",
+                                "expires_at": future_iso,
+                            },
+                        ]
+                    },
+                    allow_unicode=True,
+                    sort_keys=False,
+                ),
+                encoding="utf-8",
+            )
+            invalidate_config_cache()
+
+            listed = await client.get("/api-keys")
+            assert listed.status_code == 200
+            rows = listed.json()
+            assert [r["key"] for r in rows] == ["sk-valid-mix"]
+            assert rows[0]["expires_at"] is not None
+
+            # 场景 C：单 Key 编辑可清除过期时间变为永不过期
+            cleared = await client.put(
+                "/api-keys/sk-valid-mix",
+                json={"clear_expires_at": True},
+            )
+            assert cleared.status_code == 200
+            assert cleared.json()["expires_at"] is None
+    finally:
+        app.dependency_overrides.pop(require_web_auth, None)
+        app.dependency_overrides.pop(get_client, None)

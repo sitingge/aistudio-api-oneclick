@@ -68,9 +68,31 @@ def require_web_auth(request: Request) -> None:
 
 def require_api_key(request: Request) -> None:
     """保护对外 Gemini API 路由 (通过 config.yaml 中的 api_keys 配置)。"""
+    from aistudio_api.application.api_key_policy import (
+        is_api_key_expired,
+        purge_expired_api_keys,
+    )
     from aistudio_api.infrastructure.gateway.model_defaults import (
+        get_configured_api_key_items,
         get_configured_api_keys,
     )
+
+    token = _extract_request_token(request)
+    raw_items = get_configured_api_key_items()
+    if any(is_api_key_expired(item) for item in raw_items):
+        removed = purge_expired_api_keys()
+        if token and any(str(r.get("key") or "") == token for r in removed):
+            client_ip = request.client.host if request.client else "unknown"
+            logger.warning("API 鉴权失败: 客户端=%s, API Key 已过期并已自动删除", client_ip)
+            raise HTTPException(
+                status_code=401,
+                detail={
+                    "message": "API key has expired and has been automatically removed.",
+                    "type": "authentication_error",
+                    "code": "api_key_expired",
+                },
+                headers={"WWW-Authenticate": "Bearer"},
+            )
 
     configured_keys = get_configured_api_keys()
     all_valid_keys = configured_keys | settings.api_keys
@@ -79,7 +101,6 @@ def require_api_key(request: Request) -> None:
     if not all_valid_keys:
         return
 
-    token = _extract_request_token(request)
     if not token:
         client_ip = request.client.host if request.client else "unknown"
         logger.warning("API 鉴权失败: 客户端=%s, 缺少 API Key", client_ip)

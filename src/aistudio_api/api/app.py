@@ -317,6 +317,7 @@ async def lifespan(_app: FastAPI):
     # 避免 Python httpx TLS + 伪造 Firefox UA 与真实浏览器争抢轮换 PSIDTS 触发 Google 风控登出。
     rotate_task = None
     # 后台保活循环：当真实浏览器扩展在线时仅被动同步本地 Cookie，不再主动高频探测 Google
+    from aistudio_api.application.api_key_policy import api_key_expiry_cleanup_loop
     from aistudio_api.application.cookie_keepalive import (
         keepalive_loop,
         silent_browser_keepalive_loop,
@@ -324,6 +325,7 @@ async def lifespan(_app: FastAPI):
 
     keepalive_task = asyncio.create_task(keepalive_loop())
     silent_task = asyncio.create_task(silent_browser_keepalive_loop())
+    api_key_expiry_task = asyncio.create_task(api_key_expiry_cleanup_loop())
 
     from aistudio_api.config import (
         start_windows_proxy_watcher,
@@ -342,7 +344,7 @@ async def lifespan(_app: FastAPI):
     stream_replay_hub.clear_all()
     complete_replay_hub.clear_all()
     stop_windows_proxy_watcher()
-    for bg_task in (tier_task, rotate_task, keepalive_task, silent_task):
+    for bg_task in (tier_task, rotate_task, keepalive_task, silent_task, api_key_expiry_task):
         if bg_task and not bg_task.done():
             bg_task.cancel()
     if client:

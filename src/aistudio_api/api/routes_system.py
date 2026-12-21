@@ -506,6 +506,7 @@ class ApiKeyItemModel(BaseModel):
     name: str = "API Key"
     key: str = ""
     created_at: str | None = None
+    expires_at: str | None = None
     enabled: bool = True
     allowed_models: list[str] = Field(default_factory=list)
     rpm_limit: int = 0
@@ -518,12 +519,18 @@ class ApiKeyItemModel(BaseModel):
 class CreateApiKeyRequest(BaseModel):
     name: str = "API Key"
     key: str | None = None
-    enabled: bool = True
+    template_id: str | None = None
+    enabled: bool | None = None
     allowed_models: list[str] | None = None
-    rpm_limit: int = 0
-    daily_limit: int = 0
-    total_limit: int = 0
+    rpm_limit: int | None = None
+    daily_limit: int | None = None
+    total_limit: int | None = None
     model_limits: dict[str, ApiKeyModelLimitConfig] | None = None
+    expires_at: str | None = None
+    expires_in_minutes: int | None = None
+    expires_in_hours: int | None = None
+    expires_in_days: int | None = None
+    never_expire: bool = False
 
 
 class UpdateApiKeyRequest(BaseModel):
@@ -534,6 +541,84 @@ class UpdateApiKeyRequest(BaseModel):
     daily_limit: int | None = None
     total_limit: int | None = None
     model_limits: dict[str, ApiKeyModelLimitConfig] | None = None
+    expires_at: str | None = None
+    expires_in_minutes: int | None = None
+    expires_in_hours: int | None = None
+    expires_in_days: int | None = None
+    clear_expires_at: bool = False
+
+
+class ApiKeyTemplateModel(BaseModel):
+    id: str
+    name: str
+    description: str = ""
+    key_name_prefix: str = "API Key"
+    enabled: bool = True
+    allowed_models: list[str] = Field(default_factory=list)
+    rpm_limit: int = 0
+    daily_limit: int = 0
+    total_limit: int = 0
+    model_limits: dict[str, ApiKeyModelLimitConfig] = Field(default_factory=dict)
+    default_expire_value: int = 0
+    default_expire_unit: str = "none"
+    created_at: str | None = None
+    updated_at: str | None = None
+
+
+class CreateApiKeyTemplateRequest(BaseModel):
+    name: str
+    description: str = ""
+    key_name_prefix: str = ""
+    enabled: bool = True
+    allowed_models: list[str] = Field(default_factory=list)
+    rpm_limit: int = 0
+    daily_limit: int = 0
+    total_limit: int = 0
+    model_limits: dict[str, ApiKeyModelLimitConfig] = Field(default_factory=dict)
+    default_expire_value: int = 0
+    default_expire_unit: str = "none"
+
+
+class UpdateApiKeyTemplateRequest(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    key_name_prefix: str | None = None
+    enabled: bool | None = None
+    allowed_models: list[str] | None = None
+    rpm_limit: int | None = None
+    daily_limit: int | None = None
+    total_limit: int | None = None
+    model_limits: dict[str, ApiKeyModelLimitConfig] | None = None
+    default_expire_value: int | None = None
+    default_expire_unit: str | None = None
+
+
+class BatchCreateApiKeysRequest(BaseModel):
+    count: int = Field(default=5, ge=1, le=200)
+    template_id: str | None = None
+    name_prefix: str | None = None
+    key_prefix: str = "sk-aistudio-"
+    enabled: bool | None = None
+    allowed_models: list[str] | None = None
+    rpm_limit: int | None = None
+    daily_limit: int | None = None
+    total_limit: int | None = None
+    model_limits: dict[str, ApiKeyModelLimitConfig] | None = None
+    expires_at: str | None = None
+    expires_in_minutes: int | None = None
+    expires_in_hours: int | None = None
+    expires_in_days: int | None = None
+    never_expire: bool = False
+
+
+class BatchCreateApiKeysResponse(BaseModel):
+    ok: bool = True
+    count: int
+    items: list[ApiKeyItemModel]
+
+
+class BatchDeleteApiKeysRequest(BaseModel):
+    keys: list[str] = Field(default_factory=list)
 
 
 class ResetApiKeyUsageRequest(BaseModel):
@@ -579,6 +664,7 @@ def _build_api_key_item_model(record: dict[str, Any]) -> ApiKeyItemModel:
         name=str(record.get("name") or "API Key"),
         key=key_val,
         created_at=str(record.get("created_at") or "") or None,
+        expires_at=str(record.get("expires_at") or "") or None,
         enabled=bool(record.get("enabled", True)),
         allowed_models=list(record.get("allowed_models") or []),
         rpm_limit=int(record.get("rpm_limit") or 0),
@@ -586,6 +672,35 @@ def _build_api_key_item_model(record: dict[str, Any]) -> ApiKeyItemModel:
         total_limit=int(record.get("total_limit") or 0),
         model_limits=ml_models,
         usage=usage_model,
+    )
+
+
+def _build_api_key_template_model(tpl: dict[str, Any]) -> ApiKeyTemplateModel:
+    raw_ml = tpl.get("model_limits")
+    ml_models: dict[str, ApiKeyModelLimitConfig] = {}
+    if isinstance(raw_ml, dict):
+        for m_id, m_cfg in raw_ml.items():
+            if isinstance(m_cfg, dict):
+                ml_models[str(m_id)] = ApiKeyModelLimitConfig(
+                    rpm_limit=int(m_cfg.get("rpm_limit") or 0),
+                    daily_limit=int(m_cfg.get("daily_limit") or 0),
+                    total_limit=int(m_cfg.get("total_limit") or 0),
+                )
+    return ApiKeyTemplateModel(
+        id=str(tpl.get("id") or ""),
+        name=str(tpl.get("name") or "未命名模板"),
+        description=str(tpl.get("description") or ""),
+        key_name_prefix=str(tpl.get("key_name_prefix") or tpl.get("name") or "API Key"),
+        enabled=bool(tpl.get("enabled", True)),
+        allowed_models=list(tpl.get("allowed_models") or []),
+        rpm_limit=int(tpl.get("rpm_limit") or 0),
+        daily_limit=int(tpl.get("daily_limit") or 0),
+        total_limit=int(tpl.get("total_limit") or 0),
+        model_limits=ml_models,
+        default_expire_value=int(tpl.get("default_expire_value") or 0),
+        default_expire_unit=str(tpl.get("default_expire_unit") or "none"),
+        created_at=str(tpl.get("created_at") or "") or None,
+        updated_at=str(tpl.get("updated_at") or "") or None,
     )
 
 
@@ -610,41 +725,471 @@ def _load_normalized_api_keys_from_yaml(
     return records
 
 
+def _load_normalized_api_key_templates_from_yaml(
+    parsed: dict[str, Any],
+) -> list[dict[str, Any]]:
+    from aistudio_api.application.api_key_policy import normalize_api_key_template
+
+    raw_tpls = parsed.get("api_key_templates")
+    templates: list[dict[str, Any]] = []
+    if isinstance(raw_tpls, list):
+        for item in raw_tpls:
+            norm = normalize_api_key_template(item)
+            if norm is not None:
+                templates.append(norm)
+    return templates
+
+
+def _resolve_requested_expires_at(
+    *,
+    expires_at: str | None,
+    expires_in_minutes: int | None,
+    expires_in_hours: int | None,
+    expires_in_days: int | None,
+    never_expire: bool,
+    template: dict[str, Any] | None = None,
+) -> str | None:
+    from aistudio_api.application.api_key_policy import (
+        compute_expires_at,
+        compute_expires_at_from_template,
+    )
+
+    if never_expire:
+        return None
+    has_explicit_time = bool(expires_at and expires_at.strip())
+    has_relative = any(
+        v is not None and int(v) > 0
+        for v in (expires_in_minutes, expires_in_hours, expires_in_days)
+    )
+    if has_explicit_time or has_relative:
+        resolved = compute_expires_at(
+            expires_at=expires_at if has_explicit_time else None,
+            expires_in_minutes=expires_in_minutes,
+            expires_in_hours=expires_in_hours,
+            expires_in_days=expires_in_days,
+        )
+        if resolved is None:
+            raise HTTPException(400, detail="过期时间格式无效，请重新选择")
+        return resolved
+    if template is not None:
+        return compute_expires_at_from_template(template)
+    return None
+
+
 @protected_router.get("/api-keys", response_model=list[ApiKeyItemModel])
 async def list_api_keys() -> list[ApiKeyItemModel]:
-    """获取 config.yaml 中配置的 API Keys 列表（含每把 Key 的权限、限额与实时用量）。"""
+    """获取 config.yaml 中配置的 API Keys 列表（先自动清理已过期 Key，返回含权限、限额、过期时间与实时用量）。"""
+    from aistudio_api.application.api_key_policy import purge_expired_api_keys
     from aistudio_api.infrastructure.gateway.model_defaults import (
         get_configured_api_key_items,
     )
 
+    purge_expired_api_keys()
     items = get_configured_api_key_items()
     return [_build_api_key_item_model(item) for item in items]
 
 
-@protected_router.post("/api-keys", response_model=ApiKeyItemModel)
-async def create_api_key(req: CreateApiKeyRequest) -> ApiKeyItemModel:
-    """在 config.yaml 中添加新的 API Key（默认不限制模型、次数与速率）。"""
+@protected_router.get("/api-keys/templates", response_model=list[ApiKeyTemplateModel])
+async def list_api_key_templates() -> list[ApiKeyTemplateModel]:
+    """列出 config.yaml 中保存的 API Key 配置模板。"""
+    config_path = _resolve_config_path(None)
+    content = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
+    parsed = yaml.safe_load(content) or {}
+    if not isinstance(parsed, dict):
+        return []
+    templates = _load_normalized_api_key_templates_from_yaml(parsed)
+    return [_build_api_key_template_model(t) for t in templates]
+
+
+@protected_router.post("/api-keys/templates", response_model=ApiKeyTemplateModel)
+async def create_api_key_template(
+    req: CreateApiKeyTemplateRequest,
+) -> ApiKeyTemplateModel:
+    """新建一条 API Key 配置设定模板。"""
     import secrets
     from datetime import UTC, datetime
 
     from aistudio_api.application.api_key_policy import (
+        normalize_api_key_template,
+        serialize_api_key_template_for_yaml,
+    )
+
+    tpl_name = req.name.strip()
+    if not tpl_name:
+        raise HTTPException(400, detail="模板名称不能为空")
+
+    now_str = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S")
+    config_path = _resolve_config_path(None)
+    content = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
+    parsed = yaml.safe_load(content) or {}
+    if not isinstance(parsed, dict):
+        parsed = {}
+
+    templates = _load_normalized_api_key_templates_from_yaml(parsed)
+    raw_new: dict[str, Any] = {
+        "id": f"tpl_{secrets.token_hex(6)}",
+        "name": tpl_name,
+        "description": req.description.strip(),
+        "key_name_prefix": req.key_name_prefix.strip() or tpl_name,
+        "enabled": req.enabled,
+        "allowed_models": list(req.allowed_models or []),
+        "rpm_limit": req.rpm_limit,
+        "daily_limit": req.daily_limit,
+        "total_limit": req.total_limit,
+        "model_limits": {k: v.model_dump() for k, v in (req.model_limits or {}).items()},
+        "default_expire_value": req.default_expire_value,
+        "default_expire_unit": req.default_expire_unit,
+        "created_at": now_str,
+        "updated_at": now_str,
+    }
+    norm_tpl = normalize_api_key_template(raw_new)
+    if norm_tpl is None:
+        raise HTTPException(400, detail="模板参数无效")
+    templates.append(norm_tpl)
+
+    parsed["api_key_templates"] = [
+        serialize_api_key_template_for_yaml(t) for t in templates
+    ]
+    config_path.write_text(
+        yaml.dump(parsed, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    invalidate_config_cache()
+    logger.info("创建 API Key 配置模板: id=%s, name=%s", norm_tpl["id"], norm_tpl["name"])
+    return _build_api_key_template_model(norm_tpl)
+
+
+@protected_router.put(
+    "/api-keys/templates/{template_id}", response_model=ApiKeyTemplateModel
+)
+async def update_api_key_template(
+    template_id: str, req: UpdateApiKeyTemplateRequest
+) -> ApiKeyTemplateModel:
+    """更新指定 API Key 配置模板。"""
+    from datetime import UTC, datetime
+
+    from aistudio_api.application.api_key_policy import (
+        normalize_api_key_template,
+        serialize_api_key_template_for_yaml,
+    )
+
+    config_path = _resolve_config_path(None)
+    content = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
+    parsed = yaml.safe_load(content) or {}
+    if not isinstance(parsed, dict):
+        raise HTTPException(404, detail="未找到配置模板")
+
+    templates = _load_normalized_api_key_templates_from_yaml(parsed)
+    updated_tpl: dict[str, Any] | None = None
+    new_templates: list[dict[str, Any]] = []
+    now_str = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S")
+
+    for tpl in templates:
+        if tpl["id"] == template_id:
+            merged = dict(tpl)
+            if req.name is not None:
+                cleaned = req.name.strip()
+                if not cleaned:
+                    raise HTTPException(400, detail="模板名称不能为空")
+                merged["name"] = cleaned
+            if req.description is not None:
+                merged["description"] = req.description.strip()
+            if req.key_name_prefix is not None:
+                merged["key_name_prefix"] = (
+                    req.key_name_prefix.strip() or merged["name"]
+                )
+            if req.enabled is not None:
+                merged["enabled"] = bool(req.enabled)
+            if req.allowed_models is not None:
+                merged["allowed_models"] = list(req.allowed_models)
+            if req.rpm_limit is not None:
+                merged["rpm_limit"] = max(0, int(req.rpm_limit))
+            if req.daily_limit is not None:
+                merged["daily_limit"] = max(0, int(req.daily_limit))
+            if req.total_limit is not None:
+                merged["total_limit"] = max(0, int(req.total_limit))
+            if req.model_limits is not None:
+                merged["model_limits"] = {
+                    k: v.model_dump() for k, v in req.model_limits.items()
+                }
+            if req.default_expire_value is not None:
+                merged["default_expire_value"] = max(0, int(req.default_expire_value))
+            if req.default_expire_unit is not None:
+                merged["default_expire_unit"] = req.default_expire_unit
+            merged["updated_at"] = now_str
+            norm = normalize_api_key_template(merged)
+            if norm is None:
+                raise HTTPException(400, detail="模板配置校验失败")
+            updated_tpl = norm
+            new_templates.append(norm)
+        else:
+            new_templates.append(tpl)
+
+    if updated_tpl is None:
+        raise HTTPException(404, detail="未找到该配置模板")
+
+    parsed["api_key_templates"] = [
+        serialize_api_key_template_for_yaml(t) for t in new_templates
+    ]
+    config_path.write_text(
+        yaml.dump(parsed, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    invalidate_config_cache()
+    logger.info("更新 API Key 配置模板: id=%s, name=%s", template_id, updated_tpl["name"])
+    return _build_api_key_template_model(updated_tpl)
+
+
+@protected_router.delete("/api-keys/templates/{template_id}")
+async def delete_api_key_template(template_id: str) -> dict[str, bool]:
+    """删除指定 API Key 配置模板（不影响已创建的 Key）。"""
+    from aistudio_api.application.api_key_policy import (
+        serialize_api_key_template_for_yaml,
+    )
+
+    config_path = _resolve_config_path(None)
+    content = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
+    parsed = yaml.safe_load(content) or {}
+    if not isinstance(parsed, dict):
+        raise HTTPException(404, detail="未找到配置模板")
+
+    templates = _load_normalized_api_key_templates_from_yaml(parsed)
+    remaining = [t for t in templates if t["id"] != template_id]
+    if len(remaining) == len(templates):
+        raise HTTPException(404, detail="未找到该配置模板")
+
+    parsed["api_key_templates"] = [
+        serialize_api_key_template_for_yaml(t) for t in remaining
+    ]
+    config_path.write_text(
+        yaml.dump(parsed, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    invalidate_config_cache()
+    logger.info("删除 API Key 配置模板: id=%s", template_id)
+    return {"ok": True}
+
+
+@protected_router.post("/api-keys/batch", response_model=BatchCreateApiKeysResponse)
+async def batch_create_api_keys(
+    req: BatchCreateApiKeysRequest,
+) -> BatchCreateApiKeysResponse:
+    """按配置模板或自定义规则一次性批量创建多把同配置 API Key（支持统一设置过期时间）。"""
+    import re
+    import secrets
+    from datetime import UTC, datetime
+
+    from aistudio_api.application.api_key_policy import (
+        is_api_key_expired,
         normalize_api_key_record,
+        purge_expired_api_keys,
         serialize_api_key_record_for_yaml,
     )
 
+    purge_expired_api_keys()
+    config_path = _resolve_config_path(None)
+    content = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
+    parsed = yaml.safe_load(content) or {}
+    if not isinstance(parsed, dict):
+        parsed = {}
+
+    tpl: dict[str, Any] | None = None
+    if req.template_id:
+        templates = _load_normalized_api_key_templates_from_yaml(parsed)
+        tpl = next((t for t in templates if t["id"] == req.template_id), None)
+        if tpl is None:
+            raise HTTPException(404, detail="指定的配置模板不存在")
+
+    expires_at_val = _resolve_requested_expires_at(
+        expires_at=req.expires_at,
+        expires_in_minutes=req.expires_in_minutes,
+        expires_in_hours=req.expires_in_hours,
+        expires_in_days=req.expires_in_days,
+        never_expire=req.never_expire,
+        template=tpl,
+    )
+    if expires_at_val and is_api_key_expired({"expires_at": expires_at_val}):
+        raise HTTPException(400, detail="过期时间不能早于当前时间")
+
+    raw_prefix = (req.key_prefix or "sk-aistudio-").strip()
+    safe_prefix = re.sub(r"[^a-zA-Z0-9_\-]", "", raw_prefix) or "sk-aistudio-"
+    if len(safe_prefix) > 32:
+        safe_prefix = safe_prefix[:32]
+
+    name_prefix = (
+        req.name_prefix.strip()
+        if req.name_prefix and req.name_prefix.strip()
+        else (str(tpl.get("key_name_prefix") or tpl.get("name")) if tpl else "API Key")
+    )
+    enabled_val = (
+        bool(req.enabled)
+        if req.enabled is not None
+        else (bool(tpl.get("enabled", True)) if tpl else True)
+    )
+    allowed_models_val = (
+        list(req.allowed_models)
+        if req.allowed_models is not None
+        else (list(tpl.get("allowed_models") or []) if tpl else [])
+    )
+    rpm_val = (
+        max(0, int(req.rpm_limit))
+        if req.rpm_limit is not None
+        else (int(tpl.get("rpm_limit") or 0) if tpl else 0)
+    )
+    daily_val = (
+        max(0, int(req.daily_limit))
+        if req.daily_limit is not None
+        else (int(tpl.get("daily_limit") or 0) if tpl else 0)
+    )
+    total_val = (
+        max(0, int(req.total_limit))
+        if req.total_limit is not None
+        else (int(tpl.get("total_limit") or 0) if tpl else 0)
+    )
+    model_limits_val = (
+        {k: v.model_dump() for k, v in req.model_limits.items()}
+        if req.model_limits is not None
+        else (dict(tpl.get("model_limits") or {}) if tpl else {})
+    )
+
+    records = _load_normalized_api_keys_from_yaml(parsed)
+    existing_keys = {r["key"] for r in records}
+    created_at = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S")
+    created_records: list[dict[str, Any]] = []
+
+    for idx in range(1, req.count + 1):
+        new_key = f"{safe_prefix}{secrets.token_hex(16)}"
+        while new_key in existing_keys:
+            new_key = f"{safe_prefix}{secrets.token_hex(16)}"
+        existing_keys.add(new_key)
+
+        item_name = f"{name_prefix} #{idx}" if req.count > 1 else name_prefix
+        norm = normalize_api_key_record(
+            {
+                "name": item_name,
+                "key": new_key,
+                "created_at": created_at,
+                "expires_at": expires_at_val,
+                "enabled": enabled_val,
+                "allowed_models": allowed_models_val,
+                "rpm_limit": rpm_val,
+                "daily_limit": daily_val,
+                "total_limit": total_val,
+                "model_limits": model_limits_val,
+            }
+        )
+        if norm is not None:
+            records.append(norm)
+            created_records.append(norm)
+
+    parsed["api_keys"] = [serialize_api_key_record_for_yaml(r) for r in records]
+    config_path.write_text(
+        yaml.dump(parsed, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    invalidate_config_cache()
+    logger.info(
+        "批量创建 API Key: count=%d, prefix=%s, template=%s, expires_at=%s",
+        len(created_records),
+        name_prefix,
+        tpl["name"] if tpl else "自定义",
+        expires_at_val or "永不过期",
+    )
+    return BatchCreateApiKeysResponse(
+        ok=True,
+        count=len(created_records),
+        items=[_build_api_key_item_model(r) for r in created_records],
+    )
+
+
+@protected_router.post("/api-keys/batch-delete")
+async def batch_delete_api_keys(req: BatchDeleteApiKeysRequest) -> dict[str, object]:
+    """批量删除选中的 API Key。"""
+    from aistudio_api.application.api_key_policy import (
+        api_key_usage_store,
+        serialize_api_key_record_for_yaml,
+    )
+
+    target_set = {str(k).strip() for k in (req.keys or []) if str(k).strip()}
+    if not target_set:
+        return {"ok": True, "deleted_count": 0}
+
+    config_path = _resolve_config_path(None)
+    content = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
+    parsed = yaml.safe_load(content) or {}
+    if not isinstance(parsed, dict):
+        return {"ok": True, "deleted_count": 0}
+
+    records = _load_normalized_api_keys_from_yaml(parsed)
+    remaining = [r for r in records if r["key"] not in target_set]
+    deleted_keys = [r["key"] for r in records if r["key"] in target_set]
+    if deleted_keys:
+        parsed["api_keys"] = [serialize_api_key_record_for_yaml(r) for r in remaining]
+        config_path.write_text(
+            yaml.dump(parsed, allow_unicode=True, sort_keys=False), encoding="utf-8"
+        )
+        invalidate_config_cache()
+        for k_val in deleted_keys:
+            api_key_usage_store.reset_usage(k_val)
+        logger.info("批量删除 API Key: count=%d", len(deleted_keys))
+    return {"ok": True, "deleted_count": len(deleted_keys)}
+
+
+@protected_router.post("/api-keys/purge-expired")
+async def purge_expired_api_keys_endpoint() -> dict[str, object]:
+    """立即清理所有已过期的 API Key。"""
+    from aistudio_api.application.api_key_policy import purge_expired_api_keys
+
+    removed = purge_expired_api_keys()
+    return {"ok": True, "removed_count": len(removed)}
+
+
+@protected_router.post("/api-keys", response_model=ApiKeyItemModel)
+async def create_api_key(req: CreateApiKeyRequest) -> ApiKeyItemModel:
+    """在 config.yaml 中添加新的 API Key（支持可选模板、规则与过期时间，默认不限制且永不过期）。"""
+    import secrets
+    from datetime import UTC, datetime
+
+    from aistudio_api.application.api_key_policy import (
+        is_api_key_expired,
+        normalize_api_key_record,
+        purge_expired_api_keys,
+        serialize_api_key_record_for_yaml,
+    )
+
+    purge_expired_api_keys()
     new_key = (
         req.key.strip()
         if req.key and req.key.strip()
         else f"sk-aistudio-{secrets.token_hex(16)}"
     )
     created_at = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S")
-    name = req.name.strip() if req.name.strip() else "API Key"
 
     config_path = _resolve_config_path(None)
     content = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
     parsed = yaml.safe_load(content) or {}
     if not isinstance(parsed, dict):
         parsed = {}
+
+    tpl: dict[str, Any] | None = None
+    if req.template_id:
+        templates = _load_normalized_api_key_templates_from_yaml(parsed)
+        tpl = next((t for t in templates if t["id"] == req.template_id), None)
+        if tpl is None:
+            raise HTTPException(404, detail="指定的配置模板不存在")
+
+    expires_at_val = _resolve_requested_expires_at(
+        expires_at=req.expires_at,
+        expires_in_minutes=req.expires_in_minutes,
+        expires_in_hours=req.expires_in_hours,
+        expires_in_days=req.expires_in_days,
+        never_expire=req.never_expire,
+        template=tpl,
+    )
+    if expires_at_val and is_api_key_expired({"expires_at": expires_at_val}):
+        raise HTTPException(400, detail="过期时间不能早于当前时间")
+
+    name = (
+        req.name.strip()
+        if req.name and req.name.strip() and req.name.strip() != "API Key"
+        else (str(tpl.get("key_name_prefix") or tpl.get("name")) if tpl else (req.name.strip() or "API Key"))
+    )
 
     records = _load_normalized_api_keys_from_yaml(parsed)
     if any(r["key"] == new_key for r in records):
@@ -654,15 +1199,36 @@ async def create_api_key(req: CreateApiKeyRequest) -> ApiKeyItemModel:
         "name": name,
         "key": new_key,
         "created_at": created_at,
-        "enabled": req.enabled,
-        "allowed_models": req.allowed_models or [],
-        "rpm_limit": req.rpm_limit,
-        "daily_limit": req.daily_limit,
-        "total_limit": req.total_limit,
+        "expires_at": expires_at_val,
+        "enabled": (
+            bool(req.enabled)
+            if req.enabled is not None
+            else (bool(tpl.get("enabled", True)) if tpl else True)
+        ),
+        "allowed_models": (
+            list(req.allowed_models)
+            if req.allowed_models is not None
+            else (list(tpl.get("allowed_models") or []) if tpl else [])
+        ),
+        "rpm_limit": (
+            max(0, int(req.rpm_limit))
+            if req.rpm_limit is not None
+            else (int(tpl.get("rpm_limit") or 0) if tpl else 0)
+        ),
+        "daily_limit": (
+            max(0, int(req.daily_limit))
+            if req.daily_limit is not None
+            else (int(tpl.get("daily_limit") or 0) if tpl else 0)
+        ),
+        "total_limit": (
+            max(0, int(req.total_limit))
+            if req.total_limit is not None
+            else (int(tpl.get("total_limit") or 0) if tpl else 0)
+        ),
         "model_limits": (
             {k: v.model_dump() for k, v in req.model_limits.items()}
-            if req.model_limits
-            else {}
+            if req.model_limits is not None
+            else (dict(tpl.get("model_limits") or {}) if tpl else {})
         ),
     }
     norm_new = normalize_api_key_record(raw_new)
@@ -676,7 +1242,12 @@ async def create_api_key(req: CreateApiKeyRequest) -> ApiKeyItemModel:
     )
     invalidate_config_cache()
 
-    logger.info("创建 API Key: 备注=%s, 前缀=%s", name, new_key[:8] + "...")
+    logger.info(
+        "创建 API Key: 备注=%s, 前缀=%s, 过期=%s",
+        name,
+        new_key[:8] + "...",
+        expires_at_val or "永不过期",
+    )
     return _build_api_key_item_model(norm_new)
 
 
@@ -734,8 +1305,10 @@ async def delete_api_key(key_value: str) -> dict[str, bool]:
 async def update_api_key_name(
     key_value: str, req: UpdateApiKeyRequest
 ) -> ApiKeyItemModel:
-    """更新指定 API Key 的备注名、启用状态、允许模型列表、次数限额与每分钟速率限制。"""
+    """更新指定 API Key 的备注名、启用状态、允许模型列表、次数限额、每分钟速率限制与过期时间。"""
     from aistudio_api.application.api_key_policy import (
+        compute_expires_at,
+        is_api_key_expired,
         normalize_api_key_record,
         serialize_api_key_record_for_yaml,
     )
@@ -769,6 +1342,33 @@ async def update_api_key_name(
                 merged["model_limits"] = {
                     k: v.model_dump() for k, v in req.model_limits.items()
                 }
+            if req.clear_expires_at or (
+                req.expires_at is not None and not req.expires_at.strip()
+            ):
+                merged["expires_at"] = None
+            elif (
+                (req.expires_at is not None and req.expires_at.strip())
+                or any(
+                    v is not None and int(v) > 0
+                    for v in (
+                        req.expires_in_minutes,
+                        req.expires_in_hours,
+                        req.expires_in_days,
+                    )
+                )
+            ):
+                resolved_exp = compute_expires_at(
+                    expires_at=req.expires_at,
+                    expires_in_minutes=req.expires_in_minutes,
+                    expires_in_hours=req.expires_in_hours,
+                    expires_in_days=req.expires_in_days,
+                )
+                if resolved_exp is None:
+                    raise HTTPException(400, detail="过期时间格式无效")
+                if is_api_key_expired({"expires_at": resolved_exp}):
+                    raise HTTPException(400, detail="过期时间不能早于当前时间")
+                merged["expires_at"] = resolved_exp
+
             norm = normalize_api_key_record(merged)
             if norm is None:
                 raise HTTPException(400, detail="API Key 规则校验失败")
@@ -786,7 +1386,7 @@ async def update_api_key_name(
     )
     invalidate_config_cache()
     logger.info(
-        "更新 API Key 配置: 前缀=%s, 备注=%s, enabled=%s, allowed_models=%d, rpm=%d, daily=%d, total=%d, model_limits=%d",
+        "更新 API Key 配置: 前缀=%s, 备注=%s, enabled=%s, allowed_models=%d, rpm=%d, daily=%d, total=%d, model_limits=%d, expires_at=%s",
         key_value[:8] + "...",
         updated_record["name"],
         updated_record["enabled"],
@@ -795,6 +1395,7 @@ async def update_api_key_name(
         updated_record["daily_limit"],
         updated_record["total_limit"],
         len(updated_record["model_limits"]),
+        updated_record.get("expires_at") or "永不过期",
     )
 
     return _build_api_key_item_model(updated_record)

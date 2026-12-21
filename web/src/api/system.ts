@@ -6,8 +6,13 @@ import type {
   SystemConfig,
   ProxyStatus,
   ApiKeyItem,
+  ApiKeyTemplate,
+  BatchCreateApiKeysRequest,
+  BatchCreateApiKeysResponse,
   CreateApiKeyRequest,
+  CreateApiKeyTemplateRequest,
   UpdateApiKeyRequest,
+  UpdateApiKeyTemplateRequest,
   UpdateLoggingConfigRequest,
   UpdateLoggingConfigResponse,
   HealthCheckResponse,
@@ -117,6 +122,53 @@ export const systemApi = {
     return request<{ ok: boolean }>('/api-keys/reset-usage', {
       method: 'POST',
       body: JSON.stringify({ key: keyValue, model_id: modelId || null }),
+    })
+  },
+
+  listApiKeyTemplates(): Promise<ApiKeyTemplate[]> {
+    return request<ApiKeyTemplate[]>('/api-keys/templates')
+  },
+
+  createApiKeyTemplate(req: CreateApiKeyTemplateRequest): Promise<ApiKeyTemplate> {
+    return request<ApiKeyTemplate>('/api-keys/templates', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    })
+  },
+
+  updateApiKeyTemplate(
+    templateId: string,
+    req: UpdateApiKeyTemplateRequest,
+  ): Promise<ApiKeyTemplate> {
+    return request<ApiKeyTemplate>(`/api-keys/templates/${encodeURIComponent(templateId)}`, {
+      method: 'PUT',
+      body: JSON.stringify(req),
+    })
+  },
+
+  deleteApiKeyTemplate(templateId: string): Promise<{ ok: boolean }> {
+    return request<{ ok: boolean }>(`/api-keys/templates/${encodeURIComponent(templateId)}`, {
+      method: 'DELETE',
+    })
+  },
+
+  batchCreateApiKeys(req: BatchCreateApiKeysRequest): Promise<BatchCreateApiKeysResponse> {
+    return request<BatchCreateApiKeysResponse>('/api-keys/batch', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    })
+  },
+
+  batchDeleteApiKeys(keys: string[]): Promise<{ ok: boolean; deleted_count: number }> {
+    return request<{ ok: boolean; deleted_count: number }>('/api-keys/batch-delete', {
+      method: 'POST',
+      body: JSON.stringify({ keys }),
+    })
+  },
+
+  purgeExpiredApiKeys(): Promise<{ ok: boolean; removed_count: number }> {
+    return request<{ ok: boolean; removed_count: number }>('/api-keys/purge-expired', {
+      method: 'POST',
     })
   },
 

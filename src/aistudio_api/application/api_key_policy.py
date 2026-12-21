@@ -15,12 +15,15 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import secrets
 import threading
 import time
 from collections import deque
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import yaml
 from fastapi import HTTPException, Request
 
 from aistudio_api.config import resolve_data_dir
@@ -28,6 +31,9 @@ from aistudio_api.infrastructure.utils.common import atomic_write_json
 from aistudio_api.infrastructure.utils.logger import get_logger
 
 logger = get_logger("api_key_policy")
+
+_PURGE_LOCK = threading.Lock()
+_VALID_EXPIRE_UNITS = frozenset({"none", "minutes", "hours", "days"})
 
 
 def _non_negative_int(value: Any) -> int:
@@ -38,6 +44,105 @@ def _non_negative_int(value: Any) -> int:
     except (TypeError, ValueError):
         return 0
     return max(0, parsed)
+
+
+def parse_expires_at(value: Any) -> float | None:
+    """将过期时间解析为 UTC Epoch 秒；空值/无效值返回 None（表示永不过期）。"""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        val = float(value)
+        return val if val > 0 else None
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+        return dt.astimezone(UTC).timestamp()
+    text = str(value).strip()
+    if not text:
+        return None
+    # 纯数字 epoch 秒
+    try:
+        num = float(text)
+        if num > 0:
+            return num
+    except ValueError:
+        pass
+    iso_text = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        dt = datetime.fromisoformat(iso_text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt.astimezone(UTC).timestamp()
+    except ValueError:
+        pass
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            dt = datetime.strptime(text, fmt).replace(tzinfo=UTC)
+            return dt.timestamp()
+        except ValueError:
+            continue
+    return None
+
+
+def normalize_expires_at(value: Any) -> str | None:
+    """将任意合法过期时间规范化为标准 UTC ISO 8601 字符串（带 +00:00）。"""
+    ts = parse_expires_at(value)
+    if ts is None:
+        return None
+    return datetime.fromtimestamp(ts, tz=UTC).isoformat(timespec="seconds")
+
+
+def compute_expires_at(
+    *,
+    expires_at: Any = None,
+    expires_in_minutes: int | float | None = None,
+    expires_in_hours: int | float | None = None,
+    expires_in_days: int | float | None = None,
+    now_ts: float | None = None,
+) -> str | None:
+    """根据绝对时间或相对时长计算规范化的 UTC 过期时间字符串。"""
+    if expires_at is not None and str(expires_at).strip():
+        return normalize_expires_at(expires_at)
+    total_seconds = 0.0
+    if expires_in_days is not None and not isinstance(expires_in_days, bool):
+        total_seconds += max(0.0, float(expires_in_days)) * 86400.0
+    if expires_in_hours is not None and not isinstance(expires_in_hours, bool):
+        total_seconds += max(0.0, float(expires_in_hours)) * 3600.0
+    if expires_in_minutes is not None and not isinstance(expires_in_minutes, bool):
+        total_seconds += max(0.0, float(expires_in_minutes)) * 60.0
+    if total_seconds <= 0.0:
+        return None
+    base_dt = (
+        datetime.fromtimestamp(now_ts, tz=UTC)
+        if now_ts is not None
+        else datetime.now(UTC)
+    )
+    return (base_dt + timedelta(seconds=total_seconds)).isoformat(timespec="seconds")
+
+
+def compute_expires_at_from_template(
+    template: dict[str, Any], *, now_ts: float | None = None
+) -> str | None:
+    """根据配置模板的默认有效期（数值 + 单位）计算本次创建 Key 的过期时间。"""
+    val = _non_negative_int(template.get("default_expire_value"))
+    unit = str(template.get("default_expire_unit") or "none").strip().lower()
+    if val <= 0 or unit == "none":
+        return None
+    if unit == "minutes":
+        return compute_expires_at(expires_in_minutes=val, now_ts=now_ts)
+    if unit == "hours":
+        return compute_expires_at(expires_in_hours=val, now_ts=now_ts)
+    if unit == "days":
+        return compute_expires_at(expires_in_days=val, now_ts=now_ts)
+    return None
+
+
+def is_api_key_expired(record: dict[str, Any], *, now_ts: float | None = None) -> bool:
+    """判断单条 API Key 是否已过期。"""
+    exp_ts = parse_expires_at(record.get("expires_at"))
+    if exp_ts is None:
+        return False
+    current = time.time() if now_ts is None else float(now_ts)
+    return current >= exp_ts
 
 
 def normalize_policy_model_id(model_id: str | None) -> str:
@@ -70,6 +175,7 @@ def normalize_api_key_record(raw: Any) -> dict[str, Any] | None:
             "key": key_val,
             "name": "API Key",
             "created_at": "",
+            "expires_at": None,
             "enabled": True,
             "allowed_models": [],
             "rpm_limit": 0,
@@ -84,6 +190,7 @@ def normalize_api_key_record(raw: Any) -> dict[str, Any] | None:
         return None
     name_val = str(raw.get("name") or "API Key").strip() or "API Key"
     created_val = str(raw.get("created_at") or "").strip()
+    expires_val = normalize_expires_at(raw.get("expires_at"))
     enabled_val = True if raw.get("enabled") is None else bool(raw.get("enabled"))
 
     allowed_raw = raw.get("allowed_models")
@@ -117,6 +224,7 @@ def normalize_api_key_record(raw: Any) -> dict[str, Any] | None:
         "key": key_val,
         "name": name_val,
         "created_at": created_val,
+        "expires_at": expires_val,
         "enabled": enabled_val,
         "allowed_models": allowed_models,
         "rpm_limit": _non_negative_int(raw.get("rpm_limit")),
@@ -133,6 +241,9 @@ def serialize_api_key_record_for_yaml(record: dict[str, Any]) -> dict[str, Any]:
         "key": str(record.get("key") or ""),
         "created_at": str(record.get("created_at") or ""),
     }
+    expires_val = normalize_expires_at(record.get("expires_at"))
+    if expires_val:
+        out["expires_at"] = expires_val
     if record.get("enabled") is False:
         out["enabled"] = False
     allowed = record.get("allowed_models")
@@ -157,6 +268,117 @@ def serialize_api_key_record_for_yaml(record: dict[str, Any]) -> dict[str, Any]:
                 cleaned_ml[str(m_id)] = entry
         if cleaned_ml:
             out["model_limits"] = cleaned_ml
+    return out
+
+
+def normalize_api_key_template(raw: Any) -> dict[str, Any] | None:
+    """将 config.yaml 中的单条 API Key 配置模板规范化为统一字典。"""
+    if not isinstance(raw, dict):
+        return None
+    name_val = str(raw.get("name") or "").strip()
+    if not name_val:
+        return None
+    tpl_id = str(raw.get("id") or "").strip() or f"tpl_{secrets.token_hex(6)}"
+    desc_val = str(raw.get("description") or "").strip()
+    prefix_val = str(raw.get("key_name_prefix") or "").strip() or name_val
+    enabled_val = True if raw.get("enabled") is None else bool(raw.get("enabled"))
+
+    allowed_raw = raw.get("allowed_models")
+    allowed_models: list[str] = []
+    seen_allowed: set[str] = set()
+    if isinstance(allowed_raw, list):
+        for item in allowed_raw:
+            norm = normalize_policy_model_id(str(item or ""))
+            if norm and norm not in seen_allowed:
+                seen_allowed.add(norm)
+                allowed_models.append(norm)
+
+    model_limits_raw = raw.get("model_limits")
+    model_limits: dict[str, dict[str, int]] = {}
+    if isinstance(model_limits_raw, dict):
+        for m_key, m_cfg in model_limits_raw.items():
+            norm_m = normalize_policy_model_id(str(m_key or ""))
+            if not norm_m or not isinstance(m_cfg, dict):
+                continue
+            rpm = _non_negative_int(m_cfg.get("rpm_limit"))
+            daily = _non_negative_int(m_cfg.get("daily_limit"))
+            total = _non_negative_int(m_cfg.get("total_limit"))
+            if rpm > 0 or daily > 0 or total > 0:
+                model_limits[norm_m] = {
+                    "rpm_limit": rpm,
+                    "daily_limit": daily,
+                    "total_limit": total,
+                }
+
+    expire_unit = str(raw.get("default_expire_unit") or "none").strip().lower()
+    if expire_unit not in _VALID_EXPIRE_UNITS:
+        expire_unit = "none"
+    expire_val = _non_negative_int(raw.get("default_expire_value"))
+    if expire_val <= 0 or expire_unit == "none":
+        expire_val = 0
+        expire_unit = "none"
+
+    return {
+        "id": tpl_id,
+        "name": name_val,
+        "description": desc_val,
+        "key_name_prefix": prefix_val,
+        "enabled": enabled_val,
+        "allowed_models": allowed_models,
+        "rpm_limit": _non_negative_int(raw.get("rpm_limit")),
+        "daily_limit": _non_negative_int(raw.get("daily_limit")),
+        "total_limit": _non_negative_int(raw.get("total_limit")),
+        "model_limits": model_limits,
+        "default_expire_value": expire_val,
+        "default_expire_unit": expire_unit,
+        "created_at": str(raw.get("created_at") or "").strip(),
+        "updated_at": str(raw.get("updated_at") or "").strip(),
+    }
+
+
+def serialize_api_key_template_for_yaml(template: dict[str, Any]) -> dict[str, Any]:
+    """精简序列化配置模板以便写入 config.yaml。"""
+    out: dict[str, Any] = {
+        "id": str(template.get("id") or f"tpl_{secrets.token_hex(6)}"),
+        "name": str(template.get("name") or "未命名模板"),
+        "key_name_prefix": str(template.get("key_name_prefix") or template.get("name") or "API Key"),
+    }
+    desc = str(template.get("description") or "").strip()
+    if desc:
+        out["description"] = desc
+    if template.get("enabled") is False:
+        out["enabled"] = False
+    allowed = template.get("allowed_models")
+    if isinstance(allowed, list) and allowed:
+        out["allowed_models"] = list(allowed)
+    for field_name in ("rpm_limit", "daily_limit", "total_limit"):
+        val = _non_negative_int(template.get(field_name))
+        if val > 0:
+            out[field_name] = val
+    model_limits = template.get("model_limits")
+    if isinstance(model_limits, dict) and model_limits:
+        cleaned_ml: dict[str, dict[str, int]] = {}
+        for m_id, m_cfg in model_limits.items():
+            if not isinstance(m_cfg, dict):
+                continue
+            entry: dict[str, int] = {}
+            for k in ("rpm_limit", "daily_limit", "total_limit"):
+                v = _non_negative_int(m_cfg.get(k))
+                if v > 0:
+                    entry[k] = v
+            if entry:
+                cleaned_ml[str(m_id)] = entry
+        if cleaned_ml:
+            out["model_limits"] = cleaned_ml
+    expire_val = _non_negative_int(template.get("default_expire_value"))
+    expire_unit = str(template.get("default_expire_unit") or "none").strip().lower()
+    if expire_val > 0 and expire_unit in _VALID_EXPIRE_UNITS and expire_unit != "none":
+        out["default_expire_value"] = expire_val
+        out["default_expire_unit"] = expire_unit
+    if template.get("created_at"):
+        out["created_at"] = str(template["created_at"])
+    if template.get("updated_at"):
+        out["updated_at"] = str(template["updated_at"])
     return out
 
 
@@ -257,7 +479,18 @@ class ApiKeyUsageStore:
         model_id: str,
         now: float | None = None,
     ) -> None:
-        """校验单 Key 规则；全部通过后记录本次调用，不通过则抛出 403 / 429 HTTPException。"""
+        """校验单 Key 规则；全部通过后记录本次调用，不通过则抛出 401 / 403 / 429 HTTPException。"""
+        if is_api_key_expired(policy):
+            purge_expired_api_keys()
+            raise HTTPException(
+                status_code=401,
+                detail={
+                    "message": f"API Key ({policy.get('name') or 'API Key'}) 已过期并已自动失效",
+                    "type": "authentication_error",
+                    "code": "api_key_expired",
+                },
+                headers={"WWW-Authenticate": "Bearer"},
+            )
         if not policy.get("enabled", True):
             raise HTTPException(
                 status_code=403,
@@ -467,6 +700,102 @@ class ApiKeyUsageStore:
 
 
 api_key_usage_store = ApiKeyUsageStore()
+
+
+def purge_expired_api_keys(
+    *,
+    config_path: str | Path | None = None,
+    now_ts: float | None = None,
+) -> list[dict[str, Any]]:
+    """扫描 config.yaml 并自动删除所有已过期的 API Key（同时清理对应持久化用量与缓存）。"""
+    from aistudio_api.infrastructure.gateway.model_defaults import (
+        _resolve_config_path,
+        invalidate_config_cache,
+    )
+
+    resolved = _resolve_config_path(config_path)
+    if not resolved.is_file():
+        return []
+
+    with _PURGE_LOCK:
+        try:
+            content = resolved.read_text(encoding="utf-8")
+            parsed = yaml.safe_load(content) or {}
+        except Exception as exc:
+            logger.debug("扫描过期 API Key 读取 config.yaml 失败: %s", exc)
+            return []
+        if not isinstance(parsed, dict):
+            return []
+        raw_keys = parsed.get("api_keys")
+        if not raw_keys:
+            return []
+
+        records: list[dict[str, Any]] = []
+        if isinstance(raw_keys, list):
+            for item in raw_keys:
+                norm = normalize_api_key_record(item)
+                if norm is not None:
+                    records.append(norm)
+        elif isinstance(raw_keys, str):
+            for line in raw_keys.splitlines():
+                for part in line.split(","):
+                    norm = normalize_api_key_record(part)
+                    if norm is not None:
+                        records.append(norm)
+
+        if not records:
+            return []
+
+        current_ts = time.time() if now_ts is None else float(now_ts)
+        expired: list[dict[str, Any]] = []
+        active: list[dict[str, Any]] = []
+        for rec in records:
+            if is_api_key_expired(rec, now_ts=current_ts):
+                expired.append(rec)
+            else:
+                active.append(rec)
+
+        if not expired:
+            return []
+
+        parsed["api_keys"] = [serialize_api_key_record_for_yaml(r) for r in active]
+        try:
+            resolved.write_text(
+                yaml.dump(parsed, allow_unicode=True, sort_keys=False),
+                encoding="utf-8",
+            )
+            invalidate_config_cache()
+        except Exception as exc:
+            logger.warning("自动删除过期 API Key 写回 config.yaml 失败: %s", exc)
+            return []
+
+        for rec in expired:
+            k_val = str(rec.get("key") or "")
+            if k_val:
+                api_key_usage_store.reset_usage(k_val)
+            logger.info(
+                "API Key 已过期并自动删除: 备注=%s, 前缀=%s, 过期时间=%s",
+                rec.get("name") or "API Key",
+                k_val[:8] + "...",
+                rec.get("expires_at") or "",
+            )
+        return expired
+
+
+async def api_key_expiry_cleanup_loop(interval_seconds: float = 60.0) -> None:
+    """后台定时巡检任务：定期自动清理已过期的 API Key。"""
+    import asyncio
+
+    while True:
+        try:
+            removed = purge_expired_api_keys()
+            if removed:
+                logger.info("定时巡检已自动清理 %d 个过期 API Key", len(removed))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("过期 API Key 定时巡检异常: %s", exc)
+        await asyncio.sleep(max(10.0, float(interval_seconds)))
 
 
 def get_api_key_policy_for_token(token: str | None) -> dict[str, Any] | None:

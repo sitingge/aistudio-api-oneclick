@@ -9,13 +9,15 @@ import {
   Check,
   ShieldCheck,
   Gauge,
+  Clock,
+  Bookmark,
 } from 'lucide-vue-next'
 import Modal from '@/components/ui/Modal.vue'
 import Button from '@/components/ui/Button.vue'
 import { systemApi } from '@/api/system.ts'
 import { poolApi } from '@/api/pool.ts'
 import { useToastStore } from '@/stores/toast.ts'
-import type { ApiKeyItem, ApiKeyModelLimit } from '@/types'
+import type { ApiKeyExpireUnit, ApiKeyItem, ApiKeyModelLimit } from '@/types'
 
 const props = defineProps<{
   modelValue: boolean
@@ -25,6 +27,18 @@ const props = defineProps<{
 const emit = defineEmits<{
   'update:modelValue': [value: boolean]
   saved: []
+  saveAsTemplate: [draft: {
+    name: string
+    key_name_prefix: string
+    enabled: boolean
+    allowed_models: string[]
+    rpm_limit: number
+    daily_limit: number
+    total_limit: number
+    model_limits: Record<string, ApiKeyModelLimit>
+    default_expire_value: number
+    default_expire_unit: ApiKeyExpireUnit
+  }]
 }>()
 
 const toast = useToastStore()
@@ -46,6 +60,20 @@ const dailyLimitInput = ref(0)
 const totalLimitInput = ref(0)
 const allowedModels = ref<string[]>([])
 const modelLimits = ref<Record<string, ApiKeyModelLimit>>({})
+
+// 过期时间设置：keep(保持现有) | never(永不过期) | duration(按时长重设) | datetime(指定截止时间)
+const expireMode = ref<'never' | 'duration' | 'datetime'>('never')
+const expireDurationVal = ref(7)
+const expireDurationUnit = ref<Exclude<ApiKeyExpireUnit, 'none'>>('days')
+const expireDateTimeLocal = ref('')
+
+function toDateTimeLocalString(iso?: string | null): string {
+  if (!iso) return ''
+  const dt = new Date(iso)
+  if (Number.isNaN(dt.getTime())) return ''
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}T${pad(dt.getHours())}:${pad(dt.getMinutes())}`
+}
 
 function cleanInt(v: unknown): number {
   const n = Math.trunc(Number(v))
@@ -69,6 +97,17 @@ function hydrateFromItem(it: ApiKeyItem | null) {
     }
   }
   modelLimits.value = ml
+  if (it.expires_at) {
+    expireMode.value = 'datetime'
+    expireDateTimeLocal.value = toDateTimeLocalString(it.expires_at)
+  } else {
+    expireMode.value = 'never'
+    expireDateTimeLocal.value = toDateTimeLocalString(
+      new Date(Date.now() + 7 * 86400 * 1000).toISOString(),
+    )
+  }
+  expireDurationVal.value = 7
+  expireDurationUnit.value = 'days'
   modelSearch.value = ''
   customModelInput.value = ''
   selectedLimitModel.value = ''
@@ -191,20 +230,42 @@ async function handleResetUsage(modelId?: string) {
   }
 }
 
+function buildCleanedModelLimits(): Record<string, ApiKeyModelLimit> {
+  const cleanedLimits: Record<string, ApiKeyModelLimit> = {}
+  for (const [mid, cfg] of Object.entries(modelLimits.value)) {
+    const rpm = cleanInt(cfg.rpm_limit)
+    const daily = cleanInt(cfg.daily_limit)
+    const total = cleanInt(cfg.total_limit)
+    if (rpm > 0 || daily > 0 || total > 0) {
+      cleanedLimits[mid] = { rpm_limit: rpm, daily_limit: daily, total_limit: total }
+    }
+  }
+  return cleanedLimits
+}
+
+function handleSaveAsTemplate() {
+  const cleanedLimits = buildCleanedModelLimits()
+  emit('saveAsTemplate', {
+    name: `${nameInput.value.trim() || 'API Key'} 模板`,
+    key_name_prefix: nameInput.value.trim() || 'API Key',
+    enabled: enabledInput.value,
+    allowed_models: [...allowedModels.value],
+    rpm_limit: cleanInt(rpmLimitInput.value),
+    daily_limit: cleanInt(dailyLimitInput.value),
+    total_limit: cleanInt(totalLimitInput.value),
+    model_limits: cleanedLimits,
+    default_expire_value: expireMode.value === 'duration' ? cleanInt(expireDurationVal.value) : 0,
+    default_expire_unit: expireMode.value === 'duration' ? expireDurationUnit.value : 'none',
+  })
+  emit('update:modelValue', false)
+}
+
 async function handleSave() {
   if (!props.item) return
   saving.value = true
   try {
-    const cleanedLimits: Record<string, ApiKeyModelLimit> = {}
-    for (const [mid, cfg] of Object.entries(modelLimits.value)) {
-      const rpm = cleanInt(cfg.rpm_limit)
-      const daily = cleanInt(cfg.daily_limit)
-      const total = cleanInt(cfg.total_limit)
-      if (rpm > 0 || daily > 0 || total > 0) {
-        cleanedLimits[mid] = { rpm_limit: rpm, daily_limit: daily, total_limit: total }
-      }
-    }
-    await systemApi.updateApiKey(props.item.key, {
+    const cleanedLimits = buildCleanedModelLimits()
+    const payload: Record<string, unknown> = {
       name: nameInput.value.trim() || 'API Key',
       enabled: enabledInput.value,
       allowed_models: [...allowedModels.value],
@@ -212,8 +273,35 @@ async function handleSave() {
       daily_limit: cleanInt(dailyLimitInput.value),
       total_limit: cleanInt(totalLimitInput.value),
       model_limits: cleanedLimits,
-    })
-    toast.success('API Key 权限与限额配置已保存并生效')
+    }
+    if (expireMode.value === 'never') {
+      payload.clear_expires_at = true
+    } else if (expireMode.value === 'duration') {
+      const val = cleanInt(expireDurationVal.value)
+      if (val <= 0) {
+        toast.error('请填写大于 0 的有效时长')
+        saving.value = false
+        return
+      }
+      if (expireDurationUnit.value === 'minutes') payload.expires_in_minutes = val
+      else if (expireDurationUnit.value === 'hours') payload.expires_in_hours = val
+      else payload.expires_in_days = val
+    } else if (expireMode.value === 'datetime') {
+      if (!expireDateTimeLocal.value) {
+        toast.error('请选择具体的过期截止时间')
+        saving.value = false
+        return
+      }
+      const dt = new Date(expireDateTimeLocal.value)
+      if (Number.isNaN(dt.getTime()) || dt.getTime() <= Date.now()) {
+        toast.error('过期时间必须晚于当前时间')
+        saving.value = false
+        return
+      }
+      payload.expires_at = dt.toISOString()
+    }
+    await systemApi.updateApiKey(props.item.key, payload)
+    toast.success('API Key 权限、限额与有效期配置已保存并生效')
     emit('saved')
     emit('update:modelValue', false)
   } catch (err: unknown) {
@@ -248,6 +336,86 @@ async function handleSave() {
           <span class="font-semibold text-slate-700 dark:text-slate-200">启用此 Key</span>
           <input v-model="enabledInput" type="checkbox" class="h-4 w-4 accent-brand-600">
         </label>
+      </div>
+
+      <!-- 过期时间设置（到期自动删除） -->
+      <div class="rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-50/70 dark:bg-slate-800/50 p-4 space-y-2.5">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-1.5 font-semibold text-slate-800 dark:text-slate-100">
+            <Clock class="w-4 h-4 text-amber-600 dark:text-amber-400" />
+            <span>过期时间设置（到期后自动失效并删除）</span>
+          </div>
+          <div class="flex flex-wrap gap-1.5">
+            <button
+              type="button"
+              :class="[
+                'px-2.5 py-1 rounded-lg border text-[11px] font-medium cursor-pointer',
+                expireMode === 'never'
+                  ? 'border-brand-500 bg-brand-50 dark:bg-brand-500/20 text-brand-700 dark:text-brand-200 font-semibold'
+                  : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300',
+              ]"
+              @click="expireMode = 'never'"
+            >
+              永不过期
+            </button>
+            <button
+              type="button"
+              :class="[
+                'px-2.5 py-1 rounded-lg border text-[11px] font-medium cursor-pointer',
+                expireMode === 'duration'
+                  ? 'border-brand-500 bg-brand-50 dark:bg-brand-500/20 text-brand-700 dark:text-brand-200 font-semibold'
+                  : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300',
+              ]"
+              @click="expireMode = 'duration'"
+            >
+              从现在起重设时长
+            </button>
+            <button
+              type="button"
+              :class="[
+                'px-2.5 py-1 rounded-lg border text-[11px] font-medium cursor-pointer',
+                expireMode === 'datetime'
+                  ? 'border-brand-500 bg-brand-50 dark:bg-brand-500/20 text-brand-700 dark:text-brand-200 font-semibold'
+                  : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300',
+              ]"
+              @click="expireMode = 'datetime'"
+            >
+              指定截止时间
+            </button>
+          </div>
+        </div>
+
+        <div v-if="expireMode === 'duration'" class="flex flex-wrap items-center gap-2">
+          <input
+            v-model.number="expireDurationVal"
+            type="number"
+            min="1"
+            class="w-24 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 font-mono text-slate-900 dark:text-slate-100"
+          >
+          <select
+            v-model="expireDurationUnit"
+            class="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-slate-900 dark:text-slate-100"
+          >
+            <option value="minutes">分钟后过期</option>
+            <option value="hours">小时后过期</option>
+            <option value="days">天后过期</option>
+          </select>
+          <div class="flex flex-wrap gap-1">
+            <button type="button" class="px-2 py-1 rounded border border-slate-200 dark:border-slate-700 text-[10px] hover:border-brand-400 cursor-pointer" @click="expireDurationVal = 1; expireDurationUnit = 'hours'">1小时</button>
+            <button type="button" class="px-2 py-1 rounded border border-slate-200 dark:border-slate-700 text-[10px] hover:border-brand-400 cursor-pointer" @click="expireDurationVal = 1; expireDurationUnit = 'days'">1天</button>
+            <button type="button" class="px-2 py-1 rounded border border-slate-200 dark:border-slate-700 text-[10px] hover:border-brand-400 cursor-pointer" @click="expireDurationVal = 7; expireDurationUnit = 'days'">7天</button>
+            <button type="button" class="px-2 py-1 rounded border border-slate-200 dark:border-slate-700 text-[10px] hover:border-brand-400 cursor-pointer" @click="expireDurationVal = 30; expireDurationUnit = 'days'">30天</button>
+          </div>
+        </div>
+
+        <div v-else-if="expireMode === 'datetime'" class="flex flex-wrap items-center gap-2">
+          <input
+            v-model="expireDateTimeLocal"
+            type="datetime-local"
+            class="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 font-mono text-slate-900 dark:text-slate-100"
+          >
+          <span class="text-[11px] text-slate-400">到达该时间点后自动从 config.yaml 中删除</span>
+        </div>
       </div>
 
       <!-- 全局限额区 -->
@@ -512,13 +680,21 @@ async function handleSave() {
     </div>
 
     <template #footer>
-      <Button variant="ghost" size="sm" :disabled="saving" @click="emit('update:modelValue', false)">
-        取消
-      </Button>
-      <Button variant="primary" size="sm" :loading="saving" @click="handleSave">
-        <ShieldCheck class="w-3.5 h-3.5" />
-        <span>保存权限与限额</span>
-      </Button>
+      <div class="flex flex-wrap items-center justify-between gap-2 w-full">
+        <Button variant="outline" size="sm" :disabled="saving" @click="handleSaveAsTemplate">
+          <Bookmark class="w-3.5 h-3.5" />
+          <span>另存为配置模板</span>
+        </Button>
+        <div class="flex items-center gap-2">
+          <Button variant="ghost" size="sm" :disabled="saving" @click="emit('update:modelValue', false)">
+            取消
+          </Button>
+          <Button variant="primary" size="sm" :loading="saving" @click="handleSave">
+            <ShieldCheck class="w-3.5 h-3.5" />
+            <span>保存权限与限额</span>
+          </Button>
+        </div>
+      </div>
     </template>
   </Modal>
 </template>
