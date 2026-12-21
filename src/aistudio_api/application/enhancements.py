@@ -50,15 +50,15 @@ THINKING_VARIANT_LEVELS: tuple[tuple[str, str, str, str], ...] = (
     ("low", "low", "强制思考强度 LOW", "LOW"),
     ("medium", "medium", "强制思考强度 MEDIUM", "MEDIUM"),
     ("high", "high", "强制思考强度 HIGH", "HIGH"),
-    ("extra-high", "extra high", "强制思考强度 EXTRA_HIGH", "EXTRA_HIGH"),
+    ("xhigh", "xhigh", "强制思考强度 XHIGH", "XHIGH"),
 )
 
 # 支持手写或客户端传入的思考强度后缀映射（优先匹配更长后缀）
 MODEL_THINKING_SUFFIXES: dict[str, str] = {
-    "-extra-high": "EXTRA_HIGH",
-    "-extra high": "EXTRA_HIGH",
-    "-extra_high": "EXTRA_HIGH",
-    "-xhigh": "EXTRA_HIGH",
+    "-extra-high": "XHIGH",
+    "-extra high": "XHIGH",
+    "-extra_high": "XHIGH",
+    "-xhigh": "XHIGH",
     "-high": "HIGH",
     "-medium": "MEDIUM",
     "-low": "LOW",
@@ -845,8 +845,8 @@ def is_chat_model(model_id: str) -> bool:
 
 def _normalize_thinking_key(value: str) -> str:
     cleaned = str(value or "").strip().lower().replace("_", "-").replace(" ", "-")
-    if cleaned in ("xhigh", "extrahigh"):
-        return "extra-high"
+    if cleaned in ("xhigh", "extra-high", "extrahigh"):
+        return "xhigh"
     return cleaned
 
 

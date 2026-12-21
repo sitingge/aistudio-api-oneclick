@@ -50,7 +50,16 @@ async def generate_content(
     )
     from aistudio_api.infrastructure.utils import activity_log
 
-    activity_log.set_protocol("gemini")
+    activity_log.set_request_context(
+        protocol="gemini",
+        path=request.url.path,
+        method=request.method,
+        client_ip=getattr(request.state, "activity_client_ip", None)
+        or activity_log.extract_client_ip(request),
+        api_key_label=getattr(request.state, "api_key_label", None),
+        requested_model=model_path,
+        received_at=getattr(request.state, "activity_received_at", None),
+    )
     enforce_api_key_policy(request, model_path)
     replay_cfg = get_configured_cache_replay_settings()
     if replay_cfg["enabled"]:
@@ -94,7 +103,16 @@ async def stream_generate_content(
     )
     from aistudio_api.infrastructure.utils import activity_log
 
-    activity_log.set_protocol("gemini")
+    activity_log.set_request_context(
+        protocol="gemini",
+        path=request.url.path,
+        method=request.method,
+        client_ip=getattr(request.state, "activity_client_ip", None)
+        or activity_log.extract_client_ip(request),
+        api_key_label=getattr(request.state, "api_key_label", None),
+        requested_model=model_path,
+        received_at=getattr(request.state, "activity_received_at", None),
+    )
     enforce_api_key_policy(request, model_path)
     replay_cfg = get_configured_cache_replay_settings()
     if replay_cfg["enabled"]:

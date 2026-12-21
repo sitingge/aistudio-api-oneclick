@@ -42,7 +42,9 @@ class ThinkingLevel(IntEnum):
     MEDIUM = 2
     HIGH = 3
     MINIMAL = 4
-    EXTRA_HIGH = 5
+    XHIGH = 6
+    # 兼容旧别名（上游 GenerateContent 实际以 6=XHIGH 生效，5=EXTRA_HIGH 已被废弃）
+    EXTRA_HIGH = 6
 
 
 class MediaResolution(IntEnum):

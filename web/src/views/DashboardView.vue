@@ -68,7 +68,7 @@ const THINKING_OPTIONS = [
   { key: 'low', label: 'low' },
   { key: 'medium', label: 'medium' },
   { key: 'high', label: 'high' },
-  { key: 'extra-high', label: 'extra high' },
+  { key: 'xhigh', label: 'xhigh' },
 ] as const
 
 const detailModel = ref<ModelQuotaCard | null>(null)
@@ -183,6 +183,9 @@ function isThinkingPullEnabled(card: ModelQuotaCard, variant: string, level: str
   const lower = card.id.toLowerCase()
   const perVar = modelCatalog.value.enabled_thinking_variants[lower] || {}
   const list = perVar[variant] || []
+  if (level === 'xhigh') {
+    return list.includes('xhigh') || list.includes('extra-high')
+  }
   return list.includes(level)
 }
 
@@ -309,6 +312,22 @@ async function toggleImageVariantPull(card: ModelQuotaCard, channel: string, spe
   const perVar: Record<string, string[]> = { ...(nextRoot[key] || {}) }
   const current = new Set(perVar[channel] || [])
   const enabling = !current.has(spec)
+  if (enabling) {
+    if (!isCategoryEnabled(card.category)) {
+      toast.warning(
+        `顶部「${card.category_label || card.category || '该分类'}」总开关已关闭，请先开启分类总开关再开启 ${card.id}-${channel}-${spec}`,
+      )
+      return
+    }
+    if (!isModelPullEnabled(card)) {
+      toast.warning(`「${card.id}」模型拉取开关已关闭，请先开启该模型再开启 ${card.id}-${channel}-${spec}`)
+      return
+    }
+    if (!isVariantPullEnabled(card, channel)) {
+      toast.warning(`「${card.id}-${channel}」渠道开关已关闭，请先开启该渠道再开启 ${card.id}-${channel}-${spec}`)
+      return
+    }
+  }
   if (enabling) current.add(spec)
   else current.delete(spec)
   if (current.size > 0) perVar[channel] = Array.from(current)
@@ -349,6 +368,12 @@ async function toggleCategoryPull(cat: ModelCategoryInfo) {
 }
 
 async function toggleModelPull(card: ModelQuotaCard) {
+  if (!isCategoryEnabled(card.category)) {
+    toast.warning(
+      `顶部「${card.category_label || card.category || '该分类'}」分类总开关已关闭，请先开启分类总开关再控制 ${card.id} 的客户端拉取`,
+    )
+    return
+  }
   const key = card.id.toLowerCase()
   const set = new Set(modelCatalog.value.disabled_models)
   const enabling = set.has(key)
@@ -365,6 +390,18 @@ async function toggleVariantPull(card: ModelQuotaCard, variant: string) {
   const nextMap: Record<string, string[]> = { ...modelCatalog.value.disabled_variants }
   const current = new Set(nextMap[key] || [])
   const enabling = current.has(variant)
+  if (enabling) {
+    if (!isCategoryEnabled(card.category)) {
+      toast.warning(
+        `顶部「${card.category_label || card.category || '该分类'}」分类总开关已关闭，请先开启分类总开关再开启 ${card.id}-${variant}`,
+      )
+      return
+    }
+    if (!isModelPullEnabled(card)) {
+      toast.warning(`「${card.id}」模型拉取开关已关闭，请先开启该模型再开启 ${card.id}-${variant}`)
+      return
+    }
+  }
   if (enabling) current.delete(variant)
   else current.add(variant)
   if (current.size > 0) nextMap[key] = Array.from(current)
@@ -382,9 +419,34 @@ async function toggleThinkingPull(card: ModelQuotaCard, variant: string, level: 
   }
   const perVar: Record<string, string[]> = { ...(nextRoot[key] || {}) }
   const current = new Set(perVar[variant] || [])
-  const enabling = !current.has(level)
-  if (enabling) current.add(level)
-  else current.delete(level)
+  const hasLevel =
+    level === 'xhigh'
+      ? current.has('xhigh') || current.has('extra-high')
+      : current.has(level)
+  const enabling = !hasLevel
+  if (enabling) {
+    if (!isCategoryEnabled(card.category)) {
+      toast.warning(
+        `顶部「${card.category_label || card.category || '该分类'}」分类总开关已关闭，请先开启分类总开关再开启 ${card.id}-${variant}-${level}`,
+      )
+      return
+    }
+    if (!isModelPullEnabled(card)) {
+      toast.warning(`「${card.id}」模型拉取开关已关闭，请先开启该模型再开启 ${card.id}-${variant}-${level}`)
+      return
+    }
+    if (!isVariantPullEnabled(card, variant)) {
+      toast.warning(`「${card.id}-${variant}」渠道开关已关闭，请先开启该渠道再开启 ${card.id}-${variant}-${level}`)
+      return
+    }
+  }
+  if (enabling) {
+    if (level === 'xhigh') current.delete('extra-high')
+    current.add(level)
+  } else {
+    current.delete(level)
+    if (level === 'xhigh') current.delete('extra-high')
+  }
   if (current.size > 0) perVar[variant] = Array.from(current)
   else delete perVar[variant]
   if (Object.keys(perVar).length > 0) nextRoot[key] = perVar
@@ -637,7 +699,7 @@ usePolling(loadData, 15000)
         <div class="space-y-1 leading-relaxed">
           <div>
             <b class="text-slate-900 dark:text-white">客户端拉取开关说明：</b>
-            你可以按<b>分类</b>、<b>单个模型</b>、或点开卡片底部的<b>流式 / 假流式（非流）/ 抗截断</b>独立控制客户端自动拉取是否显示；其中 <b>low / medium / high / extra high</b> 强制思考强度变体默认关闭。
+            你可以按<b>分类</b>、<b>单个模型</b>、或点开卡片底部的<b>流式 / 假流式（非流）/ 抗截断</b>独立控制客户端自动拉取是否显示；其中 <b>low / medium / high / xhigh</b> 强制思考强度变体默认关闭。
           </div>
           <div class="text-slate-600 dark:text-slate-300">
             关闭后<b>只是客户端拉取模型列表里看不到</b>，在客户端手写模型名或变体名（如 <code class="rounded border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-1.5 py-0.5 font-mono text-[11px] text-slate-900 dark:text-indigo-300">gemini-3.8-flash-流式-low</code>、<code class="rounded border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-1.5 py-0.5 font-mono text-[11px] text-slate-900 dark:text-indigo-300">gemini-3.8-flash-非流式-high</code>）<b>依旧可以正常调用</b>。
@@ -829,7 +891,7 @@ usePolling(loadData, 15000)
               :class="isModelPullEnabled(card) && isCategoryEnabled(card.category)
                 ? 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-500/40 dark:bg-emerald-950/60 dark:text-emerald-300'
                 : 'border-slate-300 bg-slate-100 text-slate-600 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-300'"
-              :title="!isCategoryEnabled(card.category) ? '所在分类已关闭拉取（仍可手写调用）' : (isModelPullEnabled(card) ? '点击关闭客户端拉取（仍可手写调用）' : '点击开启客户端拉取')"
+              :title="!isCategoryEnabled(card.category) ? '顶部分类总开关已关闭，请先开启分类总开关（仍可手写调用）' : (isModelPullEnabled(card) ? '点击关闭客户端拉取（仍可手写调用）' : '点击开启客户端拉取')"
               @click="toggleModelPull(card)"
             >
               <span
@@ -882,7 +944,7 @@ usePolling(loadData, 15000)
           </div>
         </div>
 
-        <!-- 底部变体快捷复制 & 展开控制（流式/假流式/抗截断 + low/medium/high/extra high） -->
+        <!-- 底部变体快捷复制 & 展开控制（流式/假流式/抗截断 + low/medium/high/xhigh） -->
         <div class="pt-2 border-t border-slate-100 space-y-2">
           <div class="flex items-center justify-between gap-1.5">
             <div class="flex flex-wrap items-center gap-1">

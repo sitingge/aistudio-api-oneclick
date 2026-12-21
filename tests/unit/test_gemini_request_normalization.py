@@ -971,7 +971,7 @@ def test_openai_compat_extracts_all_thinking_strength_formats():
 
     cases = [
         ({"reasoning_effort": "low"}, "gemini-4-hydrogen", [1, None, None, 1]),
-        ({"reasoning_effort": "xhigh"}, "gemini-4-hydrogen", [1, None, None, 3]),
+        ({"reasoning_effort": "xhigh"}, "gemini-4-hydrogen", [1, None, None, 6]),
         ({"reasoning": {"effort": "medium"}}, "gemini-4-hydrogen", [1, None, None, 2]),
         ({"reasoning": {"max_tokens": 4096}}, "gemini-3.8-flash", [1, 4096]),
         (

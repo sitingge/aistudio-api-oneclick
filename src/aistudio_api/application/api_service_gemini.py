@@ -315,6 +315,7 @@ async def generate_complete(
         protocol=activity_log.current_protocol(),
         thinking=_describe_thinking_level(req, flags=flags),
         stream=False,
+        message_count=len(req.contents),
         account_id=acc.get("account_id"),
         account_email=acc.get("account_email"),
         auth_user=acc.get("auth_user"),
@@ -323,6 +324,12 @@ async def generate_complete(
     try:
         resp = await _generate_inner(model_path, req, client, flags)
         usage = getattr(resp, "usageMetadata", None)
+        end_acc = current_attempt_account() or acc
+        finish_reason = (
+            getattr(resp.candidates[0], "finishReason", None)
+            if getattr(resp, "candidates", None)
+            else None
+        )
         activity_finished = True
         activity_log.finish(
             entry_id,
@@ -330,20 +337,27 @@ async def generate_complete(
             http_status=200,
             prompt_tokens=getattr(usage, "promptTokenCount", 0) if usage else 0,
             completion_tokens=getattr(usage, "candidatesTokenCount", 0) if usage else 0,
+            reasoning_tokens=getattr(usage, "thoughtsTokenCount", 0) if usage else 0,
             total_tokens=getattr(usage, "totalTokenCount", 0) if usage else 0,
             model=getattr(resp, "modelVersion", None) or model_path,
-            account_id=acc.get("account_id"),
-            account_email=acc.get("account_email"),
-            auth_user=acc.get("auth_user"),
+            finish_reason=finish_reason,
+            account_id=end_acc.get("account_id"),
+            account_email=end_acc.get("account_email"),
+            auth_user=end_acc.get("auth_user"),
         )
         return resp
     except Exception as exc:
+        end_acc = current_attempt_account() or acc
         activity_finished = True
         activity_log.finish(
             entry_id,
             status="error",
             error=f"{type(exc).__name__}: {exc}",
-            http_status=getattr(exc, "status", None),
+            http_status=getattr(exc, "status", None)
+            or getattr(exc, "status_code", None),
+            account_id=end_acc.get("account_id"),
+            account_email=end_acc.get("account_email"),
+            auth_user=end_acc.get("auth_user"),
         )
         raise
     finally:
@@ -757,7 +771,8 @@ _WIRE_LEVEL_NAMES: dict[int, str] = {
     2: "medium",
     3: "high",
     4: "minimal",
-    5: "extra_high",
+    5: "xhigh",
+    6: "xhigh",
 }
 
 
@@ -807,7 +822,7 @@ def _describe_thinking_level(
             if norm in ("off", "disable", "disabled", "0"):
                 return "none"
             if norm in ("xhigh", "extra_high"):
-                return "extra_high"
+                return "xhigh"
             if norm in ("low", "medium", "high", "minimal", "auto"):
                 return norm
         raw_budget = tc.get(
@@ -843,7 +858,7 @@ def _describe_thinking_level(
         if norm_eff in ("off", "disable", "disabled", "0"):
             return "none"
         if norm_eff in ("xhigh", "extra_high"):
-            return "extra_high"
+            return "xhigh"
         if norm_eff in ("low", "medium", "high", "minimal", "auto"):
             return norm_eff
 
@@ -1270,11 +1285,13 @@ async def handle_attempt_exception(
 def _downgrade_extra_high_if_unsupported(
     req: GeminiGenerateContentRequest, exc: Exception
 ) -> GeminiGenerateContentRequest | None:
-    """若上游拒绝 EXTRA_HIGH 思考档位，则自动降级到 HIGH 重试一次。"""
+    """若上游拒绝 XHIGH / EXTRA_HIGH 思考档位，则自动降级到 HIGH 重试一次。"""
     if not isinstance(exc, RequestError):
         return None
     msg = str(exc).lower()
-    if "extra_high" not in msg or "not supported" not in msg:
+    if ("xhigh" not in msg and "extra_high" not in msg) or (
+        "not supported" not in msg and "unsupported" not in msg
+    ):
         return None
     gen_cfg = getattr(req, "generationConfig", None)
     if gen_cfg is None:
@@ -1284,7 +1301,7 @@ def _downgrade_extra_high_if_unsupported(
         lvl = str(
             tc.get("thinkingLevel") or tc.get("thinking_level") or tc.get("level") or ""
         ).strip().upper()
-        if lvl in ("EXTRA_HIGH", "EXTRA HIGH", "EXTRA-HIGH", "5"):
+        if lvl in ("XHIGH", "EXTRA_HIGH", "EXTRA HIGH", "EXTRA-HIGH", "5", "6"):
             next_tc = dict(tc)
             next_tc["thinkingLevel"] = "HIGH"
             next_tc.pop("thinking_level", None)
@@ -1292,7 +1309,7 @@ def _downgrade_extra_high_if_unsupported(
             next_cfg = gen_cfg.model_copy(update={"thinkingConfig": next_tc})
             return req.model_copy(update={"generationConfig": next_cfg})
     eff = str(getattr(gen_cfg, "reasoningEffort", None) or getattr(req, "reasoningEffort", None) or "").strip().upper()
-    if eff in ("EXTRA_HIGH", "EXTRA HIGH", "EXTRA-HIGH"):
+    if eff in ("XHIGH", "EXTRA_HIGH", "EXTRA HIGH", "EXTRA-HIGH"):
         next_cfg = gen_cfg.model_copy(update={"reasoningEffort": "HIGH"})
         return req.model_copy(update={"generationConfig": next_cfg, "reasoningEffort": "HIGH"})
     return None
@@ -1323,6 +1340,9 @@ async def _do_generate_content(
     client: AIStudioClient,
 ) -> GeminiGenerateContentResponse:
     from aistudio_api.infrastructure.utils import activity_log
+    from aistudio_api.infrastructure.utils.attempt_context import (
+        current_attempt_account,
+    )
 
     last_error: Exception | None = None
     auth_manager = Auth403RetryManager()
@@ -1401,9 +1421,24 @@ async def _do_generate_content(
             )
             request_ctx = prepared.ctx or effective_ctx
             auth_manager.current_prepared = prepared
+            _acc_meta, _acc_id = _request_account(request_ctx)
+            _curr_acc = current_attempt_account() or {}
+            activity_log.mark_account(
+                account_id=_acc_id or _curr_acc.get("account_id"),
+                account_email=getattr(_acc_meta, "email", None)
+                or _curr_acc.get("account_email"),
+                auth_user=getattr(_acc_meta, "auth_user", None)
+                or _curr_acc.get("auth_user"),
+                attempt=attempt + 1,
+            )
+            activity_log.mark_upstream_start(
+                model=normalized.model,
+                attempt=attempt + 1,
+            )
             output = await client.generate_content(
                 model=normalized.model, prepared=prepared
             )
+            activity_log.mark_first_token(detail="上游返回完整响应")
             auth_manager.current_prepared = None
 
             final_fr = to_gemini_finish_reason(
@@ -1469,7 +1504,7 @@ async def _do_generate_content(
             downgraded = _downgrade_extra_high_if_unsupported(req, exc)
             if downgraded is not None:
                 logger.info(
-                    "模型 %s 上游暂不支持 EXTRA_HIGH 思考档位，已自动降级到 HIGH 重试",
+                    "模型 %s 上游暂不支持 XHIGH 思考档位，已自动降级到 HIGH 重试",
                     model_path,
                 )
                 req = downgraded
@@ -1807,6 +1842,11 @@ def _build_gemini_fake_stream(
         split_text_for_stream,
     )
 
+    from aistudio_api.infrastructure.utils import activity_log as _act_log_mod
+
+    _fake_req_meta = _act_log_mod.current_request_context()
+    _fake_protocol_snap = _act_log_mod.current_protocol()
+
     async def stream_fake():
         from aistudio_api.infrastructure.utils import activity_log
         from aistudio_api.infrastructure.utils.attempt_context import (
@@ -1825,9 +1865,15 @@ def _build_gemini_fake_stream(
                 )
                 else "假流式"
             ),
-            protocol=activity_log.current_protocol(),
+            protocol=_fake_req_meta.get("protocol") or _fake_protocol_snap,
             thinking=_describe_thinking_level(req, flags=flags),
             stream=True,
+            message_count=len(req.contents),
+            requested_model=_fake_req_meta.get("requested_model"),
+            path=_fake_req_meta.get("path"),
+            client_ip=_fake_req_meta.get("client_ip"),
+            api_key_label=_fake_req_meta.get("api_key_label"),
+            received_at=_fake_req_meta.get("received_at"),
             account_id=_fake_acc.get("account_id"),
             account_email=_fake_acc.get("account_email"),
             auth_user=_fake_acc.get("auth_user"),
@@ -1957,6 +2003,10 @@ def _build_gemini_fake_stream(
                 final_payload["modelVersion"] = target_model
             if response_id:
                 final_payload["responseId"] = response_id
+            end_fake_acc = current_attempt_account() or _fake_acc
+            fake_finish_reason = (
+                resp.candidates[0].finishReason if resp.candidates else "STOP"
+            )
             activity_finished = True
             activity_log.finish(
                 _fake_id,
@@ -1968,26 +2018,35 @@ def _build_gemini_fake_stream(
                 completion_tokens=resp.usageMetadata.candidatesTokenCount
                 if resp.usageMetadata
                 else 0,
+                reasoning_tokens=getattr(resp.usageMetadata, "thoughtsTokenCount", 0)
+                if resp.usageMetadata
+                else 0,
                 total_tokens=resp.usageMetadata.totalTokenCount
                 if resp.usageMetadata
                 else 0,
                 model=target_model,
-                account_id=_fake_acc.get("account_id"),
-                account_email=_fake_acc.get("account_email"),
-                auth_user=_fake_acc.get("auth_user"),
+                finish_reason=fake_finish_reason,
+                account_id=end_fake_acc.get("account_id"),
+                account_email=end_fake_acc.get("account_email"),
+                auth_user=end_fake_acc.get("auth_user"),
             )
             yield "data: " + json.dumps(final_payload, ensure_ascii=False) + "\n\n"
         except Exception as exc:
             from aistudio_api.infrastructure.utils.error_log import record_error
 
             logger.warning("假流式(Gemini)生成失败: %s", exc)
+            end_fake_acc = current_attempt_account() or _fake_acc
             activity_finished = True
             activity_log.finish(
                 _fake_id,
                 status="error",
-                http_status=getattr(exc, "status", None),
+                http_status=getattr(exc, "status", None)
+                or getattr(exc, "status_code", None),
                 error=f"{type(exc).__name__}: {exc}",
                 model=model_path,
+                account_id=end_fake_acc.get("account_id"),
+                account_email=end_fake_acc.get("account_email"),
+                auth_user=end_fake_acc.get("auth_user"),
             )
             record_error(path=f"/v1beta/models/{model_path}:streamGenerateContent", method="POST", status=502, message=str(exc), code="fake_stream_error", model=model_path, exc=exc, source="gemini_fake_stream")
             yield format_sse_error(exc)
@@ -2017,6 +2076,11 @@ def _build_gemini_streaming_response(
     model_path: str,
     flags: EnhancementFlags | None = None,
 ) -> StreamingResponse:
+    from aistudio_api.infrastructure.utils import activity_log as _act_log_mod
+
+    _stream_req_meta = _act_log_mod.current_request_context()
+    _stream_protocol_snap = _act_log_mod.current_protocol()
+
     async def stream_with_retries():
         from aistudio_api.infrastructure.utils import activity_log
         from aistudio_api.infrastructure.utils.attempt_context import (
@@ -2029,9 +2093,15 @@ def _build_gemini_streaming_response(
         _act_id = activity_log.begin(
             model=model_path,
             mode=_act_mode,
-            protocol=activity_log.current_protocol(),
+            protocol=_stream_req_meta.get("protocol") or _stream_protocol_snap,
             thinking=_describe_thinking_level(req, flags=flags),
             stream=True,
+            message_count=len(req.contents),
+            requested_model=_stream_req_meta.get("requested_model"),
+            path=_stream_req_meta.get("path"),
+            client_ip=_stream_req_meta.get("client_ip"),
+            api_key_label=_stream_req_meta.get("api_key_label"),
+            received_at=_stream_req_meta.get("received_at"),
             account_id=_act_acc.get("account_id"),
             account_email=_act_acc.get("account_email"),
             auth_user=_act_acc.get("auth_user"),
@@ -2128,6 +2198,22 @@ def _build_gemini_streaming_response(
                     )
                     request_ctx = prepared.ctx or effective_ctx
                     auth_manager.current_prepared = prepared
+                    _acc_meta, _acc_id = _request_account(request_ctx)
+                    _curr_acc = current_attempt_account() or {}
+                    activity_log.mark_account(
+                        _act_id,
+                        account_id=_acc_id or _curr_acc.get("account_id"),
+                        account_email=getattr(_acc_meta, "email", None)
+                        or _curr_acc.get("account_email"),
+                        auth_user=getattr(_acc_meta, "auth_user", None)
+                        or _curr_acc.get("auth_user"),
+                        attempt=stream_attempt + 1,
+                    )
+                    activity_log.mark_upstream_start(
+                        _act_id,
+                        model=normalized.model,
+                        attempt=stream_attempt + 1,
+                    )
                     async with aclosing(
                         client.stream_generate_content(
                             model=normalized.model, prepared=prepared
@@ -2174,6 +2260,14 @@ def _build_gemini_streaming_response(
                                         ttft_ms = (
                                             time.perf_counter() - stream_start_time
                                         ) * 1000
+                                        activity_log.mark_first_token(
+                                            _act_id,
+                                            detail=(
+                                                "思考首包"
+                                                if event_type == "thinking"
+                                                else "正文首包"
+                                            ),
+                                        )
                                         logger.info(
                                             "流式首包到达: model=%s, ttft=%.1fms",
                                             normalized.model,
@@ -2202,7 +2296,7 @@ def _build_gemini_streaming_response(
                     downgraded = _downgrade_extra_high_if_unsupported(active_req, exc)
                     if downgraded is not None and not has_yielded_data:
                         logger.info(
-                            "流式请求模型 %s 上游暂不支持 EXTRA_HIGH 思考档位，已自动降级到 HIGH 重试",
+                            "流式请求模型 %s 上游暂不支持 XHIGH 思考档位，已自动降级到 HIGH 重试",
                             model_path,
                         )
                         active_req = downgraded
@@ -2377,6 +2471,18 @@ def _build_gemini_streaming_response(
                 pt,
                 ct,
             )
+            end_acc_meta, end_acc_id = _request_account(request_ctx)
+            end_ctx = current_attempt_account() or _act_acc
+            _comp_details = (
+                final_usage.get("completion_tokens_details")
+                if isinstance(final_usage, dict)
+                else None
+            )
+            _reasoning_tok = (
+                int(str(_comp_details.get("reasoning_tokens") or 0))
+                if isinstance(_comp_details, dict)
+                else 0
+            )
             activity_finished = True
             activity_log.finish(
                 _act_id,
@@ -2388,13 +2494,17 @@ def _build_gemini_streaming_response(
                 completion_tokens=int(str(final_usage.get("completion_tokens") or 0))
                 if final_usage
                 else 0,
+                reasoning_tokens=_reasoning_tok,
                 total_tokens=int(str(final_usage.get("total_tokens") or 0))
                 if final_usage
                 else 0,
                 model=target_model,
-                account_id=_act_acc.get("account_id"),
-                account_email=_act_acc.get("account_email"),
-                auth_user=_act_acc.get("auth_user"),
+                finish_reason=final_finish_reason,
+                account_id=end_acc_id or end_ctx.get("account_id"),
+                account_email=getattr(end_acc_meta, "email", None)
+                or end_ctx.get("account_email"),
+                auth_user=getattr(end_acc_meta, "auth_user", None)
+                or end_ctx.get("auth_user"),
             )
             yield format_sse_usage(
                 final_usage,
@@ -2406,13 +2516,21 @@ def _build_gemini_streaming_response(
             from aistudio_api.infrastructure.utils.error_log import record_error
 
             logger.warning("流式生成异常: model=%s, error=%s", model_path, exc)
+            end_acc_meta, end_acc_id = _request_account(request_ctx)
+            end_ctx = current_attempt_account() or _act_acc
             activity_finished = True
             activity_log.finish(
                 _act_id,
                 status="error",
-                http_status=getattr(exc, "status", None),
+                http_status=getattr(exc, "status", None)
+                or getattr(exc, "status_code", None),
                 error=f"{type(exc).__name__}: {exc}",
-                model=model_path,
+                model=normalized.model if normalized else model_path,
+                account_id=end_acc_id or end_ctx.get("account_id"),
+                account_email=getattr(end_acc_meta, "email", None)
+                or end_ctx.get("account_email"),
+                auth_user=getattr(end_acc_meta, "auth_user", None)
+                or end_ctx.get("auth_user"),
             )
             record_error(path=f"/v1beta/models/{model_path}:streamGenerateContent", method="POST", status=502, message=str(exc), code="stream_error", model=model_path, exc=exc, source="gemini_stream")
             yield format_sse_error(exc)

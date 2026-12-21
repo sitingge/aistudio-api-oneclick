@@ -273,31 +273,71 @@ export interface CookieKeepalive {
   rows: CookieKeepaliveRow[]
 }
 
+export interface ActivityTimelineEvent {
+  ts: number
+  time: string
+  offset_ms: number
+  stage: string
+  detail: string
+}
+
 export interface ActivityEntry {
   id: string
+  ts?: number
+  received_at?: number
   time: string
+  received_time?: string
+  received_full_time?: string
   protocol: string
+  method?: string | null
+  path?: string | null
+  client_ip?: string | null
+  api_key_label?: string | null
+  requested_model?: string | null
   model: string | null
   mode: string
   thinking?: string | null
   stream: boolean
+  message_count?: number | null
+  attempts?: number
   status: 'active' | 'ok' | 'error' | 'aborted'
   http_status: number | null
+  finish_reason?: string | null
   prompt_tokens: number
   completion_tokens: number
+  reasoning_tokens?: number
   total_tokens: number
+  upstream_started_at?: number | null
+  upstream_started_time?: string | null
+  first_token_at?: number | null
+  first_token_time?: string | null
+  finished_at?: number | null
+  finished_time?: string | null
+  finished_full_time?: string | null
+  prepare_ms?: number | null
+  ttft_ms?: number | null
+  generation_ms?: number | null
   duration_ms: number | null
+  elapsed_ms?: number | null
+  tokens_per_sec?: number | null
   error: string | null
   account_id: string | null
   account_email: string | null
   auth_user: string | null
+  events?: ActivityTimelineEvent[]
 }
 
 export interface ActivitySnapshot {
   active: number
   capacity: number
   items: ActivityEntry[]
-  totals: { ok: number; error: number; avg_ms: number }
+  totals: {
+    ok: number
+    error: number
+    aborted?: number
+    avg_ms: number
+    avg_ttft_ms?: number
+  }
 }
 
 export interface LiveModel {

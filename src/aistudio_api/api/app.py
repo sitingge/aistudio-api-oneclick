@@ -634,9 +634,22 @@ async def validation_exception_handler(
 @app.middleware("http")
 async def logging_and_dump_middleware(request, call_next):
     """统一请求生命周期日志与请求转储 (DEBUG) 中间件。"""
+    from aistudio_api.infrastructure.utils import activity_log
 
+    received_at = time.time()
     start_time = time.perf_counter()
     path = request.url.path
+    client_ip = activity_log.extract_client_ip(request)
+    request.state.activity_received_at = received_at
+    request.state.activity_path = path
+    request.state.activity_client_ip = client_ip
+    activity_log.set_request_context(
+        received_at=received_at,
+        path=path,
+        method=request.method,
+        client_ip=client_ip,
+        reset=True,
+    )
 
     is_static = path.startswith(("/static", "/assets")) or path in ("/favicon.ico",)
     dump_excluded = _is_dump_excluded_path(path)

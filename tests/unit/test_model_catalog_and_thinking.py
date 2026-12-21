@@ -87,10 +87,15 @@ def test_forced_thinking_and_non_stream_suffixes_parse_and_override() -> None:
     assert f_high.fake_stream is True
     assert f_high.forced_thinking_level == "HIGH"
 
-    f_xhigh = resolve_flags(model_id="gemini-4-neon-流式-extra high")
+    f_xhigh = resolve_flags(model_id="gemini-4-neon-流式-xhigh")
     assert f_xhigh.model_hint == "gemini-4-neon"
     assert f_xhigh.force_stream is True
-    assert f_xhigh.forced_thinking_level == "EXTRA_HIGH"
+    assert f_xhigh.forced_thinking_level == "XHIGH"
+
+    f_legacy_xhigh = resolve_flags(model_id="gemini-4-neon-流式-extra high")
+    assert f_legacy_xhigh.model_hint == "gemini-4-neon"
+    assert f_legacy_xhigh.force_stream is True
+    assert f_legacy_xhigh.forced_thinking_level == "XHIGH"
 
     # 强制思考强度必须覆盖客户端原传的 reasoning_effort
     gemini_req = openai_request_to_gemini(
@@ -137,24 +142,24 @@ async def test_extra_high_downgrades_to_high_when_upstream_rejects(
         if call_count == 1:
             raise RequestError(
                 400,
-                "HTTP 400: Thinking level EXTRA_HIGH is not supported for this model. Please retry with other thinking level.",
+                "HTTP 400: Thinking level XHIGH is not supported for this model. Please retry with other thinking level.",
             )
         return ModelOutput(candidates=[Candidate(text="ok")])
 
     mock_client.prepare_request = fake_prepare
     mock_client.generate_content = fake_generate_content
 
-    flags = resolve_flags(model_id="gemini-4-neon-流式-extra-high")
+    flags = resolve_flags(model_id="gemini-4-neon-流式-xhigh")
     req = openai_request_to_gemini(
         {
-            "model": "gemini-4-neon-流式-extra-high",
+            "model": "gemini-4-neon-流式-xhigh",
             "messages": [{"role": "user", "content": "hi"}],
         },
         "gemini-4-neon",
     )
     resp = await gemini.generate_complete("gemini-4-neon", req, mock_client, flags)
     assert resp.candidates[0].content.parts[0].text == "ok"
-    assert seen_levels == [[1, None, None, 5], [1, None, None, 3]]
+    assert seen_levels == [[1, None, None, 6], [1, None, None, 3]]
 
 
 @pytest.mark.asyncio

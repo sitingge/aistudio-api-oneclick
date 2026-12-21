@@ -773,6 +773,16 @@ async def chat_completions(
         return _error_response(400, "请求体必须是 JSON 对象", request=request)
 
     requested_model = str(payload.get("model") or DEFAULT_TEXT_MODEL)
+    activity_log.set_request_context(
+        protocol="openai",
+        path=request.url.path,
+        method=request.method,
+        client_ip=getattr(request.state, "activity_client_ip", None)
+        or activity_log.extract_client_ip(request),
+        api_key_label=getattr(request.state, "api_key_label", None),
+        requested_model=requested_model,
+        received_at=getattr(request.state, "activity_received_at", None),
+    )
     flags = resolve_flags(model_id=requested_model, payload=payload)
     stream = bool(payload.get("stream"))
     include_usage = _wants_usage(payload)
@@ -1683,6 +1693,16 @@ async def openai_responses(
         return _error_response(400, "请求体必须是 JSON 对象", request=request)
 
     requested_model = str(payload.get("model") or DEFAULT_TEXT_MODEL)
+    activity_log.set_request_context(
+        protocol="openai",
+        path=request.url.path,
+        method=request.method,
+        client_ip=getattr(request.state, "activity_client_ip", None)
+        or activity_log.extract_client_ip(request),
+        api_key_label=getattr(request.state, "api_key_label", None),
+        requested_model=requested_model,
+        received_at=getattr(request.state, "activity_received_at", None),
+    )
     flags = resolve_flags(model_id=requested_model, payload=payload)
     stream = bool(payload.get("stream"))
     instructions = (
@@ -1767,6 +1787,8 @@ async def legacy_completions(
     client: AIStudioClient = Depends(get_client),
 ):
     """OpenAI legacy /v1/completions：prompt 直接包装成单轮对话。"""
+    from aistudio_api.infrastructure.utils import activity_log
+
     try:
         payload: Any = await request.json()
     except Exception:
@@ -1781,6 +1803,16 @@ async def legacy_completions(
         return _error_response(400, "prompt 不能为空", request=request)
 
     requested_model = str(payload.get("model") or DEFAULT_TEXT_MODEL)
+    activity_log.set_request_context(
+        protocol="openai",
+        path=request.url.path,
+        method=request.method,
+        client_ip=getattr(request.state, "activity_client_ip", None)
+        or activity_log.extract_client_ip(request),
+        api_key_label=getattr(request.state, "api_key_label", None),
+        requested_model=requested_model,
+        received_at=getattr(request.state, "activity_received_at", None),
+    )
     flags = resolve_flags(model_id=requested_model, payload=payload)
     model_id = resolve_model_id(flags.model_hint or requested_model)
     chat_payload: dict[str, Any] = {

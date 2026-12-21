@@ -383,9 +383,15 @@ def _normalize_openai_effort(raw: Any) -> str | None:
     if raw is None or isinstance(raw, bool):
         return None
     if isinstance(raw, int):
-        return {0: "none", 1: "low", 2: "medium", 3: "high", 4: "minimal"}.get(
-            raw, str(raw)
-        )
+        return {
+            0: "none",
+            1: "low",
+            2: "medium",
+            3: "high",
+            4: "minimal",
+            5: "xhigh",
+            6: "xhigh",
+        }.get(raw, str(raw))
     if not isinstance(raw, str):
         return None
     label = raw.strip().lower()
@@ -393,8 +399,8 @@ def _normalize_openai_effort(raw: Any) -> str | None:
         return None
     if label == "none":
         return "low"
-    if label in ("xhigh", "max", "very_high", "very-high"):
-        return "high"
+    if label in ("xhigh", "extra_high", "extra-high", "extra high", "max", "very_high", "very-high"):
+        return "xhigh"
     return label
 
 

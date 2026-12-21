@@ -83,12 +83,89 @@ def test_thinking_recorded_and_updated():
     entry_id = activity_log.begin(model="models/gemini-4-argon", thinking="auto")
     assert activity_log.snapshot()["items"][0]["thinking"] == "auto"
 
-    activity_log.update_current_thinking("extra_high")
-    assert activity_log.snapshot()["items"][0]["thinking"] == "extra_high"
+    activity_log.update_current_thinking("xhigh")
+    assert activity_log.snapshot()["items"][0]["thinking"] == "xhigh"
 
     activity_log.update_current_thinking("high")
     activity_log.finish(entry_id, status="ok")
-    assert activity_log.snapshot()["items"][0]["thinking"] == "high"
+    row = activity_log.snapshot()["items"][0]
+    assert row["thinking"] == "high"
+    assert any(ev["stage"] == "思考档位调整" for ev in row["events"])
+
+
+def test_detailed_timing_and_request_context_recorded():
+    tok = activity_log.set_request_context(
+        received_at=time.time() - 0.05,
+        path="/v1/chat/completions",
+        method="POST",
+        client_ip="127.0.0.1",
+        api_key_label=activity_log.mask_api_key("sk-aistudio-1234567890abcdef", note="测试卡"),
+        requested_model="gemini-4-hydrogen-流式-xhigh",
+        protocol="openai",
+        reset=True,
+    )
+    try:
+        entry_id = activity_log.begin(
+            model="models/gemini-4-hydrogen",
+            mode="流式",
+            stream=True,
+            thinking="xhigh",
+            message_count=4,
+        )
+        activity_log.mark_account(
+            entry_id,
+            account_id="acc_42",
+            account_email="user@example.com",
+            auth_user="1",
+            attempt=1,
+        )
+        activity_log.mark_upstream_start(entry_id, model="models/gemini-4-hydrogen", attempt=1)
+        time.sleep(0.02)
+        activity_log.mark_first_token(entry_id, detail="正文首包")
+        active_snap = activity_log.snapshot(limit=5)
+        active_row = active_snap["items"][0]
+        assert active_row["status"] == "active"
+        assert active_row["elapsed_ms"] >= 50
+        assert active_row["prepare_ms"] is not None and active_row["prepare_ms"] >= 0
+        assert active_row["ttft_ms"] is not None and active_row["ttft_ms"] >= active_row["prepare_ms"]
+
+        time.sleep(0.06)
+        activity_log.finish(
+            entry_id,
+            status="ok",
+            http_status=200,
+            prompt_tokens=300,
+            completion_tokens=120,
+            reasoning_tokens=40,
+            total_tokens=420,
+            finish_reason="STOP",
+        )
+    finally:
+        activity_log.reset_request_context(tok)
+
+    snap = activity_log.snapshot(limit=5)
+    row = snap["items"][0]
+    assert row["path"] == "/v1/chat/completions"
+    assert row["client_ip"] == "127.0.0.1"
+    assert row["api_key_label"] == "测试卡"
+    assert row["requested_model"] == "gemini-4-hydrogen-流式-xhigh"
+    assert row["message_count"] == 4
+    assert row["finish_reason"] == "STOP"
+    assert row["reasoning_tokens"] == 40
+    assert row["received_time"] and "." in row["received_time"]
+    assert row["finished_time"] and "." in row["finished_time"]
+    assert row["first_token_time"] and "." in row["first_token_time"]
+    assert row["generation_ms"] is not None and row["generation_ms"] >= 40
+    assert row["duration_ms"] >= row["ttft_ms"]
+    assert row["tokens_per_sec"] is not None and row["tokens_per_sec"] > 0
+    assert snap["totals"]["avg_ttft_ms"] > 0
+    stages = [ev["stage"] for ev in row["events"]]
+    assert "收到请求" in stages
+    assert "分配账号" in stages
+    assert "发送上游请求" in stages
+    assert "首次响应" in stages
+    assert "请求完成" in stages
+    assert activity_log.mask_api_key("sk-aistudio-1234567890abcdef") == "sk-ais...cdef"
 
 
 def test_auto_retry_config_defaults_disabled_and_validates(tmp_path):

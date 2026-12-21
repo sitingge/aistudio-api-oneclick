@@ -7,6 +7,7 @@ import { usePolling } from '@/composables/usePolling.ts'
 import type { ActivityEntry, BackendLogEntry, ErrorRecord } from '@/types/pool.ts'
 import type { ProxyStatus } from '@/types/system.ts'
 import Button from '@/components/ui/Button.vue'
+import ActivityDetailPanel from '@/components/diagnostics/ActivityDetailPanel.vue'
 import {
   Activity,
   AlertTriangle,
@@ -64,8 +65,48 @@ const errorsLoading = ref(false)
 // 3. 实时调用记录
 const activity = ref<ActivityEntry[]>([])
 const activeCount = ref(0)
-const activityTotals = ref({ ok: 0, error: 0, avg_ms: 0 })
+const activityTotals = ref<{ ok: number; error: number; aborted?: number; avg_ms: number; avg_ttft_ms?: number }>({
+  ok: 0,
+  error: 0,
+  aborted: 0,
+  avg_ms: 0,
+  avg_ttft_ms: 0,
+})
 const activityLoading = ref(false)
+const activityOpen = ref<string | null>(null)
+const activitySearch = ref('')
+const activityStatusFilter = ref<'ALL' | 'active' | 'ok' | 'error'>('ALL')
+const autoRefreshActivity = ref(true)
+
+const filteredActivity = computed(() => {
+  const kw = activitySearch.value.trim().toLowerCase()
+  return activity.value.filter((item) => {
+    if (activityStatusFilter.value === 'active' && item.status !== 'active') return false
+    if (activityStatusFilter.value === 'ok' && item.status !== 'ok') return false
+    if (activityStatusFilter.value === 'error' && item.status !== 'error' && item.status !== 'aborted') {
+      return false
+    }
+    if (!kw) return true
+    const hay = [
+      item.id,
+      item.model,
+      item.requested_model,
+      item.account_email,
+      item.account_id,
+      item.path,
+      item.api_key_label,
+      item.client_ip,
+      item.error,
+      item.received_full_time,
+      item.received_time,
+      item.time,
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase()
+    return hay.includes(kw)
+  })
+})
 
 const filteredLogs = computed(() => {
   const kw = logSearch.value.trim().toLowerCase()
@@ -176,7 +217,7 @@ function thinkingBadgeOf(entry: ActivityEntry) {
   if (!raw) return { label: '-', cls: 'bg-slate-100 text-slate-500 border-slate-200' }
   const norm = raw.toLowerCase()
   if (norm === 'extra_high' || norm === 'xhigh') {
-    return { label: 'extra high', cls: 'bg-rose-50 text-rose-700 border-rose-200' }
+    return { label: 'xhigh', cls: 'bg-rose-50 text-rose-700 border-rose-200' }
   }
   if (norm === 'high') {
     return { label: 'high', cls: 'bg-brand-50 text-brand-700 border-brand-200' }
@@ -203,10 +244,30 @@ function thinkingBadgeOf(entry: ActivityEntry) {
   return { label: raw, cls: 'bg-slate-100 text-slate-600 border-slate-200' }
 }
 
-function fmtMs(ms: number | null) {
-  if (ms === null || ms === undefined) return '-'
+function fmtMs(ms: number | null | undefined) {
+  if (ms === null || ms === undefined || Number.isNaN(ms)) return '-'
   if (ms < 1000) return `${Math.round(ms)} ms`
   return `${(ms / 1000).toFixed(2)} s`
+}
+
+function displayDurationMs(entry: ActivityEntry): number | null {
+  if (entry.status === 'active') {
+    return entry.elapsed_ms ?? entry.duration_ms ?? null
+  }
+  return entry.duration_ms ?? entry.elapsed_ms ?? null
+}
+
+function toggleActivityOpen(id: string) {
+  activityOpen.value = activityOpen.value === id ? null : id
+}
+
+async function copyActivity(item: ActivityEntry) {
+  try {
+    await navigator.clipboard.writeText(JSON.stringify(item, null, 2))
+    toast.success('已复制完整调用详情')
+  } catch {
+    toast.error('复制失败')
+  }
 }
 
 async function copyError(item: ErrorRecord) {
@@ -240,7 +301,7 @@ onMounted(() => {
 usePolling(() => {
   void loadProxyStatus()
   if (autoRefreshLogs.value) void loadLogs()
-  void loadActivity()
+  if (autoRefreshActivity.value) void loadActivity()
   void loadErrors()
 }, 4000)
 </script>
@@ -440,8 +501,9 @@ usePolling(() => {
 
     <!-- 分页 3：实时调用活动 -->
     <div v-show="activeTab === 'activity'" class="rounded-2xl border border-slate-200/80 bg-white p-3.5 sm:p-4 shadow-2xs space-y-3">
+      <!-- 汇总指标与控制按钮 -->
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="flex flex-wrap items-center gap-2 text-xs">
+        <div class="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-xs">
           <span
             class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-semibold whitespace-nowrap shrink-0"
             :class="activeCount > 0 ? 'border-sky-300 bg-sky-50 text-sky-700' : 'border-slate-200 bg-slate-50 text-slate-500'"
@@ -450,11 +512,20 @@ usePolling(() => {
             进行中 {{ activeCount }}
           </span>
           <span class="text-slate-500 whitespace-nowrap">
-            成功 {{ activityTotals.ok }} · 失败 {{ activityTotals.error }} · 平均 {{ fmtMs(activityTotals.avg_ms) }}
+            成功 <strong class="text-emerald-600">{{ activityTotals.ok }}</strong>
+            · 失败 <strong class="text-rose-600">{{ activityTotals.error }}</strong>
+          </span>
+          <span class="text-slate-500 whitespace-nowrap font-mono text-[11px]">
+            均首包 {{ fmtMs(activityTotals.avg_ttft_ms) }} · 均总耗时 {{ fmtMs(activityTotals.avg_ms) }}
           </span>
         </div>
 
-        <div class="flex items-center gap-1.5">
+        <div class="flex flex-wrap items-center gap-1.5">
+          <Button variant="outline" size="sm" @click="autoRefreshActivity = !autoRefreshActivity">
+            <Pause v-if="autoRefreshActivity" class="w-3.5 h-3.5" />
+            <Play v-else class="w-3.5 h-3.5" />
+            <span>{{ autoRefreshActivity ? '暂停刷新' : '恢复刷新' }}</span>
+          </Button>
           <Button variant="outline" size="sm" :loading="activityLoading" @click="loadActivity">
             <RefreshCw class="w-3.5 h-3.5" /><span>刷新</span>
           </Button>
@@ -464,114 +535,256 @@ usePolling(() => {
         </div>
       </div>
 
-      <div v-if="!activity.length" class="rounded-xl border border-dashed border-slate-200 p-10 text-center text-xs text-slate-400">
-        还没有调用记录。
+      <!-- 搜索与状态筛选栏（窄屏自动换行） -->
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+          <input
+            v-model="activitySearch"
+            type="text"
+            placeholder="筛选模型 / 账号 / 编号 / 路径 / Key"
+            class="w-full sm:w-64 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-mono outline-none focus:bg-white focus:border-brand-500"
+          >
+          <div class="inline-flex rounded-xl bg-slate-100 p-0.5 text-xs">
+            <button
+              v-for="opt in ([
+                { key: 'ALL', label: '全部' },
+                { key: 'active', label: '进行中' },
+                { key: 'ok', label: '成功' },
+                { key: 'error', label: '失败/中断' },
+              ] as const)"
+              :key="opt.key"
+              type="button"
+              class="px-2.5 py-1 rounded-lg transition-all cursor-pointer whitespace-nowrap"
+              :class="activityStatusFilter === opt.key ? 'bg-white text-slate-900 font-semibold shadow-2xs' : 'text-slate-500'"
+              @click="activityStatusFilter = opt.key"
+            >
+              {{ opt.label }}
+            </button>
+          </div>
+        </div>
+        <span class="text-[11px] text-slate-400">
+          点击任意一条可展开收包/发往上游/首包/完成时间轴（共 {{ filteredActivity.length }} 条）
+        </span>
+      </div>
+
+      <div v-if="!filteredActivity.length" class="rounded-xl border border-dashed border-slate-200 p-10 text-center text-xs text-slate-400">
+        {{ activity.length ? '没有符合筛选条件的调用记录。' : '还没有调用记录。' }}
       </div>
 
       <template v-else>
-        <!-- 手机小屏卡片列表：避免 10 列表格被挤压成竖排断字 -->
-        <div class="md:hidden space-y-2.5">
+        <!-- 手机 / 窄屏卡片列表（< lg 启用，杜绝横向溢出与挤压断字） -->
+        <div class="lg:hidden space-y-2.5">
           <div
-            v-for="item in activity"
+            v-for="item in filteredActivity"
             :key="`m-${item.id}`"
-            class="rounded-xl border border-slate-200/90 bg-slate-50/40 p-3 space-y-2 text-xs"
+            class="rounded-xl border border-slate-200/90 bg-slate-50/40 overflow-hidden text-xs"
           >
-            <div class="flex items-start justify-between gap-2">
-              <div class="min-w-0 flex-1">
-                <div class="font-mono font-semibold text-slate-800 truncate" :title="item.model || '-'">
-                  {{ (item.model || '-').replace(/^models\//, '') }}
+            <button
+              type="button"
+              class="w-full p-3 text-left space-y-2 hover:bg-slate-50/80 transition-colors cursor-pointer"
+              @click="toggleActivityOpen(item.id)"
+            >
+              <!-- 头部：模型名 + 状态 + 展开箭头 -->
+              <div class="flex items-start justify-between gap-2">
+                <div class="min-w-0 flex-1">
+                  <div class="font-mono font-semibold text-slate-800 break-all leading-snug" :title="item.model || '-'">
+                    {{ (item.model || '-').replace(/^models\//, '') }}
+                  </div>
+                  <div class="mt-1 flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-slate-500">
+                    <span class="rounded bg-slate-200/70 px-1.5 py-0.5 text-slate-700">{{ item.protocol }} · {{ item.mode }}</span>
+                    <span
+                      v-if="item.thinking"
+                      class="inline-flex items-center whitespace-nowrap rounded border px-1.5 py-0.5 font-semibold leading-none"
+                      :class="thinkingBadgeOf(item).cls"
+                    >
+                      {{ thinkingBadgeOf(item).label }}
+                    </span>
+                    <span
+                      v-if="item.attempts && item.attempts > 1"
+                      class="rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-amber-700 font-semibold"
+                    >
+                      重试 {{ item.attempts }}x
+                    </span>
+                    <span v-if="item.api_key_label" class="truncate max-w-[120px] text-slate-400">
+                      Key: {{ item.api_key_label }}
+                    </span>
+                  </div>
                 </div>
-                <div class="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] text-slate-400">
-                  <span class="whitespace-nowrap">{{ item.time }}</span>
-                  <span class="text-slate-300">·</span>
-                  <span class="whitespace-nowrap text-slate-500">{{ item.protocol }} · {{ item.mode }}</span>
-                  <span class="text-slate-300">·</span>
-                  <span class="whitespace-nowrap text-slate-500">{{ fmtMs(item.duration_ms) }}</span>
+                <div class="flex items-center gap-1.5 shrink-0">
+                  <span
+                    class="inline-flex items-center gap-1 whitespace-nowrap rounded border px-1.5 py-0.5 text-[11px] font-semibold leading-none"
+                    :class="activityStatusOf(item).cls"
+                  >
+                    <span>{{ activityStatusOf(item).label }}</span>
+                    <span v-if="item.http_status" class="font-mono text-[10px] opacity-80">{{ item.http_status }}</span>
+                  </span>
+                  <ChevronDown
+                    class="w-4 h-4 text-slate-400 transition-transform shrink-0"
+                    :class="{ 'rotate-180': activityOpen === item.id }"
+                  />
                 </div>
               </div>
-              <div class="flex items-center gap-1.5 shrink-0">
-                <span
-                  class="inline-flex items-center whitespace-nowrap rounded border px-1.5 py-0.5 font-mono text-[11px] font-semibold leading-none"
-                  :class="thinkingBadgeOf(item).cls"
-                >
-                  {{ thinkingBadgeOf(item).label }}
-                </span>
-                <span
-                  class="inline-flex items-center whitespace-nowrap rounded border px-1.5 py-0.5 text-[11px] font-semibold leading-none"
-                  :class="activityStatusOf(item).cls"
-                >
-                  {{ activityStatusOf(item).label }}
-                </span>
-              </div>
-            </div>
 
-            <div class="grid grid-cols-3 gap-1.5 rounded-lg bg-white/80 border border-slate-200/70 px-2.5 py-1.5 font-mono text-[11px]">
-              <div class="min-w-0">
-                <div class="text-[10px] text-slate-400">上行</div>
-                <div class="text-slate-700 font-medium tabular-nums truncate">
-                  {{ item.prompt_tokens ? item.prompt_tokens.toLocaleString() : '-' }}
+              <!-- 核心时间与响应耗时三列条 -->
+              <div class="grid grid-cols-3 gap-1.5 rounded-lg bg-white/90 border border-slate-200/70 px-2.5 py-1.5 font-mono text-[11px]">
+                <div class="min-w-0">
+                  <div class="text-[10px] text-slate-400">收到时间</div>
+                  <div class="text-slate-700 font-medium tabular-nums truncate">
+                    {{ item.received_time || item.time }}
+                  </div>
+                </div>
+                <div class="min-w-0 text-center">
+                  <div class="text-[10px] text-slate-400">首包响应</div>
+                  <div class="text-sky-700 font-medium tabular-nums truncate">
+                    {{ item.ttft_ms !== null && item.ttft_ms !== undefined ? fmtMs(item.ttft_ms) : (item.status === 'active' ? '等待中' : '-') }}
+                  </div>
+                </div>
+                <div class="min-w-0 text-right">
+                  <div class="text-[10px] text-slate-400">{{ item.status === 'active' ? '已耗时' : '总耗时' }}</div>
+                  <div
+                    class="font-medium tabular-nums truncate"
+                    :class="item.status === 'active' ? 'text-sky-600' : 'text-slate-700'"
+                  >
+                    {{ fmtMs(displayDurationMs(item)) }}
+                  </div>
                 </div>
               </div>
-              <div class="min-w-0 text-center">
-                <div class="text-[10px] text-slate-400">下行</div>
-                <div class="text-slate-700 font-medium tabular-nums truncate">
-                  {{ item.completion_tokens ? item.completion_tokens.toLocaleString() : '-' }}
-                </div>
-              </div>
-              <div class="min-w-0 text-right">
-                <div class="text-[10px] text-slate-400">总 Token</div>
-                <div class="text-slate-600 tabular-nums truncate">
-                  {{ item.total_tokens ? item.total_tokens.toLocaleString() : '-' }}
-                </div>
-              </div>
-            </div>
 
-            <div class="flex items-center justify-between gap-2 text-[11px] text-slate-500 font-mono">
-              <span class="truncate" :title="item.account_email || item.account_id || '-'">
-                账号: {{ item.account_email || item.account_id || '-' }}
-              </span>
+              <!-- 底部摘要：Token 与账号 -->
+              <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11px] text-slate-500 font-mono">
+                <span class="whitespace-nowrap tabular-nums">
+                  ↑{{ item.prompt_tokens ? item.prompt_tokens.toLocaleString() : '-' }}
+                  / ↓{{ item.completion_tokens ? item.completion_tokens.toLocaleString() : '-' }}
+                  <template v-if="item.tokens_per_sec"> · {{ item.tokens_per_sec }} tok/s</template>
+                </span>
+                <span class="truncate max-w-full" :title="item.account_email || item.account_id || '-'">
+                  {{ item.account_email || item.account_id || '-' }}
+                </span>
+              </div>
+            </button>
+
+            <div
+              v-if="activityOpen === item.id"
+              class="border-t border-slate-200 bg-white p-3"
+            >
+              <ActivityDetailPanel :item="item" @copy="copyActivity" />
             </div>
           </div>
         </div>
 
-        <!-- 平板 / 桌面完整表格 -->
-        <div class="hidden md:block overflow-x-auto rounded-xl border border-slate-200">
-          <table class="w-full min-w-[820px] text-left text-xs">
+        <!-- 宽屏桌面可展开明细表格（>= lg） -->
+        <div class="hidden lg:block overflow-x-auto rounded-xl border border-slate-200">
+          <table class="w-full min-w-[880px] text-left text-xs">
             <thead class="bg-slate-50 text-slate-500 border-b border-slate-100">
               <tr>
-                <th class="px-3 py-2 font-medium whitespace-nowrap">时间</th>
-                <th class="px-3 py-2 font-medium whitespace-nowrap">模型</th>
-                <th class="px-3 py-2 font-medium whitespace-nowrap">协议</th>
-                <th class="px-3 py-2 font-medium whitespace-nowrap">思考强度</th>
+                <th class="px-3 py-2 font-medium whitespace-nowrap">收到时间</th>
+                <th class="px-3 py-2 font-medium whitespace-nowrap">模型 / 通道</th>
+                <th class="px-3 py-2 font-medium whitespace-nowrap">思考</th>
                 <th class="px-3 py-2 font-medium whitespace-nowrap">结果</th>
-                <th class="px-3 py-2 font-medium text-right whitespace-nowrap">上行 Token</th>
-                <th class="px-3 py-2 font-medium text-right whitespace-nowrap">下行 Token</th>
-                <th class="px-3 py-2 font-medium text-right whitespace-nowrap">总 Token</th>
-                <th class="px-3 py-2 font-medium text-right whitespace-nowrap">耗时</th>
-                <th class="px-3 py-2 font-medium whitespace-nowrap">账号</th>
+                <th class="px-3 py-2 font-medium text-right whitespace-nowrap">首包响应</th>
+                <th class="px-3 py-2 font-medium text-right whitespace-nowrap">总耗时 / 速率</th>
+                <th class="px-3 py-2 font-medium text-right whitespace-nowrap">Token (上/下)</th>
+                <th class="px-3 py-2 font-medium whitespace-nowrap">账号 / Key</th>
+                <th class="px-2 py-2 w-8" />
               </tr>
             </thead>
             <tbody class="divide-y divide-slate-100 font-mono text-[11px]">
-              <tr v-for="item in activity" :key="item.id" class="hover:bg-slate-50/70">
-                <td class="px-3 py-2 text-slate-400 whitespace-nowrap">{{ item.time }}</td>
-                <td class="px-3 py-2 text-slate-800 max-w-[220px] truncate" :title="item.model || '-'">{{ (item.model || '-').replace(/^models\//, '') }}</td>
-                <td class="px-3 py-2 text-slate-500 whitespace-nowrap">{{ item.protocol }} · {{ item.mode }}</td>
-                <td class="px-3 py-2 whitespace-nowrap">
-                  <span class="inline-flex items-center whitespace-nowrap rounded border px-1.5 py-0.5 font-semibold" :class="thinkingBadgeOf(item).cls">
-                    {{ thinkingBadgeOf(item).label }}
-                  </span>
-                </td>
-                <td class="px-3 py-2 whitespace-nowrap">
-                  <span class="inline-flex items-center whitespace-nowrap rounded border px-1.5 py-0.5 font-semibold" :class="activityStatusOf(item).cls">
-                    {{ activityStatusOf(item).label }}
-                  </span>
-                </td>
-                <td class="px-3 py-2 text-right text-slate-600 whitespace-nowrap tabular-nums">{{ item.prompt_tokens ? item.prompt_tokens.toLocaleString() : '-' }}</td>
-                <td class="px-3 py-2 text-right text-slate-600 whitespace-nowrap tabular-nums">{{ item.completion_tokens ? item.completion_tokens.toLocaleString() : '-' }}</td>
-                <td class="px-3 py-2 text-right text-slate-500 whitespace-nowrap tabular-nums">{{ item.total_tokens ? item.total_tokens.toLocaleString() : '-' }}</td>
-                <td class="px-3 py-2 text-right text-slate-500 whitespace-nowrap tabular-nums">{{ fmtMs(item.duration_ms) }}</td>
-                <td class="px-3 py-2 text-slate-600 truncate max-w-[180px]" :title="item.account_email || item.account_id || '-'">{{ item.account_email || item.account_id || '-' }}</td>
-              </tr>
+              <template v-for="item in filteredActivity" :key="item.id">
+                <tr
+                  class="hover:bg-slate-50/80 cursor-pointer transition-colors"
+                  :class="{ 'bg-brand-50/30': activityOpen === item.id }"
+                  @click="toggleActivityOpen(item.id)"
+                >
+                  <td class="px-3 py-2 whitespace-nowrap align-top">
+                    <div class="text-slate-700 font-medium tabular-nums" :title="item.received_full_time || item.time">
+                      {{ item.received_time || item.time }}
+                    </div>
+                    <div v-if="item.finished_time" class="text-[10px] text-slate-400 tabular-nums">
+                      完 {{ item.finished_time }}
+                    </div>
+                    <div v-else-if="item.status === 'active'" class="text-[10px] text-sky-500">
+                      进行中…
+                    </div>
+                  </td>
+                  <td class="px-3 py-2 max-w-[230px] align-top">
+                    <div class="text-slate-800 font-semibold truncate" :title="item.model || '-'">
+                      {{ (item.model || '-').replace(/^models\//, '') }}
+                    </div>
+                    <div class="text-[10px] text-slate-400 truncate">
+                      {{ item.protocol }} · {{ item.mode }}
+                      <template v-if="item.message_count !== null && item.message_count !== undefined">
+                        · {{ item.message_count }}轮
+                      </template>
+                    </div>
+                  </td>
+                  <td class="px-3 py-2 whitespace-nowrap align-top">
+                    <span class="inline-flex items-center whitespace-nowrap rounded border px-1.5 py-0.5 font-semibold" :class="thinkingBadgeOf(item).cls">
+                      {{ thinkingBadgeOf(item).label }}
+                    </span>
+                  </td>
+                  <td class="px-3 py-2 whitespace-nowrap align-top">
+                    <div class="flex items-center gap-1">
+                      <span class="inline-flex items-center gap-1 whitespace-nowrap rounded border px-1.5 py-0.5 font-semibold" :class="activityStatusOf(item).cls">
+                        <span>{{ activityStatusOf(item).label }}</span>
+                        <span v-if="item.http_status" class="text-[10px] opacity-80">{{ item.http_status }}</span>
+                      </span>
+                      <span
+                        v-if="item.attempts && item.attempts > 1"
+                        class="rounded bg-amber-50 border border-amber-200 px-1 py-0.5 text-[10px] text-amber-700"
+                        :title="`共尝试 ${item.attempts} 次`"
+                      >
+                        {{ item.attempts }}x
+                      </span>
+                    </div>
+                  </td>
+                  <td class="px-3 py-2 text-right whitespace-nowrap tabular-nums align-top">
+                    <div class="text-sky-700 font-medium">
+                      {{ item.ttft_ms !== null && item.ttft_ms !== undefined ? fmtMs(item.ttft_ms) : (item.status === 'active' ? '等待中' : '-') }}
+                    </div>
+                    <div v-if="item.prepare_ms !== null && item.prepare_ms !== undefined" class="text-[10px] text-slate-400">
+                      准 {{ fmtMs(item.prepare_ms) }}
+                    </div>
+                  </td>
+                  <td class="px-3 py-2 text-right whitespace-nowrap tabular-nums align-top">
+                    <div :class="item.status === 'active' ? 'text-sky-600 font-semibold' : 'text-slate-700 font-medium'">
+                      {{ fmtMs(displayDurationMs(item)) }}
+                    </div>
+                    <div v-if="item.tokens_per_sec" class="text-[10px] text-emerald-600">
+                      {{ item.tokens_per_sec }} tok/s
+                    </div>
+                  </td>
+                  <td class="px-3 py-2 text-right whitespace-nowrap tabular-nums align-top">
+                    <div class="text-slate-600">
+                      ↑{{ item.prompt_tokens ? item.prompt_tokens.toLocaleString() : '-' }}
+                      <span class="text-slate-300">/</span>
+                      ↓{{ item.completion_tokens ? item.completion_tokens.toLocaleString() : '-' }}
+                    </div>
+                    <div v-if="item.total_tokens || item.reasoning_tokens" class="text-[10px] text-slate-400">
+                      总 {{ item.total_tokens ? item.total_tokens.toLocaleString() : '-' }}
+                      <template v-if="item.reasoning_tokens"> · 思 {{ item.reasoning_tokens.toLocaleString() }}</template>
+                    </div>
+                  </td>
+                  <td class="px-3 py-2 max-w-[180px] align-top">
+                    <div class="text-slate-600 truncate" :title="item.account_email || item.account_id || '-'">
+                      {{ item.account_email || item.account_id || '-' }}
+                    </div>
+                    <div v-if="item.api_key_label" class="text-[10px] text-slate-400 truncate" :title="item.api_key_label">
+                      Key: {{ item.api_key_label }}
+                    </div>
+                  </td>
+                  <td class="px-2 py-2 align-top text-right">
+                    <ChevronDown
+                      class="w-4 h-4 text-slate-400 inline-block transition-transform"
+                      :class="{ 'rotate-180': activityOpen === item.id }"
+                    />
+                  </td>
+                </tr>
+                <tr v-if="activityOpen === item.id" class="bg-slate-50/50">
+                  <td colspan="9" class="p-3.5 font-sans">
+                    <ActivityDetailPanel :item="item" @copy="copyActivity" />
+                  </td>
+                </tr>
+              </template>
             </tbody>
           </table>
         </div>

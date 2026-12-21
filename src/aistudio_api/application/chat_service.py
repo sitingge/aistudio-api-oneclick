@@ -461,9 +461,10 @@ _REASONING_EFFORT_TO_LEVEL: dict[str, ThinkingLevel] = {
     "LOW": ThinkingLevel.LOW,
     "MEDIUM": ThinkingLevel.MEDIUM,
     "HIGH": ThinkingLevel.HIGH,
-    "EXTRA_HIGH": ThinkingLevel.EXTRA_HIGH,
-    "EXTRA HIGH": ThinkingLevel.EXTRA_HIGH,
-    "EXTRA-HIGH": ThinkingLevel.EXTRA_HIGH,
+    "XHIGH": ThinkingLevel.XHIGH,
+    "EXTRA_HIGH": ThinkingLevel.XHIGH,
+    "EXTRA HIGH": ThinkingLevel.XHIGH,
+    "EXTRA-HIGH": ThinkingLevel.XHIGH,
 }
 
 
@@ -485,7 +486,8 @@ def _parse_thinking_level(
                     f"Thinking cannot be disabled ({raw_level!r}) on gemini-4 models"
                 )
             return None
-        level = ThinkingLevel(raw_level)
+        # 兼容历史配置中残留的 5（旧版 EXTRA_HIGH）自动升为 6（上游实际 XHIGH）
+        level = ThinkingLevel.XHIGH if raw_level == 5 else ThinkingLevel(raw_level)
         if level is ThinkingLevel.MINIMAL and is_gemini4_model(model):
             raise ValueError(
                 "minimal thinkingLevel is not supported by gemini-4 models"

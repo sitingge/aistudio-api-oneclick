@@ -164,8 +164,8 @@ def _coerce_thinking_level(value: object) -> ThinkingLevel:
     if isinstance(value, ThinkingLevel):
         return value
     if isinstance(value, int) and not isinstance(value, bool):
-        return ThinkingLevel(value)
-    label = str(value).strip().upper()
+        return ThinkingLevel.XHIGH if value == 5 else ThinkingLevel(value)
+    label = str(value).strip().upper().replace("-", "_").replace(" ", "_")
     if label in ThinkingLevel.__members__:
         return ThinkingLevel[label]
     raise ValueError(f"Unsupported thinking_level: {value!r}")
@@ -1874,8 +1874,8 @@ def normalize_model_catalog(raw: object) -> dict[str, object]:
 
     def _norm_thinking(v: str) -> str:
         s = str(v or "").strip().lower().replace("_", "-").replace(" ", "-")
-        if s in ("xhigh", "extrahigh"):
-            return "extra-high"
+        if s in ("xhigh", "extra-high", "extrahigh"):
+            return "xhigh"
         return s
 
     raw_cats = src.get("disabled_categories")
@@ -1911,7 +1911,7 @@ def normalize_model_catalog(raw: object) -> dict[str, object]:
             if cleaned:
                 disabled_variants[mid] = cleaned
 
-    valid_levels = ("low", "medium", "high", "extra-high")
+    valid_levels = ("low", "medium", "high", "xhigh")
     raw_thinking = src.get("enabled_thinking_variants")
     enabled_thinking_variants: dict[str, dict[str, list[str]]] = {}
     if isinstance(raw_thinking, dict):

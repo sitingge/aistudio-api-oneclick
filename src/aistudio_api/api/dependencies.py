@@ -97,8 +97,11 @@ def require_api_key(request: Request) -> None:
     configured_keys = get_configured_api_keys()
     all_valid_keys = configured_keys | settings.api_keys
 
+    from aistudio_api.infrastructure.utils import activity_log
+
     # 如果 config.yaml 与环境变量均未配置任何 Key，则 API 免密开放
     if not all_valid_keys:
+        request.state.api_key_label = "免密"
         return
 
     if not token:
@@ -114,8 +117,14 @@ def require_api_key(request: Request) -> None:
         )
 
     if token in all_valid_keys:
+        note = ""
+        for item in raw_items:
+            if str(item.get("key") or "") == token:
+                note = str(item.get("note") or "").strip()
+                break
         request.state.api_key_token = token
         request.state.is_admin_api_token = False
+        request.state.api_key_label = activity_log.mask_api_key(token, note=note)
         return
 
     # 匹配管理密码（管理员具备超级 API 访问权限）
@@ -127,6 +136,7 @@ def require_api_key(request: Request) -> None:
     ):
         request.state.api_key_token = token
         request.state.is_admin_api_token = True
+        request.state.api_key_label = "管理员密码"
         return
     client_ip = request.client.host if request.client else "unknown"
     logger.warning("API 鉴权失败: 客户端=%s, API Key 无效", client_ip)
