@@ -385,12 +385,30 @@ usePolling(() => {
     <div v-show="activeTab === 'logs'" class="rounded-2xl border border-slate-200/80 bg-white p-3.5 sm:p-4 shadow-2xs space-y-3">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex flex-wrap items-center gap-2 w-full sm:w-auto">
-          <input
-            v-model="logSearch"
-            type="text"
-            placeholder="过滤日志关键词（如 401 / sync / error / model）"
-            class="w-full sm:w-64 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-mono outline-none focus:bg-white focus:border-brand-500"
-          >
+          <div class="relative w-full sm:w-64">
+            <input
+              v-model="logSearch"
+              type="search"
+              name="diag_log_filter"
+              autocomplete="off"
+              autocorrect="off"
+              autocapitalize="off"
+              spellcheck="false"
+              data-lpignore="true"
+              data-1p-ignore
+              placeholder="过滤日志关键词（如 401 / sync / error / model）"
+              class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 pr-7 text-xs font-mono outline-none focus:bg-white focus:border-brand-500"
+            >
+            <button
+              v-if="logSearch"
+              type="button"
+              title="清空筛选"
+              class="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 text-xs px-1 cursor-pointer"
+              @click="logSearch = ''"
+            >
+              ✕
+            </button>
+          </div>
           <div class="inline-flex rounded-xl bg-slate-100 p-0.5 text-xs">
             <button
               v-for="lvl in (['ALL', 'INFO', 'WARNING', 'ERROR'] as const)"
@@ -424,8 +442,16 @@ usePolling(() => {
       </div>
 
       <div class="rounded-xl bg-slate-950 text-slate-200 p-3 sm:p-3.5 font-mono text-[11px] leading-relaxed h-[62vh] overflow-y-auto space-y-1.5 sm:space-y-1">
-        <div v-if="!filteredLogs.length" class="text-slate-500 py-10 text-center">
-          暂无匹配的后端日志。
+        <div v-if="!filteredLogs.length" class="text-slate-500 py-10 text-center space-y-2">
+          <div>暂无匹配的后端日志。</div>
+          <button
+            v-if="logs.length && (logSearch || logLevelFilter !== 'ALL')"
+            type="button"
+            class="inline-flex items-center rounded-lg border border-slate-700 bg-slate-900 px-3 py-1 text-xs font-sans font-medium text-sky-400 hover:bg-slate-800 cursor-pointer"
+            @click="logSearch = ''; logLevelFilter = 'ALL'; loadLogs()"
+          >
+            清空筛选条件（显示全部 {{ logs.length }} 条）
+          </button>
         </div>
         <div
           v-for="entry in filteredLogs"
@@ -538,12 +564,30 @@ usePolling(() => {
       <!-- 搜索与状态筛选栏（窄屏自动换行） -->
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex flex-wrap items-center gap-2 w-full sm:w-auto">
-          <input
-            v-model="activitySearch"
-            type="text"
-            placeholder="筛选模型 / 账号 / 编号 / 路径 / Key"
-            class="w-full sm:w-64 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-mono outline-none focus:bg-white focus:border-brand-500"
-          >
+          <div class="relative w-full sm:w-64">
+            <input
+              v-model="activitySearch"
+              type="search"
+              name="diag_activity_filter"
+              autocomplete="off"
+              autocorrect="off"
+              autocapitalize="off"
+              spellcheck="false"
+              data-lpignore="true"
+              data-1p-ignore
+              placeholder="筛选模型 / 账号 / 编号 / 路径 / Key"
+              class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 pr-7 text-xs font-mono outline-none focus:bg-white focus:border-brand-500"
+            >
+            <button
+              v-if="activitySearch"
+              type="button"
+              title="清空筛选"
+              class="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 text-xs px-1 cursor-pointer"
+              @click="activitySearch = ''"
+            >
+              ✕
+            </button>
+          </div>
           <div class="inline-flex rounded-xl bg-slate-100 p-0.5 text-xs">
             <button
               v-for="opt in ([
@@ -567,8 +611,16 @@ usePolling(() => {
         </span>
       </div>
 
-      <div v-if="!filteredActivity.length" class="rounded-xl border border-dashed border-slate-200 p-10 text-center text-xs text-slate-400">
-        {{ activity.length ? '没有符合筛选条件的调用记录。' : '还没有调用记录。' }}
+      <div v-if="!filteredActivity.length" class="rounded-xl border border-dashed border-slate-200 p-10 text-center text-xs text-slate-400 space-y-2">
+        <div>{{ activity.length ? '没有符合筛选条件的调用记录。' : '还没有调用记录。' }}</div>
+        <button
+          v-if="activity.length && (activitySearch || activityStatusFilter !== 'ALL')"
+          type="button"
+          class="inline-flex items-center rounded-lg border border-slate-200 bg-white px-3 py-1 text-xs font-medium text-brand-600 hover:bg-slate-50 cursor-pointer"
+          @click="activitySearch = ''; activityStatusFilter = 'ALL'"
+        >
+          清空筛选条件（显示全部 {{ activity.length }} 条）
+        </button>
       </div>
 
       <template v-else>
