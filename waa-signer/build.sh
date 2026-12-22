@@ -494,11 +494,11 @@ setup_compiler() {
 ensure_spidermonkey_deps() {
   SM_ARCH="${OS_PREFIX}-${GO_ARCH}"
   DEPS_DIR="${SCRIPT_DIR}/.deps/spidermonkey/${SM_ARCH}"
+  local ver_file="${DEPS_DIR}/.sm_version"
   if [ "$FORCE_DEPS" -eq 1 ]; then
     rm -rf "$DEPS_DIR"
-  fi
-  if [ -f "${DEPS_DIR}/lib/libjs_static.a" ] && [ -f "${DEPS_DIR}/include/jsapi.h" ]; then
-    log "SpiderMonkey 静态库已就绪: ${DEPS_DIR}"
+  elif [ -f "${DEPS_DIR}/lib/libjs_static.a" ] && [ -f "${DEPS_DIR}/include/jsapi.h" ] && [ "$(cat "$ver_file" 2>/dev/null || true)" = "$SM_VERSION" ]; then
+    log "SpiderMonkey 静态库已就绪 (${SM_VERSION}): ${DEPS_DIR}"
     return
   fi
 
@@ -567,6 +567,7 @@ ensure_spidermonkey_deps() {
   fi
   rm -rf "$DEPS_DIR"
   mv "$extract_tmp" "$DEPS_DIR"
+  printf '%s' "$SM_VERSION" > "$ver_file"
 
   if [ "$TARGET_GOOS" = "windows" ] && command -v zig >/dev/null 2>&1 && [ -f "${DEPS_DIR}/lib/libjsrust.a" ]; then
     zig ar d "${DEPS_DIR}/lib/libjsrust.a" "compiler_builtins-37a08fb9d355cb46.compiler_builtins.7e37c3da72dd266-cgu.150.rcgu.o" 2>/dev/null || true

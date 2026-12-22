@@ -8,6 +8,7 @@ cd "$PROJECT_ROOT"
 
 PORT="${AISTUDIO_PORT:-8080}"
 ACTION="server"
+CHANNEL=""
 PROXY_ARGS=()
 
 while [ "$#" -gt 0 ]; do
@@ -21,6 +22,10 @@ while [ "$#" -gt 0 ]; do
       export AISTUDIO_PROXY="$2"
       shift 2
       ;;
+    --channel)
+      CHANNEL="$2"
+      shift 2
+      ;;
     --check-update)
       ACTION="check-update"
       shift
@@ -32,10 +37,11 @@ while [ "$#" -gt 0 ]; do
     -h|--help)
       cat <<'EOF'
 用法: bash start.sh [选项]
-  --port <端口>    指定监听端口 (默认 8080，也可通过 AISTUDIO_PORT 设置)
-  --proxy <URL>    指定代理地址 (如 http://127.0.0.1:7897)
-  --check-update   检查 GitHub 上游仓库是否有新版本
-  --update         拉取并应用 GitHub 上游最新代码（保留 data/ 与 config.yaml）
+  --port <端口>          指定监听端口 (默认 8080，也可通过 AISTUDIO_PORT 设置)
+  --proxy <URL>          指定代理地址 (如 http://127.0.0.1:7897)
+  --channel <通道>       配合更新命令指定通道: stable (稳定版) 或 beta (测试版)
+  --check-update         检查 GitHub Releases 上游是否有新版本
+  --update               拉取并应用上游最新代码（保留 data/ 与 config.yaml；源码变更时自动重编 waa-signer）
 EOF
       exit 0
       ;;
@@ -74,9 +80,20 @@ if [ "$ACTION" = "check-update" ] || [ "$ACTION" = "update" ]; then
     exit 1
   fi
   if [ "$ACTION" = "check-update" ]; then
-    exec "$PY_BIN" "${PROJECT_ROOT}/scripts/updater.py" check --root "${PROJECT_ROOT}"
+    if [ -n "$CHANNEL" ]; then
+      exec "$PY_BIN" "${PROJECT_ROOT}/scripts/updater.py" check --root "${PROJECT_ROOT}" --channel "$CHANNEL"
+    else
+      exec "$PY_BIN" "${PROJECT_ROOT}/scripts/updater.py" check --root "${PROJECT_ROOT}"
+    fi
   else
-    exec "$PY_BIN" "${PROJECT_ROOT}/scripts/updater.py" apply --root "${PROJECT_ROOT}"
+    rc=0
+    if [ -n "$CHANNEL" ]; then
+      "$PY_BIN" "${PROJECT_ROOT}/scripts/updater.py" apply --root "${PROJECT_ROOT}" --channel "$CHANNEL" || rc=$?
+    else
+      "$PY_BIN" "${PROJECT_ROOT}/scripts/updater.py" apply --root "${PROJECT_ROOT}" || rc=$?
+    fi
+    chmod +x "${PROJECT_ROOT}/install.sh" "${PROJECT_ROOT}/start.sh" "${PROJECT_ROOT}/waa-signer/build.sh" 2>/dev/null || true
+    exit "$rc"
   fi
 fi
 

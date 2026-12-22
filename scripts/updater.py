@@ -1695,8 +1695,93 @@ def _prune_removed_managed_files(extract_root: Path, root: Path) -> list[str]:
     return removed
 
 
+def _is_running_in_docker() -> bool:
+    """Detect whether the current process is running inside a Docker/OCI container."""
+    env_flag = (os.getenv("AISTUDIO_IN_DOCKER") or "").strip().lower()
+    if env_flag in ("1", "true", "yes"):
+        return True
+    if env_flag in ("0", "false", "no"):
+        return False
+    if sys.platform == "win32":
+        return False
+    if Path("/.dockerenv").exists() or Path("/run/.containerenv").exists():
+        return True
+    try:
+        cgroup = Path("/proc/1/cgroup").read_text(encoding="utf-8", errors="ignore").lower()
+        if any(tok in cgroup for tok in ("docker", "containerd", "kubepods", "podman")):
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def _ensure_unix_exec_bit(path: Path, rel_posix: str) -> None:
+    """Restore +x permission bits on Unix shell scripts and native binaries after zip extraction."""
+    if sys.platform == "win32" or not path.is_file():
+        return
+    if rel_posix.endswith(".sh") or rel_posix in ("main.py", "waa-signer/bin/waa-signer"):
+        with contextlib.suppress(OSError):
+            mode = path.stat().st_mode
+            path.chmod(mode | 0o755)
+
+
+def _rebuild_unix_signer(
+    root: Path, *, proxy_url: str | None = None
+) -> dict[str, Any]:
+    """Rebuild native waa-signer binary on Linux / macOS / Termux via waa-signer/build.sh."""
+    build_sh = root / "waa-signer" / "build.sh"
+    if not build_sh.is_file():
+        return {
+            "attempted": False,
+            "ok": False,
+            "error": "未找到 waa-signer/build.sh，无法自动编译本地签名器",
+        }
+    bash_bin = shutil.which("bash")
+    if not bash_bin:
+        return {
+            "attempted": False,
+            "ok": False,
+            "error": "未找到 bash，请手动运行 bash waa-signer/build.sh 重建本地签名器",
+        }
+    _ensure_unix_exec_bit(build_sh, "waa-signer/build.sh")
+    cmd = [bash_bin, str(build_sh)]
+    if proxy_url:
+        cmd.extend(["--proxy", proxy_url])
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(build_sh.parent),
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "attempted": True,
+            "ok": False,
+            "error": "重编译 waa-signer 超时（>600s），请手动执行 bash waa-signer/build.sh",
+        }
+    except Exception as exc:
+        return {
+            "attempted": True,
+            "ok": False,
+            "error": f"启动 waa-signer/build.sh 失败: {exc}",
+        }
+    if proc.returncode != 0:
+        tail = "\n".join(
+            ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip().splitlines()[-8:]
+        )
+        return {
+            "attempted": True,
+            "ok": False,
+            "returncode": proc.returncode,
+            "error": f"重编译 waa-signer 失败 (exit={proc.returncode}): {tail}",
+        }
+    return {"attempted": True, "ok": True}
+
+
 def _verify_signer_binary(root: Path) -> dict[str, Any] | None:
-    """更新完 waa-signer.exe 后执行一次快速 -check 校验可执行性与引擎版本。"""
+    """更新完 waa-signer 后执行一次快速 -check 校验可执行性与引擎版本。"""
     exe = root / "waa-signer" / "bin" / ("waa-signer.exe" if os.name == "nt" else "waa-signer")
     if not exe.is_file():
         return None
@@ -1727,6 +1812,17 @@ def apply_upstream_update(
     _bootstrapped: bool = False,
 ) -> dict[str, Any]:
     """Download and safely overlay upstream Release (or branch) files onto ``root`` while preserving user data."""
+    if archive_bytes is None and _is_running_in_docker():
+        return {
+            "ok": False,
+            "in_docker": True,
+            "error": (
+                "检测到当前运行在 Docker 容器内：运行时镜像不含 Go/Zig 编译工具链，"
+                "且容器内在线覆盖文件在重建后会丢失，PID 1 退出也可能导致容器停机。"
+                "请在宿主机更新代码或切换分支后执行 `docker compose build --no-cache && docker compose up -d` 完成升级。"
+            ),
+        }
+
     repo_name, branch_name = _detect_repo_and_branch(root, repo, branch)
     resolved_channel = _resolve_update_channel(root, channel)
     update_source = "release"
@@ -1776,6 +1872,9 @@ def apply_upstream_update(
     extension_updated = False
     deps_updated = False
     signer_updated = False
+    signer_source_updated = False
+    signer_rebuilt = False
+    signer_rebuild_info: dict[str, Any] | None = None
     signer_check: dict[str, Any] | None = None
 
     _cleanup_old_binary_backups(root)
@@ -1837,6 +1936,7 @@ def apply_upstream_update(
                 _copy_file_with_lock_recovery(
                     src_file, dst_file, root=root, rel_posix=rel_posix
                 )
+                _ensure_unix_exec_bit(dst_file, rel_posix)
                 updated_files.append(rel_posix)
                 if rel_posix.startswith(("extension/", "extension-firefox/")):
                     extension_updated = True
@@ -1846,11 +1946,45 @@ def apply_upstream_update(
                     deps_changed_files.append(rel_posix)
                 if rel_posix.startswith("waa-signer/bin/"):
                     signer_updated = True
+                elif rel_posix.startswith("waa-signer/"):
+                    signer_source_updated = True
             except PermissionError:
                 failed_files.append(rel_posix)
 
         # 清理受管源码目录中上游已删除的旧文件
         removed_files = _prune_removed_managed_files(extract_root, root)
+        if any(
+            r.startswith("waa-signer/") and not r.startswith("waa-signer/bin/")
+            for r in removed_files
+        ):
+            signer_source_updated = True
+
+    if sys.platform != "win32":
+        unix_signer_bin = root / "waa-signer" / "bin" / "waa-signer"
+        build_sh = root / "waa-signer" / "build.sh"
+        need_unix_rebuild = build_sh.is_file() and (
+            signer_source_updated or not unix_signer_bin.is_file()
+        )
+        if need_unix_rebuild and (archive_bytes is None or signer_source_updated):
+            signer_rebuild_info = _rebuild_unix_signer(root, proxy_url=proxy_url)
+            if signer_rebuild_info.get("ok"):
+                signer_rebuilt = True
+                signer_updated = True
+            else:
+                return {
+                    "ok": False,
+                    "protocol_version": UPDATER_PROTOCOL_VERSION,
+                    "source": update_source,
+                    "channel": resolved_channel,
+                    "updated_count": len(updated_files),
+                    "signer_source_updated": signer_source_updated,
+                    "signer_rebuild": signer_rebuild_info,
+                    "error": (
+                        f"源码已同步，但自动重编译本地 waa-signer 失败，请手动执行 "
+                        f"`bash waa-signer/build.sh` 后再重启服务。"
+                        f"详情: {signer_rebuild_info.get('error') or 'unknown error'}"
+                    ),
+                }
 
     if signer_updated:
         signer_check = _verify_signer_binary(root)
@@ -1883,6 +2017,8 @@ def apply_upstream_update(
         "deps_updated": deps_updated,
         "deps_changed_files": deps_changed_files,
         "signer_updated": signer_updated,
+        "signer_source_updated": signer_source_updated,
+        "signer_rebuilt": signer_rebuilt,
         "signer_check": signer_check,
     }
 

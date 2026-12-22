@@ -3447,11 +3447,15 @@ def _schedule_gateway_restart(
     """延迟触发优雅退出并由独立接力子进程拉起新版网关。"""
     import asyncio
     import os
+    import sys
 
     from aistudio_api.api.state import runtime_state
 
     server = getattr(runtime_state, "uvicorn_server", None)
     if server is None or os.getenv("PYTEST_CURRENT_TEST"):
+        return False
+    if sys.platform != "win32" and os.getpid() == 1:
+        logger.warning("当前进程为容器 PID 1，跳过进程内接力重启（请通过容器编排重启）")
         return False
 
     async def _do_restart() -> None:
@@ -3522,7 +3526,8 @@ async def apply_system_update(
     if not isinstance(result, dict):
         raise HTTPException(502, detail="执行更新返回格式异常")
     if not result.get("ok"):
-        raise HTTPException(502, detail=str(result.get("error") or "执行更新失败"))
+        status = 400 if result.get("in_docker") else 502
+        raise HTTPException(status, detail=str(result.get("error") or "执行更新失败"))
 
     restarting = False
     if auto_restart:
