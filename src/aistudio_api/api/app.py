@@ -89,7 +89,7 @@ async def lifespan(_app: FastAPI):
         await client.switch_auth(str(active_auth_path))
     logger.info(
         "服务启动完成: port=%d, 账号数=%d",
-        settings.port,
+        runtime_state.listen_port or settings.port,
         len(account_store.list_accounts()),
     )
     logger.debug(

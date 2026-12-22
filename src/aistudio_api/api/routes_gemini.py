@@ -63,6 +63,14 @@ async def generate_content(
     enforce_api_key_policy(request, model_path)
     replay_cfg = get_configured_cache_replay_settings()
     if replay_cfg["enabled"]:
+        import asyncio
+        import json
+
+        from aistudio_api.application.api_service_gemini import (
+            _RequestStreamingResponse,
+            classify_gemini_error_payload,
+        )
+
         replay_key = build_replay_key(
             channel="gemini_complete",
             model_id=model_path,
@@ -71,17 +79,69 @@ async def generate_content(
         replay_entry, replay_hit = complete_replay_hub.attach_or_start(
             key=replay_key,
             model_id=model_path,
+            # Cache Replay 必须只缓存可复用的纯 GeminiGenerateContentResponse，
+            # 严禁把 10s 超时后生成的一次性 _RequestStreamingResponse 放进缓存供复用。
             producer=lambda: handle_gemini_generate_content(
-                model_path, req, client, stream=False
+                model_path, req, client, stream=False, allow_keepalive=False
             ),
             ttl_seconds=int(replay_cfg["ttl_seconds"]),
             max_entries=int(replay_cfg["max_entries"]),
         )
-        result = await complete_replay_hub.await_for_client(
-            replay_entry, request=request
+        replay_header_val = "hit" if replay_hit else "miss"
+        wait_task = asyncio.create_task(
+            complete_replay_hub.await_for_client(replay_entry, request=request)
         )
-        response.headers["X-Cache-Replay"] = "hit" if replay_hit else "miss"
-        return result
+        try:
+            result = await asyncio.wait_for(asyncio.shield(wait_task), timeout=10.0)
+            response.headers["X-Cache-Replay"] = replay_header_val
+            return result
+        except asyncio.CancelledError:
+            if not wait_task.done():
+                wait_task.cancel()
+            await asyncio.gather(wait_task, return_exceptions=True)
+            raise
+        except TimeoutError:
+            logger.info(
+                "Cache Replay 非流式等待超过 10s，激活 HTTP 换行保活流: model=%s",
+                model_path,
+            )
+
+            async def _replay_keepalive_stream():
+                try:
+                    yield b"\n"
+                    while not wait_task.done():
+                        try:
+                            await asyncio.wait_for(
+                                asyncio.shield(wait_task), timeout=10.0
+                            )
+                            break
+                        except TimeoutError:
+                            yield b"\n"
+                    res = await wait_task
+                    yield res.model_dump_json(
+                        by_alias=True, exclude_none=True
+                    ).encode("utf-8")
+                except Exception as exc:
+                    code, msg, status_str = classify_gemini_error_payload(exc)
+                    err_payload = {
+                        "error": {
+                            "code": code,
+                            "message": msg,
+                            "status": status_str,
+                        }
+                    }
+                    yield json.dumps(err_payload, ensure_ascii=False).encode("utf-8")
+                finally:
+                    if not wait_task.done():
+                        wait_task.cancel()
+                    await asyncio.gather(wait_task, return_exceptions=True)
+
+            keepalive_resp = _RequestStreamingResponse(
+                _replay_keepalive_stream(),
+                media_type="application/json",
+            )
+            keepalive_resp.headers["X-Cache-Replay"] = replay_header_val
+            return keepalive_resp
     return await handle_gemini_generate_content(model_path, req, client, stream=False)
 
 

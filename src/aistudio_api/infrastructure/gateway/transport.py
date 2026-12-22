@@ -252,20 +252,63 @@ class HTTPStreamTransport:
         self.timeout = timeout
         self._client: httpx.AsyncClient | None = None
         self._client_proxy: object = _UNSET_PROXY
+        self._client_refs: dict[int, int] = {}
+        self._retired_clients: dict[int, httpx.AsyncClient] = {}
+
+    def _retain_client(self, client: httpx.AsyncClient) -> None:
+        cid = id(client)
+        self._client_refs[cid] = self._client_refs.get(cid, 0) + 1
+
+    async def _release_client(self, client: httpx.AsyncClient) -> None:
+        cid = id(client)
+        remaining = self._client_refs.get(cid, 1) - 1
+        if remaining > 0:
+            self._client_refs[cid] = remaining
+            return
+        self._client_refs.pop(cid, None)
+        retired = self._retired_clients.pop(cid, None)
+        if retired is not None and not retired.is_closed:
+            try:
+                await retired.aclose()
+            except Exception:
+                pass
 
     async def close(self) -> None:
-        if self._client is not None and not self._client.is_closed:
-            await self._client.aclose()
+        clients: list[httpx.AsyncClient] = []
+        if self._client is not None:
+            clients.append(self._client)
             self._client = None
+        clients.extend(self._retired_clients.values())
+        self._retired_clients.clear()
+        self._client_refs.clear()
+        for client in clients:
+            if not client.is_closed:
+                try:
+                    await client.aclose()
+                except Exception:
+                    pass
 
-    async def _drop_client(self, reason: str) -> None:
-        """TLS / 协议层异常后作废整条连接池，下一次请求重新握手。
+    async def _drop_client(
+        self, reason: str, *, target: httpx.AsyncClient | None = None
+    ) -> None:
+        """TLS / 协议层异常后作废当前连接池，下一次请求重新握手。
 
-        ``http2=True`` 时同一域名通常只有一条 TCP，被中间设备或上游掐断后若继续复用，
-        会连环报 ``UNEXPECTED_EOF_WHILE_READING``；丢池比留着重试更干净。
+        若仍有其他并发请求持有该 client，则仅从活跃槽位摘除并标记为待退役，
+        等最后一个并发请求结束后再 ``aclose()``，避免误杀并发中的兄弟流。
         """
+        if target is not None and self._client is not target:
+            return
         client, self._client = self._client, None
         if client is None or client.is_closed:
+            return
+        cid = id(client)
+        if self._client_refs.get(cid, 0) > 0:
+            self._retired_clients[cid] = client
+            logger.debug(
+                "连接池已摘除并等待 %d 个活跃请求结束后关闭: %s",
+                self._client_refs[cid],
+                reason,
+            )
             return
         try:
             await client.aclose()
@@ -387,6 +430,7 @@ class HTTPStreamTransport:
         for attempt in range(2):
             attempt_t0 = time.perf_counter()
             client, reused = await self._get_client(force_http1=force_http1)
+            self._retain_client(client)
             status_received = False
             try:
                 if is_generate_content:
@@ -446,7 +490,7 @@ class HTTPStreamTransport:
                 failed_proxy = (
                     self._client_proxy if isinstance(self._client_proxy, str) else None
                 )
-                await self._drop_client(err_detail)
+                await self._drop_client(err_detail, target=client)
                 proxy_changed = False
                 if self._explicit_proxy_url is None:
                     new_proxy, proxy_changed = refresh_proxy_on_network_error(
@@ -497,6 +541,8 @@ class HTTPStreamTransport:
                 )
                 logger.error("HTTP 请求失败: url=%s, error=%s", url, err_detail)
                 raise TransportError(f"HTTP request failed: {err_detail}") from exc
+            finally:
+                await self._release_client(client)
         raise TransportError("HTTP request failed: retry exhausted")
 
     async def send_streaming_request(
@@ -538,6 +584,7 @@ class HTTPStreamTransport:
         for attempt in range(2):
             attempt_t0 = time.perf_counter()
             client, reused = await self._get_client(force_http1=force_http1)
+            self._retain_client(client)
             resp = None
             status_emitted = False
             try:
@@ -580,7 +627,7 @@ class HTTPStreamTransport:
                 failed_proxy = (
                     self._client_proxy if isinstance(self._client_proxy, str) else None
                 )
-                await self._drop_client(err_detail)
+                await self._drop_client(err_detail, target=client)
                 proxy_changed = False
                 if self._explicit_proxy_url is None:
                     new_proxy, proxy_changed = refresh_proxy_on_network_error(
@@ -640,3 +687,4 @@ class HTTPStreamTransport:
                         await resp.aclose()
                     except Exception:
                         pass
+                await self._release_client(client)

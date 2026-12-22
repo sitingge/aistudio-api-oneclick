@@ -195,7 +195,8 @@ class StreamingGateway:
                         continue
                     if status_code != 200:
                         raw_parts.append(text_payload)
-                    elif len(head_sample) < 512:
+                        continue
+                    if len(head_sample) < 512:
                         head_sample += text_payload[: 512 - len(head_sample)]
                     for parsed_chunk in parser.feed(text_payload):
                         for event in emit_parsed_chunk(parsed_chunk):
@@ -205,15 +206,17 @@ class StreamingGateway:
         if trailing_text:
             if status_code != 200:
                 raw_parts.append(trailing_text)
-            for parsed_chunk in parser.feed(trailing_text):
+            else:
+                for parsed_chunk in parser.feed(trailing_text):
+                    for event in emit_parsed_chunk(parsed_chunk):
+                        emitted_any_chunk = True
+                        yield event
+
+        if status_code == 200:
+            for parsed_chunk in parser.finish():
                 for event in emit_parsed_chunk(parsed_chunk):
                     emitted_any_chunk = True
                     yield event
-
-        for parsed_chunk in parser.finish():
-            for event in emit_parsed_chunk(parsed_chunk):
-                emitted_any_chunk = True
-                yield event
         if inline_thought_buf or pending_text_sig:
             thought_body, remainder = split_inline_thought_tag(inline_thought_buf)
             inline_thought_buf = ""

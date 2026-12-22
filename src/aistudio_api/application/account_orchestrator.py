@@ -275,7 +275,9 @@ async def try_switch_account(
         ):
             activated = await _ensure_bound_account(next_account.id, force_refresh=True)
             if activated:
-                rotator.clear_cooldown(next_account.id, model=model)
+                rotator.clear_cooldown(
+                    next_account.id, model=model, preserve_drip=True
+                )
                 _last_switch_time = time.time()
                 logger.info(
                     "切换账号: %s -> %s (tier=%s), model=%s",
@@ -301,7 +303,7 @@ async def try_switch_account(
             )
             activated = await _ensure_bound_account(current_id, force_refresh=True)
             if activated:
-                rotator.clear_cooldown(current_id, model=model)
+                rotator.clear_cooldown(current_id, model=model, preserve_drip=True)
                 _last_switch_time = time.time()
             return activated
         if (
@@ -424,6 +426,7 @@ async def ensure_active_account(
                     and _is_session_bound_to_account(current.id)
                 ):
                     return await _resolve_active_session_context()
+                failed_preferred_id: str | None = None
                 async with _get_switch_lock():
                     latest_current = (
                         account_svc.get_active_account() if account_svc else None
@@ -449,16 +452,18 @@ async def ensure_active_account(
                                     model,
                                 )
                             return await _resolve_active_session_context()
-                        # 首选账号凭据损坏时，回退至标准切换跳过该坏号
-                        if await try_switch_account(
-                            model=model,
-                            failed_account_id=preferred.id,
-                            required_tiers=required_tiers_for_model,
-                        ):
-                            return await _resolve_active_session_context()
-                        raise HTTPException(
-                            503, detail="No available accounts for this request."
-                        )
+                        # 首选账号凭据损坏时，先退出切号锁再调用标准切换（避免重入 _get_switch_lock 死锁）
+                        failed_preferred_id = preferred.id
+                if failed_preferred_id is not None:
+                    if await try_switch_account(
+                        model=model,
+                        failed_account_id=failed_preferred_id,
+                        required_tiers=required_tiers_for_model,
+                    ):
+                        return await _resolve_active_session_context()
+                    raise HTTPException(
+                        503, detail="No available accounts for this request."
+                    )
 
     if (
         current is not None

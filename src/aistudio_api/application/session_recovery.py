@@ -28,6 +28,7 @@ logger = get_logger("session.recovery")
 LAST_LOCAL_SYNC: dict[str, float] = {}
 LAST_TAB_RECOVERY: dict[str, float] = {}
 LAST_NEEDS_LOGIN: dict[str, float] = {}
+LAST_RECOVERY_SUCCESS: dict[str, tuple[float, str, int]] = {}
 
 # 同一浏览器会话并发触发 401 时串行单飞，防止对话与模型拉取同时向扩展连发指令
 _SESSION_LOCKS: dict[str, asyncio.Lock] = {}
@@ -51,6 +52,7 @@ def reset_recovery_throttles() -> None:
     LAST_LOCAL_SYNC.clear()
     LAST_TAB_RECOVERY.clear()
     LAST_NEEDS_LOGIN.clear()
+    LAST_RECOVERY_SUCCESS.clear()
 
 
 def clear_recovery_throttle(
@@ -70,6 +72,7 @@ def clear_recovery_throttle(
         LAST_LOCAL_SYNC.pop(k, None)
         LAST_TAB_RECOVERY.pop(k, None)
         LAST_NEEDS_LOGIN.pop(k, None)
+        LAST_RECOVERY_SUCCESS.pop(k, None)
 
 
 def _remaining_cooldown(table: dict[str, float], key: str, seconds: float) -> int:
@@ -186,8 +189,34 @@ async def recover_session_on_401(
 
     session_key = resolve_session_throttle_key(account_id, cookie_id)
     lock = _get_session_lock(session_key)
+    wait_started_at = time.time()
 
     async with lock:
+        # 单飞复用：若等锁期间兄弟协程已完成续票或确认已登出，直接复用结果，严禁再跌落触发 Stage 2 刷页
+        recent_ok = LAST_RECOVERY_SUCCESS.get(session_key)
+        if recent_ok is not None and recent_ok[0] >= wait_started_at:
+            logger.info(
+                "账号 %s 复用同会话并发续票结果（stage=%s, changed=%d），跳过重复触发 Stage 2",
+                account_id,
+                recent_ok[1],
+                recent_ok[2],
+            )
+            return SessionRecoveryResult(
+                recovered=True,
+                stage=recent_ok[1],
+                needs_login=False,
+                changed_count=recent_ok[2],
+                via="single_flight_coalesced",
+            )
+        if LAST_NEEDS_LOGIN.get(session_key, 0.0) >= wait_started_at:
+            return SessionRecoveryResult(
+                recovered=False,
+                stage="local_sync",
+                needs_login=True,
+                via="single_flight_coalesced",
+                error="并发同会话已确认浏览器退出登录",
+            )
+
         local_sync_ok_without_login_err = True
         last_via: str | None = None
         last_err: str | None = None
@@ -240,6 +269,11 @@ async def recover_session_on_401(
 
             if br.get("ok") and changed_cnt > 0:
                 LAST_NEEDS_LOGIN.pop(session_key, None)
+                LAST_RECOVERY_SUCCESS[session_key] = (
+                    time.time(),
+                    "local_sync",
+                    changed_cnt,
+                )
                 logger.info(
                     "账号 %s 触发 401 后扩展纯本地同步到新 Cookie（变更 %d 个账号，reason=%s），准备原地重试",
                     account_id,
@@ -337,6 +371,11 @@ async def recover_session_on_401(
                     or (accept_updated_on_tab and tab_updated_cnt > 0)
                 ):
                     LAST_NEEDS_LOGIN.pop(session_key, None)
+                    LAST_RECOVERY_SUCCESS[session_key] = (
+                        time.time(),
+                        "force_tab",
+                        max(tab_changed_cnt, tab_updated_cnt),
+                    )
                     logger.info(
                         "账号 %s 归属浏览器后台刷新/新建 PG 标签页续票成功（变更 %d / 更新 %d，reason=%s），准备原地重试",
                         account_id,

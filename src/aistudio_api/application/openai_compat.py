@@ -196,6 +196,35 @@ def _content_parts_from_openai(content: Any) -> list[GeminiPart]:
                 from aistudio_api.api.schemas import GeminiFileData
 
                 parts.append(GeminiPart(fileData=GeminiFileData(fileUri=url)))
+        elif item_type in ("file", "input_file"):
+            file_box = item.get("file") if isinstance(item.get("file"), dict) else item
+            file_data = str(file_box.get("file_data") or "").strip()
+            file_url = str(
+                file_box.get("file_url") or item.get("file_url") or ""
+            ).strip()
+            filename = str(
+                file_box.get("filename") or item.get("filename") or ""
+            ).strip()
+            mime_hint = str(
+                file_box.get("mime_type") or item.get("mime_type") or ""
+            ).strip()
+            if file_data:
+                parsed = _parse_data_url(file_data)
+                if parsed is not None:
+                    mime, b64 = parsed
+                else:
+                    import mimetypes
+
+                    guessed = mimetypes.guess_type(filename)[0] if filename else None
+                    mime = mime_hint or guessed or "application/octet-stream"
+                    b64 = file_data
+                parts.append(
+                    GeminiPart(inlineData=GeminiInlineData(mimeType=mime, data=b64))
+                )
+            elif file_url:
+                from aistudio_api.api.schemas import GeminiFileData
+
+                parts.append(GeminiPart(fileData=GeminiFileData(fileUri=file_url)))
     return parts
 
 
@@ -1087,16 +1116,18 @@ def _convert_responses_content_parts(raw_content: Any) -> Any:
                 )
         elif ptype == "input_file":
             file_data = item.get("file_data")
+            file_url = item.get("file_url")
+            file_entry: dict[str, Any] = {}
             if isinstance(file_data, str) and file_data.strip():
-                parts.append(
-                    {
-                        "type": "file",
-                        "file": {
-                            "file_data": file_data.strip(),
-                            "filename": item.get("filename"),
-                        },
-                    }
-                )
+                file_entry["file_data"] = file_data.strip()
+            if isinstance(file_url, str) and file_url.strip():
+                file_entry["file_url"] = file_url.strip()
+            if item.get("filename"):
+                file_entry["filename"] = item.get("filename")
+            if item.get("mime_type"):
+                file_entry["mime_type"] = item.get("mime_type")
+            if file_entry:
+                parts.append({"type": "file", "file": file_entry})
         elif "text" in item and isinstance(item.get("text"), str):
             parts.append({"type": "text", "text": item["text"]})
     if len(parts) == 1 and parts[0].get("type") == "text":

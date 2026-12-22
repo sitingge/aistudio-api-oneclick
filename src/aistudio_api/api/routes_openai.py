@@ -221,6 +221,9 @@ def _build_stream_response(
         last_usage: dict[str, Any] | None = None
         recovered_usage: dict[str, Any] | None = None
         visible_chunks = 0
+        reasoning_chunks = 0
+        tool_call_index = 0
+        saw_tool_calls = False
 
         def _keepalive_sse() -> str:
             nonlocal role_sent
@@ -240,13 +243,26 @@ def _build_stream_response(
             )
 
         async def emit(delta: dict[str, Any]) -> AsyncGenerator[str, None]:
-            nonlocal role_sent, visible_chunks
+            nonlocal role_sent, visible_chunks, reasoning_chunks, tool_call_index, saw_tool_calls
             if not delta:
                 return
-            if delta.get("content") or delta.get("tool_calls"):
+            out_delta = dict(delta)
+            raw_tcs = out_delta.get("tool_calls")
+            if isinstance(raw_tcs, list) and raw_tcs:
+                reindexed_tcs: list[dict[str, Any]] = []
+                for tc in raw_tcs:
+                    if isinstance(tc, dict):
+                        reindexed_tcs.append({**tc, "index": tool_call_index})
+                        tool_call_index += 1
+                if reindexed_tcs:
+                    out_delta["tool_calls"] = reindexed_tcs
+                    saw_tool_calls = True
+            if out_delta.get("content") or out_delta.get("tool_calls"):
                 visible_chunks += 1
+            if out_delta.get("reasoning_content"):
+                reasoning_chunks += 1
             if not role_sent:
-                delta = {"role": "assistant", **delta}
+                out_delta = {"role": "assistant", **out_delta}
                 role_sent = True
             yield (
                 "data: "
@@ -255,7 +271,7 @@ def _build_stream_response(
                         chunk_id=chunk_id,
                         created=created,
                         model=requested_model,
-                        delta=delta,
+                        delta=out_delta,
                     ),
                     ensure_ascii=False,
                 )
@@ -327,7 +343,9 @@ def _build_stream_response(
         if client_disconnected:
             return
 
-        if stream_failure is not None and visible_chunks:
+        has_emitted_any = visible_chunks > 0 or reasoning_chunks > 0
+
+        if stream_failure is not None and has_emitted_any:
             from aistudio_api.infrastructure.utils.error_log import record_error
 
             logger.warning("OpenAI 流式转发异常: %s", stream_failure)
@@ -362,12 +380,25 @@ def _build_stream_response(
             yield "data: [DONE]\n\n"
             return
 
-        # 上游 0 正文（安全拦截 / 空候选 / 首包即错误）时，先改用非流式重试拿真实内容；
-        # 若已超时则不再二次阻塞等待，直接向前端报告超时中断。
+        # 上游 0 正文且 0 思考（安全拦截 / 空候选 / 首包即错误）时，先改用非流式重试拿真实内容；
+        # 仅思考流（reasoning_chunks > 0）不视为完全空流；且遇到计入额度的 503 高负载、401/403/429
+        # 或超时错误时严禁再做非流式补偿，防止重复扣额度或无意义放大失败。
+        _failure_text = str(stream_failure) if stream_failure is not None else ""
+        _non_recoverable_failure = stream_failure is not None and (
+            isinstance(stream_failure, TimeoutError)
+            or "计入账号额度" in _failure_text
+            or "experiencing high demand" in _failure_text.lower()
+            or "model is overloaded" in _failure_text.lower()
+            or "rate limit exceeded" in _failure_text.lower()
+            or "daily quota" in _failure_text.lower()
+            or "login redirect" in _failure_text.lower()
+            or "expired sessions" in _failure_text.lower()
+            or "region_not_supported" in _failure_text.lower()
+        )
         if (
-            visible_chunks == 0
+            not has_emitted_any
             and recover_empty is not None
-            and not isinstance(stream_failure, TimeoutError)
+            and not _non_recoverable_failure
         ):
             logger.warning(
                 "上游流式返回空内容(finish=%s, error=%s)，切换非流式补偿重试",
@@ -381,17 +412,19 @@ def _build_stream_response(
                 if isinstance(text, str) and text:
                     delta["content"] = text
                 tool_calls = recovered.get("tool_calls")
-                if isinstance(tool_calls, list) and tool_calls:
+                has_rec_tools = isinstance(tool_calls, list) and bool(tool_calls)
+                if has_rec_tools:
                     delta["tool_calls"] = tool_calls
                 if delta:
                     async for chunk in emit(delta):
                         yield chunk
+                    has_emitted_any = True
                 usage_payload = recovered.get("usage")
                 if isinstance(usage_payload, dict):
                     recovered_usage = usage_payload
-                finish_reason = "stop"
+                finish_reason = "tool_calls" if has_rec_tools else "stop"
 
-        if visible_chunks == 0 and stream_failure is not None:
+        if not has_emitted_any and stream_failure is not None:
             # 补偿也没救回来（或超时中断）：同时输出可读提示与标准 error 帧，确保酒馆等客户端立刻停止等待并显示提醒。
             from aistudio_api.infrastructure.utils.error_log import record_error
 
@@ -427,13 +460,15 @@ def _build_stream_response(
             yield "data: [DONE]\n\n"
             return
 
-        if visible_chunks == 0:
+        if not has_emitted_any:
             # 兜底：宁可给一句可读提示，也不要让客户端收到「流结束但零内容」。
             logger.warning("上游多次空响应，返回兜底提示文本: model=%s", requested_model)
             async for chunk in emit({"content": EMPTY_FALLBACK_TEXT}):
                 yield chunk
 
         final_finish = finish_reason or "stop"
+        if saw_tool_calls and final_finish == "stop":
+            final_finish = "tool_calls"
         if final_finish not in ("stop", "length", "tool_calls"):
             final_finish = "stop"
         yield (
@@ -646,13 +681,15 @@ async def _fake_stream_response(
             reasoning = message.get("reasoning_content")
             tool_calls = message.get("tool_calls")
             has_content = bool(raw_content) if isinstance(raw_content, (str, list)) else False
-            if not has_content and not tool_calls:
+            has_reasoning = isinstance(reasoning, str) and bool(reasoning)
+            if not has_content and not tool_calls and not has_reasoning:
                 # 假流式同样是「一次非流式取全量」，空内容会让客户端判定整轮失败。
                 logger.warning("假流式上游空响应，返回兜底提示: model=%s", requested_model)
                 raw_content = EMPTY_FALLBACK_TEXT
                 finish_reason = "stop"
             delay = sleep_seconds_for_chunk(flags)
             # 当间隔为 0（默认假流式）或包含 base64 媒体数据时一次性推出，避免切碎图片/音频载荷
+            text = ""
             if isinstance(raw_content, list):
                 pieces: list[Any] = [raw_content]
             else:
@@ -788,7 +825,21 @@ async def chat_completions(
     include_usage = _wants_usage(payload)
 
     try:
-        model_id = resolve_model_id(flags.model_hint or requested_model)
+        raw_model_hint = (flags.model_hint or requested_model or "").strip()
+        lower_raw_model = raw_model_hint.lower()
+        if "decision" in lower_raw_model:
+            return _error_response(
+                400,
+                f"模型 {raw_model_hint} 为决策评估模型，不支持 /v1/chat/completions；请改用原生端点 POST /v1beta/decisions",
+                request=request,
+            )
+        if "embedding" in lower_raw_model:
+            return _error_response(
+                400,
+                f"模型 {raw_model_hint} 为嵌入模型，不支持 /v1/chat/completions 对话接口；当前上游 MakerSuite 网关仅支持 GenerateContent / CountTokens / CreateDecision",
+                request=request,
+            )
+        model_id = resolve_model_id(raw_model_hint)
         lower_model = model_id.lower()
         if "decision" in lower_model:
             return _error_response(
@@ -966,9 +1017,15 @@ async def chat_completions(
     message = choice["message"]
     text = message.get("content")
     tool_calls = message.get("tool_calls")
-    if not (isinstance(text, (str, list)) and bool(text)) and not tool_calls:
+    reasoning_text = message.get("reasoning_content")
+    if (
+        not (isinstance(text, (str, list)) and bool(text))
+        and not tool_calls
+        and not (isinstance(reasoning_text, str) and bool(reasoning_text))
+    ):
         recovered = await _recover_empty()
         if recovered:
+            has_rec_tools = bool(recovered.get("tool_calls"))
             content = {
                 **content,
                 "choices": [
@@ -981,11 +1038,11 @@ async def chat_completions(
                             else None,
                             **(
                                 {"tool_calls": recovered["tool_calls"]}
-                                if recovered.get("tool_calls")
+                                if has_rec_tools
                                 else {}
                             ),
                         },
-                        "finish_reason": "stop",
+                        "finish_reason": "tool_calls" if has_rec_tools else "stop",
                     }
                 ],
                 "usage": recovered.get("usage") or content.get("usage"),
@@ -1720,7 +1777,21 @@ async def openai_responses(
     )
 
     try:
-        model_id = resolve_model_id(flags.model_hint or requested_model)
+        raw_model_hint = (flags.model_hint or requested_model or "").strip()
+        lower_raw_model = raw_model_hint.lower()
+        if "decision" in lower_raw_model:
+            return _error_response(
+                400,
+                f"模型 {raw_model_hint} 为决策评估模型，不支持 /v1/responses；请改用原生端点 POST /v1beta/decisions",
+                request=request,
+            )
+        if "embedding" in lower_raw_model:
+            return _error_response(
+                400,
+                f"模型 {raw_model_hint} 为嵌入模型，不支持 /v1/responses 对话接口；当前上游 MakerSuite 网关仅支持 GenerateContent / CountTokens / CreateDecision",
+                request=request,
+            )
+        model_id = resolve_model_id(raw_model_hint)
         chat_payload = responses_request_to_chat_payload(payload)
         gemini_req = openai_request_to_gemini(chat_payload, model_id)
         from aistudio_api.application.enhancements import apply_flags_to_request

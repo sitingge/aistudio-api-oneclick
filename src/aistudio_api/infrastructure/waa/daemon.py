@@ -136,7 +136,7 @@ class LocalSignerProcess:
                     self._active_proxy or "直连/TUN",
                     current_proxy or "直连/TUN",
                 )
-                await self.stop()
+                await self._stop_unlocked()
 
             bin_path = self._resolve_binary()
             if not (
@@ -209,7 +209,7 @@ class LocalSignerProcess:
                     ready.get("engine", "spidermonkey-152"),
                 )
             except Exception as exc:
-                await self.stop()
+                await self._stop_unlocked()
                 raise TransportError(f"本地 WAA 签名进程启动失败: {exc}") from exc
 
     async def _read_stdout_loop(self) -> None:
@@ -322,7 +322,7 @@ class LocalSignerProcess:
             raise TransportError(f"waa-signer IPC 请求超时 ({method})") from exc
         except (BrokenPipeError, ConnectionResetError, OSError) as exc:
             self._pending.pop(req_id, None)
-            await self.stop()
+            await self.stop(target_proc=proc)
             raise TransportError(f"waa-signer IPC 管道中断: {exc}") from exc
         except Exception:
             self._pending.pop(req_id, None)
@@ -347,11 +347,28 @@ class LocalSignerProcess:
                 self._active_proxy or "直连/TUN",
                 normalized or "直连/TUN",
             )
-            await self.stop()
+            await self._stop_unlocked()
             return True
 
-    async def stop(self) -> None:
-        """Gracefully shut down the local waa-signer child process."""
+    async def stop(
+        self, *, target_proc: asyncio.subprocess.Process | None = None
+    ) -> None:
+        """Gracefully shut down the local waa-signer child process.
+
+        Serialized with ``ensure_started`` via ``_start_lock`` so a late stop
+        on an older pipe error never kills a freshly spawned signer process.
+        """
+        self._ensure_loop_primitives()
+        assert self._start_lock is not None
+        async with self._start_lock:
+            await self._stop_unlocked(target_proc=target_proc)
+
+    async def _stop_unlocked(
+        self, *, target_proc: asyncio.subprocess.Process | None = None
+    ) -> None:
+        """Stop helper requiring ``_start_lock`` to be held by the caller."""
+        if target_proc is not None and self._proc is not target_proc:
+            return
         proc = self._proc
         self._proc = None
 

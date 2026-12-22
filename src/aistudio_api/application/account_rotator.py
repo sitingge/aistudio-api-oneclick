@@ -625,36 +625,40 @@ class AccountStats:
 
     def record_auth_error(self, model: str | None = None) -> None:
         now = time.time()
-        self.total_requests += 1
         self.total_errors += 1
         self.auth_errors += 1
         self.last_auth_error = now
         self.last_used = now
+        # 403 鉴权/WAA 重试未消耗上游模型配额，只记错误计数，不累加 requests
         m_stats = self.get_model_daily(model)
-        m_stats.requests += 1
         m_stats.errors += 1
 
     def record_session_expired(self, model: str | None = None) -> None:
         now = time.time()
-        self.total_requests += 1
         self.total_errors += 1
         self.auth_errors += 1
         self.session_expired = True
         self.last_session_expired = now
         self.last_auth_error = now
         self.last_used = now
+        # 401 登录态失效未消耗上游模型配额，只记错误计数，不累加 requests
         m_stats = self.get_model_daily(model)
-        m_stats.requests += 1
         m_stats.errors += 1
 
     def clear_cooldown(
-        self, model: str | None = None, *, reset_network: bool = False
+        self,
+        model: str | None = None,
+        *,
+        reset_network: bool = False,
+        preserve_drip: bool = False,
     ) -> None:
         """清除冷却与 429/403/失效锁定。
 
         默认只解除 429 冷却与规避窗口，保留网络故障计数（供调度打分与展示统计）；
-        显式重置（用户在号池页面点「清冷却」）时才会把网络故障计数一并归零。
+        显式重置（用户在号池页面点「清冷却」）时才会把网络故障计数一并归零；
+        ``preserve_drip=True`` 用于切号激活已可用账号时保留当日限流滴流态与次数。
         """
+        now = time.time()
         self.auth_errors = 0
         self.network_avoid_until = 0.0
         if reset_network:
@@ -665,14 +669,22 @@ class AccountStats:
             for key in self._quota_siblings(model):
                 if key in self.daily_models:
                     st = self.daily_models[key]
+                    if preserve_drip:
+                        if st.cooldown_until <= now:
+                            st.cooldown_until = 0.0
+                    else:
+                        st.cooldown_until = 0.0
+                        st.rate_limited = 0
+                        st.drip_mode = False
+        else:
+            for st in self.daily_models.values():
+                if preserve_drip:
+                    if st.cooldown_until <= now:
+                        st.cooldown_until = 0.0
+                else:
                     st.cooldown_until = 0.0
                     st.rate_limited = 0
                     st.drip_mode = False
-        else:
-            for st in self.daily_models.values():
-                st.cooldown_until = 0.0
-                st.rate_limited = 0
-                st.drip_mode = False
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -1480,25 +1492,95 @@ class AccountRotator:
         )
         self.save_state()
 
+    def _find_same_session_siblings(self, account_id: str) -> list[str]:
+        """找出与指定账号共享同一浏览器会话（相同 cookie_id 或 SAPISID/SID 锚点）的兄弟账号。"""
+        primary = self._store.get_account(account_id)
+        if primary is None:
+            return []
+        primary_cid = (primary.cookie_id or "").strip()
+        primary_anchor = ""
+        try:
+            from aistudio_api.infrastructure.account.cookie_parser import (
+                compute_session_anchor,
+                load_cookies_from_auth_file,
+            )
+
+            p_path = self._store.get_auth_path(account_id)
+            if p_path:
+                primary_anchor = compute_session_anchor(
+                    load_cookies_from_auth_file(p_path)
+                )
+        except Exception:
+            primary_anchor = ""
+        if not primary_cid and not primary_anchor:
+            return []
+
+        siblings: list[str] = []
+        for acc in self._store.list_accounts():
+            if acc.id == account_id:
+                continue
+            acc_cid = (acc.cookie_id or "").strip()
+            if primary_cid and acc_cid and acc_cid == primary_cid:
+                siblings.append(acc.id)
+                continue
+            if primary_anchor:
+                try:
+                    a_path = self._store.get_auth_path(acc.id)
+                    if a_path:
+                        a_anchor = compute_session_anchor(
+                            load_cookies_from_auth_file(a_path)
+                        )
+                        if a_anchor and a_anchor == primary_anchor:
+                            siblings.append(acc.id)
+                except Exception:
+                    continue
+        return siblings
+
     def record_session_expired(
         self,
         account_id: str,
         model: str | None = None,
+        *,
+        propagate_siblings: bool = True,
     ) -> None:
         if account_id not in self._stats:
             self._stats[account_id] = AccountStats(account_id=account_id)
         self._stats[account_id].record_session_expired(model)
         logger.error("账号 %s 登录态失效，已隔离", account_id)
+        if propagate_siblings:
+            sibling_ids = self._find_same_session_siblings(account_id)
+            marked_siblings: list[str] = []
+            now = time.time()
+            for sid in sibling_ids:
+                st = self._stats.setdefault(sid, AccountStats(account_id=sid))
+                if not st.session_expired:
+                    st.session_expired = True
+                    st.last_session_expired = now
+                    marked_siblings.append(sid)
+            if marked_siblings:
+                logger.warning(
+                    "同浏览器会话兄弟账号一并隔离，避免连环 401 重定向: primary=%s, siblings=%s",
+                    account_id,
+                    marked_siblings,
+                )
         self.save_state()
 
     def clear_cooldown(
-        self, account_id: str, model: str | None = None, *, reset_network: bool = False
+        self,
+        account_id: str,
+        model: str | None = None,
+        *,
+        reset_network: bool = False,
+        preserve_drip: bool = False,
     ) -> None:
         """清除指定账号的 429 锁定。"""
         if account_id not in self._stats:
             self._stats[account_id] = AccountStats(account_id=account_id)
-        self._stats[account_id].clear_cooldown(model, reset_network=reset_network)
-        logger.info("清除账号冷却: account=%s, model=%s", account_id, model)
+        self._stats[account_id].clear_cooldown(
+            model, reset_network=reset_network, preserve_drip=preserve_drip
+        )
+        if not preserve_drip:
+            logger.info("清除账号冷却: account=%s, model=%s", account_id, model)
         self.save_state()
 
     def clear_all_cooldowns(self, *, reset_network: bool = False) -> None:

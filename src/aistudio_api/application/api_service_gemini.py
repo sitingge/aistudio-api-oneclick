@@ -921,6 +921,7 @@ async def handle_attempt_exception(
     normalized_model: str | None,
     request_ctx: SessionContext | None = None,
     has_yielded_data: bool = False,
+    failover_attempt: int | None = None,
 ) -> bool:
     """Handle per-attempt error classification and account switching.
 
@@ -1045,7 +1046,10 @@ async def handle_attempt_exception(
             is_session_expired=True,
             expected_cookie_id=request_ctx.cookie_id if request_ctx else None,
         ):
-            logger.info("已切换账号重试 (%d/%d)", attempt + 1, MAX_RETRIES)
+            shown_failover = (
+                failover_attempt if failover_attempt is not None else attempt
+            ) + 1
+            logger.info("已切换账号重试 (%d/%d)", shown_failover, MAX_RETRIES)
             return True
         raise HTTPException(
             401,
@@ -1114,7 +1118,10 @@ async def handle_attempt_exception(
             failed_account_id=failed_id,
             expected_cookie_id=request_ctx.cookie_id if request_ctx else None,
         ):
-            logger.info("已切换账号重试 (%d/%d)", attempt + 1, MAX_RETRIES)
+            shown_failover = (
+                failover_attempt if failover_attempt is not None else attempt
+            ) + 1
+            logger.info("已切换账号重试 (%d/%d)", shown_failover, MAX_RETRIES)
             return True
         if verification_needed:
             from aistudio_api.domain.errors import is_captcha_challenge_payload
@@ -1189,10 +1196,13 @@ async def handle_attempt_exception(
         if not has_yielded_data and await try_switch_account(
             model=target_model, failed_account_id=failed_id
         ):
+            shown_failover = (
+                failover_attempt if failover_attempt is not None else attempt
+            ) + 1
             logger.warning(
                 "触发 429 限流 [%s]，切换账号重试 (%d/%d): model=%s",
                 quota_info.badge_label,
-                attempt + 1,
+                shown_failover,
                 MAX_RETRIES,
                 target_model,
             )
@@ -1437,6 +1447,24 @@ def _drop_max_output_tokens_if_unsupported(
     return req.model_copy(update={"generationConfig": next_cfg})
 
 
+def _is_pinned_ctx_usable(
+    pinned_ctx: SessionContext | None, model: str | None
+) -> bool:
+    """校验 403 同号重试锁定的会话是否仍然启用、未过期且未触发人工验证。"""
+    if pinned_ctx is None:
+        return False
+    acc_meta, acc_id = _request_account(pinned_ctx)
+    if acc_meta is not None:
+        if not acc_meta.enabled or bool(getattr(acc_meta, "needs_verification", False)):
+            return False
+        if not _is_request_generation_current(pinned_ctx):
+            return False
+    if acc_id and runtime_state.rotator is not None:
+        if not runtime_state.rotator.is_account_available(acc_id, model=model):
+            return False
+    return True
+
+
 async def _do_generate_content(
     model_path: str,
     req: GeminiGenerateContentRequest,
@@ -1471,6 +1499,7 @@ async def _do_generate_content(
                 model_path=model_path,
                 normalized_model=None,
                 request_ctx=_request_context_snapshot(client),
+                failover_attempt=failover_attempts,
             ):
                 if isinstance(
                     bind_exc,
@@ -1494,6 +1523,11 @@ async def _do_generate_content(
                 auth_manager.pinned_ctx = None
                 continue
             raise
+        if auth_manager.pinned_ctx is not None and not _is_pinned_ctx_usable(
+            auth_manager.pinned_ctx, norm_model
+        ):
+            auth_manager.pinned_ctx = None
+            auth_manager.current_prepared = None
         effective_ctx = auth_manager.pinned_ctx or (
             ensured_ctx
             if isinstance(ensured_ctx, SessionContext)
@@ -1665,6 +1699,7 @@ async def _do_generate_content(
                 model_path=model_path,
                 normalized_model=normalized.model if normalized else None,
                 request_ctx=request_ctx,
+                failover_attempt=failover_attempts,
             ):
                 # 403 与 429/账号故障切换单独计数，不占用普通失败重试预算。
                 if isinstance(
@@ -1744,6 +1779,7 @@ async def handle_gemini_generate_content(
     *,
     stream: bool,
     flags: EnhancementFlags | None = None,
+    allow_keepalive: bool = True,
 ):
     effective_flags = flags if flags is not None else resolve_flags(model_id=model_path)
     # 兜底：请求一进来就把「当前活跃账号」写入报错上下文，流式首轮失败也能归因到号
@@ -1786,6 +1822,8 @@ async def handle_gemini_generate_content(
             model_path=resolved_path,
             flags=effective_flags,
         )
+    if not allow_keepalive:
+        return await generate_complete(resolved_path, req, client, effective_flags)
     # 启动非流式生成任务并提供防 524 代理超时的保活机制 (NONSTREAM_KEEPALIVE)
     gen_task = asyncio.create_task(
         generate_complete(resolved_path, req, client, effective_flags)
@@ -2281,6 +2319,7 @@ def _build_gemini_streaming_response(
                         model_path=model_path,
                         normalized_model=None,
                         request_ctx=_request_context_snapshot(client),
+                        failover_attempt=failover_attempts,
                     ):
                         if isinstance(
                             bind_exc,
@@ -2304,6 +2343,11 @@ def _build_gemini_streaming_response(
                         auth_manager.pinned_ctx = None
                         continue
                     raise
+                if auth_manager.pinned_ctx is not None and not _is_pinned_ctx_usable(
+                    auth_manager.pinned_ctx, model_path
+                ):
+                    auth_manager.pinned_ctx = None
+                    auth_manager.current_prepared = None
                 effective_ctx = auth_manager.pinned_ctx or (
                     ensured_ctx
                     if isinstance(ensured_ctx, SessionContext)
@@ -2493,6 +2537,7 @@ def _build_gemini_streaming_response(
                         normalized_model=normalized.model if normalized else None,
                         request_ctx=request_ctx,
                         has_yielded_data=has_yielded_data,
+                        failover_attempt=failover_attempts,
                     ):
                         if isinstance(
                             exc,
@@ -2748,6 +2793,11 @@ async def handle_gemini_decisions(
         if ordinary_attempt >= budget_attempts:
             break
         ensured_ctx = await ensure_active_account(attempt, model=norm_model)
+        if auth_manager.pinned_ctx is not None and not _is_pinned_ctx_usable(
+            auth_manager.pinned_ctx, norm_model
+        ):
+            auth_manager.pinned_ctx = None
+            auth_manager.current_prepared = None
         effective_ctx = auth_manager.pinned_ctx or (
             ensured_ctx
             if isinstance(ensured_ctx, SessionContext)
@@ -2863,6 +2913,7 @@ async def handle_gemini_decisions(
                 model_path=norm_model,
                 normalized_model=norm_model,
                 request_ctx=request_ctx,
+                failover_attempt=failover_attempts,
             ):
                 if isinstance(
                     exc,
