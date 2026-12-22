@@ -128,8 +128,15 @@ async def lifespan(_app: FastAPI):
         checked_count = 0
         sem = asyncio.Semaphore(1)
 
+        from aistudio_api.infrastructure.gateway.ssl_context import (
+            get_shared_ssl_context,
+        )
+
         async with httpx.AsyncClient(
-            timeout=8.0, proxy=settings.proxy_url, follow_redirects=True
+            timeout=8.0,
+            proxy=settings.proxy_url,
+            follow_redirects=True,
+            verify=get_shared_ssl_context(http2=False),
         ) as probe_client:
 
             async def _check_one(a):
@@ -225,8 +232,15 @@ async def lifespan(_app: FastAPI):
                 now_ts = time.time()
                 seen_anchors: set[tuple[str, str]] = set()
                 accounts = account_store.list_accounts()
+                from aistudio_api.infrastructure.gateway.ssl_context import (
+                    get_shared_ssl_context,
+                )
+
                 async with httpx.AsyncClient(
-                    timeout=15.0, proxy=settings.proxy_url, follow_redirects=False
+                    timeout=15.0,
+                    proxy=settings.proxy_url,
+                    follow_redirects=False,
+                    verify=get_shared_ssl_context(http2=False),
                 ) as rot_client:
                     for acc in accounts:
                         if not acc.enabled:
@@ -313,7 +327,15 @@ async def lifespan(_app: FastAPI):
             await asyncio.sleep(sleep_for)
 
     async def _warmup_model_discovery() -> None:
-        """启动后后台预热上游模型列表，避免首笔聊天请求被同步拉取阻塞 6~8 秒。"""
+        """启动后后台预热共享 SSLContext 与上游模型列表，避免首笔聊天请求被同步阻塞。"""
+        try:
+            from aistudio_api.infrastructure.gateway.ssl_context import (
+                warmup_shared_ssl_contexts,
+            )
+
+            await asyncio.to_thread(warmup_shared_ssl_contexts)
+        except Exception as exc:
+            logger.debug("预热共享 SSLContext 失败: %s", exc)
         await asyncio.sleep(1.5)
         try:
             from aistudio_api.infrastructure.gateway.model_discovery import (
@@ -432,7 +454,10 @@ def _is_dump_excluded_path(path: str) -> bool:
 def _log_request_line(request: Request, path: str, response, elapsed_ms: float) -> None:
     """轮询类接口的 2xx 只记 debug，避免日志被前端刷新刷屏；出错照常 info/warning。"""
     status = response.status_code
-    if status < 400 and path.startswith(_QUIET_PATHS):
+    if status < 400 and (
+        path.startswith(_QUIET_PATHS)
+        or (request.method == "GET" and path == "/config/proxy")
+    ):
         logger.debug(
             "HTTP %s %s -> %d (%.1fms)", request.method, path, status, elapsed_ms
         )

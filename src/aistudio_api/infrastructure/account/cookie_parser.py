@@ -690,8 +690,15 @@ async def probe_account_emails_map(
     try:
         if client is not None:
             return await _do_fetch(client)
+        from aistudio_api.infrastructure.gateway.ssl_context import (
+            get_shared_ssl_context,
+        )
+
         async with httpx.AsyncClient(
-            timeout=8.0, proxy=settings.proxy_url, follow_redirects=True
+            timeout=8.0,
+            proxy=settings.proxy_url,
+            follow_redirects=True,
+            verify=get_shared_ssl_context(http2=False),
         ) as new_client:
             return await _do_fetch(new_client)
     except Exception as e:
@@ -762,8 +769,15 @@ async def probe_account_benefit_tier(
                 resp.text[:160],
             )
             return default
+        from aistudio_api.infrastructure.gateway.ssl_context import (
+            get_shared_ssl_context,
+        )
+
         async with httpx.AsyncClient(
-            timeout=10.0, proxy=settings.proxy_url, http2=True
+            timeout=10.0,
+            proxy=settings.proxy_url,
+            http2=True,
+            verify=get_shared_ssl_context(http2=True),
         ) as new_cli:
             resp = await new_cli.post(tier_url, headers=headers, content="[]")
             if resp.status_code == 200:
@@ -828,8 +842,15 @@ async def warmup_aistudio_session(
     try:
         if client is not None:
             return await _do(client)
+        from aistudio_api.infrastructure.gateway.ssl_context import (
+            get_shared_ssl_context,
+        )
+
         async with httpx.AsyncClient(
-            timeout=15.0, proxy=settings.proxy_url, follow_redirects=False
+            timeout=15.0,
+            proxy=settings.proxy_url,
+            follow_redirects=False,
+            verify=get_shared_ssl_context(http2=False),
         ) as new_client:
             return await _do(new_client)
     except Exception as exc:
@@ -895,8 +916,15 @@ async def probe_aistudio_session(
     try:
         if client is not None:
             return await _do_probe(client)
+        from aistudio_api.infrastructure.gateway.ssl_context import (
+            get_shared_ssl_context,
+        )
+
         async with httpx.AsyncClient(
-            timeout=10.0, proxy=settings.proxy_url, follow_redirects=False
+            timeout=10.0,
+            proxy=settings.proxy_url,
+            follow_redirects=False,
+            verify=get_shared_ssl_context(http2=False),
         ) as new_client:
             return await _do_probe(new_client)
     except Exception as e:
@@ -966,8 +994,14 @@ async def rotate_google_cookies(
     try:
         if client is not None:
             return await _do_rotate(client)
+        from aistudio_api.infrastructure.gateway.ssl_context import (
+            get_shared_ssl_context,
+        )
+
         async with httpx.AsyncClient(
-            timeout=timeout, proxy=settings.proxy_url
+            timeout=timeout,
+            proxy=settings.proxy_url,
+            verify=get_shared_ssl_context(http2=False),
         ) as new_client:
             return await _do_rotate(new_client)
     except Exception as e:
@@ -1008,7 +1042,15 @@ async def probe_google_accounts_infinite(
     auth_user_idx = 0
     consecutive_failures = 0
     try:
-        async with httpx.AsyncClient(timeout=10.0, proxy=proxy_url) as client:
+        from aistudio_api.infrastructure.gateway.ssl_context import (
+            get_shared_ssl_context,
+        )
+
+        async with httpx.AsyncClient(
+            timeout=10.0,
+            proxy=proxy_url,
+            verify=get_shared_ssl_context(http2=False),
+        ) as client:
             try:
                 emails_map = await probe_account_emails_map(
                     cookie_dict, auth_user="0", client=client

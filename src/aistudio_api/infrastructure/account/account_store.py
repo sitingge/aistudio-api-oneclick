@@ -231,12 +231,16 @@ class Registry:
         )
 
 
-def _invalidate_model_discovery_cache() -> None:
-    """账号增删、等级更新、启停或 Cookie 刷新后清掉模型发现缓存，避免旧列表滞留。"""
+def _invalidate_model_discovery_cache(*, only_if_degraded: bool = False) -> None:
+    """账号增删、等级更新、启停或凭据恢复后清掉模型发现缓存，避免旧列表滞留。
+
+    ``only_if_degraded=True`` 用于常规滚动 Cookie 回写：当现有缓存已健康完整时
+    不清空 600s TTL，仅在处于保底列表或存在拉取失败等级时立刻触发重新发现。
+    """
     try:
         from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 
-        model_discovery.invalidate_cache()
+        model_discovery.invalidate_cache(only_if_degraded=only_if_degraded)
     except Exception:
         pass
 
@@ -764,7 +768,8 @@ class AccountStore:
         if meta_changed:
             self._save_registry(registry)
         if updated_ids:
-            _invalidate_model_discovery_cache()
+            # 常规滚动 Cookie 回写不破坏健康缓存；仅当缓存处于保底或部分等级失败时立刻失效
+            _invalidate_model_discovery_cache(only_if_degraded=True)
         return updated_ids
 
     def get_auth_path(self, account_id: str) -> Path | None:

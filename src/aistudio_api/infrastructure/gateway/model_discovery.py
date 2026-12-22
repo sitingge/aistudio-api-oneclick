@@ -267,12 +267,26 @@ class ModelDiscoveryService:
     def failed_tiers(self) -> list[str]:
         return list(self._failed_tiers)
 
-    def invalidate_cache(self) -> None:
-        """Clear cached upstream model list so next discovery uses updated account/tier."""
+    def invalidate_cache(self, *, only_if_degraded: bool = False) -> bool:
+        """Clear cached upstream model list so next discovery uses updated account/tier.
+
+        When ``only_if_degraded=True``, skip invalidation if we already hold a healthy
+        non-fallback cache with zero failed tiers so routine rolling Set-Cookie writes
+        do not defeat the 600s SWR TTL on every request.
+        """
+        if (
+            only_if_degraded
+            and self._cached_models
+            and not self._is_fallback
+            and not self._failed_tiers
+            and self._last_fetched_at > 0
+        ):
+            return False
         self._last_fetched_at = 0.0
         self._is_fallback = False
         self._last_error = None
         self._failed_tiers = []
+        return True
 
     @staticmethod
     def _merge_discovered_models(
@@ -1004,11 +1018,19 @@ class ModelDiscoveryService:
 
         url = "https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/ListModels"
 
+        from aistudio_api.infrastructure.gateway.ssl_context import (
+            get_shared_ssl_context,
+        )
+
         async def _run_with_proxy(proxy_url: str | None) -> list[dict[str, object]]:
             pages: list[list[dict[str, object]]] = []
             seen_tokens: set[str] = set()
             page_token: str | None = None
-            async with httpx.AsyncClient(timeout=10.0, proxy=proxy_url) as client:
+            async with httpx.AsyncClient(
+                timeout=10.0,
+                proxy=proxy_url,
+                verify=get_shared_ssl_context(http2=False),
+            ) as client:
                 for _ in range(10):
                     body = (
                         "[]"
@@ -1088,8 +1110,16 @@ class ModelDiscoveryService:
         )
         from aistudio_api.config import settings
 
+        from aistudio_api.infrastructure.gateway.ssl_context import (
+            get_shared_ssl_context,
+        )
+
         url = "https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/ListQuotaModels"
-        async with httpx.AsyncClient(timeout=10.0, proxy=settings.proxy_url) as client:
+        async with httpx.AsyncClient(
+            timeout=10.0,
+            proxy=settings.proxy_url,
+            verify=get_shared_ssl_context(http2=False),
+        ) as client:
             resp = await client.post(url, headers=headers, content="[]")
             if resp.status_code == 200:
                 return self._parse_quota_models(resp.json())

@@ -72,11 +72,17 @@ def _build_env_proxy_mounts(
         return None
     if not env_proxies:
         return None
+    from aistudio_api.infrastructure.gateway.ssl_context import (
+        get_shared_ssl_context,
+    )
+
+    ssl_ctx = get_shared_ssl_context(http2=use_http2)
     mounts: dict[str, httpx.AsyncBaseTransport] = {}
     for pattern, proxy_url in env_proxies.items():
         if not proxy_url:
             continue
         mounts[pattern] = httpx.AsyncHTTPTransport(
+            verify=ssl_ctx,
             proxy=proxy_url,
             http2=use_http2,
             limits=limits,
@@ -299,8 +305,14 @@ class HTTPStreamTransport:
                 max_connections=50,
                 keepalive_expiry=60.0,
             )
+            from aistudio_api.infrastructure.gateway.ssl_context import (
+                get_shared_ssl_context,
+            )
+
+            ssl_ctx = get_shared_ssl_context(http2=use_http2)
             sock_opts = _build_keepalive_socket_options() or None
             transport = httpx.AsyncHTTPTransport(
+                verify=ssl_ctx,
                 proxy=effective_proxy or None,
                 http2=use_http2,
                 limits=limits,
@@ -316,6 +328,7 @@ class HTTPStreamTransport:
                     socket_options=sock_opts,
                 )
             self._client = httpx.AsyncClient(
+                verify=ssl_ctx,
                 timeout=httpx.Timeout(
                     timeout=None,
                     connect=20.0,
