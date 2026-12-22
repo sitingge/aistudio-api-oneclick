@@ -53,6 +53,7 @@ MANAGED_SYNC_DIRS: tuple[str, ...] = (
     "web/src",
     "extension",
     "extension-firefox",
+    "tests",
 )
 
 # Paths relative to project root that must NEVER be overwritten during update
@@ -1100,12 +1101,26 @@ def _check_release_update(
     pending_entries = [_release_to_entry(target)] if has_update else recent_entries[:3]
 
     effective_channel_label = "测试版" if target_is_pre else "稳定版"
+    local_is_pre = bool(local.get("release_prerelease")) or (
+        "beta" in local_tag.lower() if local_tag else local.get("channel") == "beta"
+    )
+    local_release_type = "beta" if local_is_pre else "stable"
+    effective_release_type = "beta" if target_is_pre else "stable"
+    is_channel_switch = bool(local_tag) and (local_release_type != effective_release_type)
+    switch_direction = (
+        ("to_beta" if effective_release_type == "beta" else "to_stable")
+        if is_channel_switch
+        else ""
+    )
     return {
         "ok": True,
         "source": "release",
         "channel": channel,
-        "effective_release_type": "beta" if target_is_pre else "stable",
+        "local_release_type": local_release_type,
+        "effective_release_type": effective_release_type,
         "effective_release_label": effective_channel_label,
+        "is_channel_switch": is_channel_switch,
+        "switch_direction": switch_direction,
         "has_update": has_update,
         "app_version": app_version,
         "version_summary": version_summary,

@@ -418,7 +418,13 @@ function Invoke-CheckAndUpdate {
             Write-Tag "版本" "最新稳定版: $stTag  |  最新测试版: $btTag" DarkGray
         }
 
-        if ($info.has_update) {
+        if ($info.is_channel_switch) {
+            if ($info.switch_direction -eq "to_beta") {
+                Write-Tag "切换" "可将当前程序一键原地切换为测试版（保留 data/ 账号与 config.yaml，无需另下整包）！" Yellow
+            } else {
+                Write-Tag "切换" "可将当前程序一键原地切回稳定版（自动切回 FF152 签名器并保留全部数据与配置）！" Yellow
+            }
+        } elseif ($info.has_update) {
             Write-Tag "NEW" "检测到上游有新版本可更新！" Yellow
         } else {
             Write-Tag "OK" "当前已是该通道最新版本。" Green

@@ -45,6 +45,38 @@ const selectedChannel = ref<'stable' | 'beta'>(
 
 const isReleaseMode = computed(() => data.value?.source === 'release')
 
+const localReleaseType = computed<'stable' | 'beta'>(() => {
+  if (data.value?.local_release_type === 'beta') return 'beta'
+  if (data.value?.local?.release_prerelease) return 'beta'
+  if ((data.value?.local?.release_tag || '').toLowerCase().includes('beta')) return 'beta'
+  return 'stable'
+})
+
+const isChannelSwitch = computed(() => Boolean(data.value?.is_channel_switch))
+
+const switchDirection = computed<'to_beta' | 'to_stable' | ''>(() => {
+  if (data.value?.switch_direction) return data.value.switch_direction
+  if (!isChannelSwitch.value) return ''
+  return data.value?.effective_release_type === 'beta' ? 'to_beta' : 'to_stable'
+})
+
+const actionButtonText = computed(() => {
+  if (restarting.value) return '正在自动重启...'
+  if (switchDirection.value === 'to_beta') return '一键切换为测试版'
+  if (switchDirection.value === 'to_stable') return '一键切回稳定版'
+  return '立即拉取更新'
+})
+
+const statusBannerTitle = computed(() => {
+  if (switchDirection.value === 'to_beta') {
+    return '可一键原地切换为测试版（保留全部账号与配置，无需另下压缩包）'
+  }
+  if (switchDirection.value === 'to_stable') {
+    return '可一键原地切回稳定版（自动切换签名器并保留全部账号与配置）'
+  }
+  return data.value?.has_update ? '发现上游新版本，可立即拉取更新' : '当前已是该通道最新版本'
+})
+
 const appVersionLabel = computed(() => {
   const v = data.value?.app_version || data.value?.local?.app_version || '0.1.0'
   return v.startsWith('v') ? v : `v${v}`
@@ -233,15 +265,27 @@ watch(
     @update:model-value="emit('update:modelValue', $event)"
   >
     <div class="space-y-4 text-sm">
-      <!-- Release 更新通道切换 -->
+      <!-- Release 更新通道切换（支持单套程序原地互切稳定版 / 测试版） -->
       <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-50/70 dark:bg-slate-800/50 px-3.5 py-2.5">
         <div class="space-y-0.5">
-          <div class="text-xs font-semibold text-slate-800 dark:text-slate-100">更新通道（GitHub Releases）</div>
+          <div class="flex flex-wrap items-center gap-2 text-xs font-semibold text-slate-800 dark:text-slate-100">
+            <span>版本通道（原地无缝切换，无需下载两套）</span>
+            <span
+              :class="[
+                'rounded-full px-2 py-0.5 text-[10px] font-semibold',
+                localReleaseType === 'beta'
+                  ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                  : 'bg-brand-500/15 text-brand-700 dark:text-brand-300',
+              ]"
+            >
+              当前运行：{{ localReleaseType === 'beta' ? '测试版' : '稳定版' }}
+            </span>
+          </div>
           <div class="text-[11px] text-slate-500 dark:text-slate-400">
             {{
               selectedChannel === 'beta'
-                ? '测试版通道：自动跟进最新测试版；当测试版转正发布新版稳定版时，自动跟进最新稳定版'
-                : '稳定版通道：仅跟进正式稳定版（SpiderMonkey 152），不自动接收测试版'
+                ? '测试版：跟进最新测试版；测试版转正发布新版稳定版后自动归位最新稳定版。随时可点左侧切回稳定版。'
+                : '稳定版：仅跟进正式稳定版（SpiderMonkey 152）。想体验新特性可点右侧一键原地切换为测试版。'
             }}
           </div>
         </div>
@@ -309,7 +353,7 @@ watch(
           <CheckCircle2 v-else class="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
           <div>
             <div class="font-semibold text-xs sm:text-sm">
-              {{ data.has_update ? '发现上游新版本，可立即拉取更新' : '当前已是最新版本' }}
+              {{ statusBannerTitle }}
             </div>
             <div class="text-[11px] opacity-80">
               <template v-if="isReleaseMode">
@@ -507,7 +551,7 @@ watch(
             @click="handleApplyUpdate"
           >
             <Download class="w-3.5 h-3.5" />
-            <span>{{ restarting ? '正在自动重启...' : '立即拉取更新' }}</span>
+            <span>{{ actionButtonText }}</span>
           </Button>
         </div>
       </div>

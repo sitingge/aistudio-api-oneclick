@@ -227,8 +227,11 @@ export interface SystemUpdateCheckResponse {
   ok: boolean
   source?: 'release' | 'branch'
   channel?: 'stable' | 'beta'
+  local_release_type?: 'stable' | 'beta'
   effective_release_type?: 'stable' | 'beta'
   effective_release_label?: string
+  is_channel_switch?: boolean
+  switch_direction?: 'to_beta' | 'to_stable' | ''
   has_update: boolean
   app_version?: string
   version_summary?: string
