@@ -35,8 +35,8 @@ from typing import Any
 DEFAULT_REPO = "sitingge/aistudio-api-oneclick"
 DEFAULT_BRANCH = "save"
 DEFAULT_CHANNEL = "stable"
-UPDATER_PROTOCOL_VERSION = 3
-USER_AGENT = "aistudio-api-oneclick-updater/3.0"
+UPDATER_PROTOCOL_VERSION = 4
+USER_AGENT = "aistudio-api-oneclick-updater/4.0"
 GITHUB_MIRRORS: tuple[str, ...] = (
     "",
     "https://ghfast.top/",
@@ -421,7 +421,12 @@ def read_local_version_info(root: Path) -> dict[str, Any]:
                 sha = str(data.get("commit_sha") or "").strip().lower()
                 rel_tag = str(data.get("release_tag") or "").strip()
                 commit_ts = _parse_iso_ts(
-                    str(data.get("release_published_at") or data.get("commit_date") or "")
+                    str(
+                        data.get("release_updated_at")
+                        or data.get("release_published_at")
+                        or data.get("commit_date")
+                        or ""
+                    )
                 )
                 applied_ts = _parse_iso_ts(str(data.get("applied_at") or ""))
                 ts_candidates = [t for t in (commit_ts, applied_ts) if t is not None]
@@ -431,6 +436,7 @@ def read_local_version_info(root: Path) -> dict[str, Any]:
                     "version_summary": version_summary,
                     "channel": _normalize_channel(str(data.get("channel") or resolved_channel)),
                     "release_tag": rel_tag or vfields.get("release_tag", ""),
+                    "release_asset_id": str(data.get("release_asset_id") or "").strip(),
                     "release_prerelease": bool(
                         data.get("release_prerelease")
                         if data.get("release_prerelease") is not None
@@ -697,6 +703,8 @@ def _normalize_release_record(raw: dict[str, Any]) -> dict[str, Any] | None:
     prerelease = bool(raw.get("prerelease"))
     published_at = str(raw.get("published_at") or raw.get("created_at") or "").strip()
     published_ts = _parse_iso_ts(published_at) or 0.0
+    effective_at = published_at
+    effective_ts = published_ts
     html_url = str(raw.get("html_url") or "").strip()
     zipball_url = str(raw.get("zipball_url") or "").strip()
     assets: list[dict[str, Any]] = []
@@ -705,12 +713,19 @@ def _normalize_release_record(raw: dict[str, Any]) -> dict[str, Any] | None:
             continue
         a_name = str(asset.get("name") or "").strip()
         a_url = str(asset.get("browser_download_url") or "").strip()
+        a_upd = str(asset.get("updated_at") or asset.get("created_at") or "").strip()
+        a_upd_ts = _parse_iso_ts(a_upd) or 0.0
+        if a_name.lower().endswith(".zip") and a_upd_ts > effective_ts:
+            effective_ts = a_upd_ts
+            effective_at = a_upd
         if a_name and a_url:
             assets.append(
                 {
+                    "id": str(asset.get("id") or "").strip(),
                     "name": a_name,
                     "label": str(asset.get("label") or "").strip(),
                     "size": int(asset.get("size") or 0),
+                    "updated_at": a_upd,
                     "browser_download_url": a_url,
                 }
             )
@@ -719,9 +734,9 @@ def _normalize_release_record(raw: dict[str, Any]) -> dict[str, Any] | None:
         "name": name,
         "body": body,
         "prerelease": prerelease,
-        "published_at": published_at,
-        "published_ts": published_ts,
-        "published_local": _format_local_time(published_at),
+        "published_at": effective_at,
+        "published_ts": effective_ts,
+        "published_local": _format_local_time(effective_at),
         "html_url": html_url,
         "zipball_url": zipball_url,
         "assets": assets,
@@ -1071,12 +1086,31 @@ def _check_release_update(
     target_date_local = str(target.get("published_local") or _format_local_time(target_date_iso))
     target_ts = float(target.get("published_ts") or _parse_iso_ts(target_date_iso) or 0.0)
     asset_url, asset_name, asset_size = _select_release_zip_asset(target)
+    asset_id = ""
+    for a in target.get("assets") or []:
+        if isinstance(a, dict) and str(a.get("browser_download_url") or "") == asset_url:
+            asset_id = str(a.get("id") or "").strip()
+            break
     target_html_url = str(target.get("html_url") or f"{releases_url}/tag/{target_tag}")
 
     local_tag = str(local.get("release_tag") or "").strip()
+    local_asset_id = str(local.get("release_asset_id") or "").strip()
     local_ts = local.get("updated_ts")
     if local_tag:
-        has_update = local_tag.lower() != target_tag.lower()
+        if local_tag.lower() != target_tag.lower():
+            has_update = True
+        elif asset_id and local_asset_id and asset_id != local_asset_id:
+            # 同名 Release 重新上传了新版压缩包（asset_id 变化）
+            has_update = True
+        elif (
+            isinstance(local_ts, (int, float))
+            and target_ts > 0
+            and (target_ts - float(local_ts)) > 60.0
+        ):
+            # 同名 Release 的更新时间/资产上传时间晚于本地安装时间超过 60 秒
+            has_update = True
+        else:
+            has_update = False
     else:
         # 旧版（无 release_tag 记录）默认提示可升级到最新 Release
         has_update = True
@@ -1097,8 +1131,20 @@ def _check_release_update(
             "message": msg,
         }
 
-    recent_entries = [_release_to_entry(r) for r in releases[:8]]
-    pending_entries = [_release_to_entry(target)] if has_update else recent_entries[:3]
+    # 按当前通道组织更新记录：永远将当前目标 Release 排在最顶部，稳定版通道只展示稳定版历史
+    sorted_all = sorted(
+        releases,
+        key=lambda r: float(r.get("published_ts") or 0.0),
+        reverse=True,
+    )
+    if channel == "stable":
+        ordered_for_display = [r for r in sorted_all if not r.get("prerelease")]
+    else:
+        ordered_for_display = [target] + [
+            r for r in sorted_all if str(r.get("tag_name") or "") != target_tag
+        ]
+    recent_entries = [_release_to_entry(r) for r in ordered_for_display[:8]]
+    pending_entries = [_release_to_entry(target)] if has_update else recent_entries[:5]
 
     effective_channel_label = "测试版" if target_is_pre else "稳定版"
     local_is_pre = bool(local.get("release_prerelease")) or (
@@ -1138,6 +1184,7 @@ def _check_release_update(
             "date_iso": target_date_iso,
             "date_local": target_date_local,
             "message": f"{target_title}\n{target_body}".strip() if target_body else target_title,
+            "asset_id": asset_id,
             "asset_name": asset_name,
             "asset_size": asset_size,
             "asset_url": asset_url,
@@ -1459,8 +1506,10 @@ def _save_update_state(
         "channel": _normalize_channel(channel),
         "release_tag": tag_name,
         "release_name": str(remote.get("name") or tag_name),
+        "release_asset_id": str(remote.get("asset_id") or ""),
         "release_prerelease": bool(remote.get("prerelease")),
         "release_published_at": str(remote.get("date_iso") or ""),
+        "release_updated_at": str(remote.get("date_iso") or ""),
         "commit_sha": str(remote.get("commit_sha") or tag_name),
         "short_sha": str(remote.get("short_sha") or tag_name),
         "commit_date": str(remote.get("date_iso") or ""),

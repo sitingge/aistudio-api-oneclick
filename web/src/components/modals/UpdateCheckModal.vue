@@ -553,6 +553,17 @@ watch(
             <Download class="w-3.5 h-3.5" />
             <span>{{ actionButtonText }}</span>
           </Button>
+          <Button
+            v-else-if="data?.ok"
+            variant="outline"
+            size="sm"
+            :loading="applying || restarting"
+            title="即使版本号相同，也可强制重新下载并同步当前通道最新压缩包"
+            @click="handleApplyUpdate"
+          >
+            <Download class="w-3.5 h-3.5" />
+            <span>{{ restarting ? '正在自动重启...' : '强制重新同步' }}</span>
+          </Button>
         </div>
       </div>
     </template>

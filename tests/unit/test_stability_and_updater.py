@@ -268,3 +268,75 @@ def test_updater_v3_release_dual_channel_selection_rules(tmp_path):
     )
     assert r_stable_3["remote"]["tag_name"] == "v2026.12.28-stable"
     assert r_beta_3["remote"]["tag_name"] == "v2027.01.02-beta"
+
+
+def test_updater_v4_same_tag_asset_refresh_and_channel_changelog_order(tmp_path):
+    import json
+
+    project_root = Path(__file__).resolve().parents[2]
+    updater = _load_updater(project_root)
+
+    # 模拟本地安装了 15:04 的 v2026.12.22-beta
+    (tmp_path / "data").mkdir(parents=True)
+    (tmp_path / "data" / "update_state.json").write_text(
+        json.dumps(
+            {
+                "channel": "beta",
+                "release_tag": "v2026.12.22-beta",
+                "release_asset_id": "1001",
+                "release_published_at": "2026-12-22T07:04:00Z",
+                "release_updated_at": "2026-12-22T07:04:00Z",
+                "release_prerelease": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 同名 tag 原地刷新了新资产 (15:51, asset_id=1002)，即便 stable 更新时间也在列表前面
+    releases = [
+        {
+            "tag_name": "v2026.12.22-stable",
+            "name": "v2026.12.22 稳定版",
+            "body": "稳定版说明",
+            "prerelease": False,
+            "published_at": "2026-12-22T07:50:56Z",
+            "assets": [
+                {
+                    "id": 999,
+                    "name": "aistudio-api-oneclick-stable.zip",
+                    "updated_at": "2026-12-22T07:50:56Z",
+                    "browser_download_url": "https://example.com/stable.zip",
+                }
+            ],
+        },
+        {
+            "tag_name": "v2026.12.22-beta",
+            "name": "v2026.12.22 测试版",
+            "body": "测试版新修复",
+            "prerelease": True,
+            "published_at": "2026-12-22T07:04:00Z",
+            "assets": [
+                {
+                    "id": 1002,
+                    "name": "aistudio-api-oneclick-beta.zip",
+                    "updated_at": "2026-12-22T07:51:05Z",
+                    "browser_download_url": "https://example.com/beta.zip",
+                }
+            ],
+        },
+    ]
+
+    # 1. 同名 tag 但资产更新了 -> 必须检测到 has_update=True，且测试版排在更新记录第 1 条！
+    res_beta = updater.check_upstream_update(
+        tmp_path, channel="beta", releases_override=releases
+    )
+    assert res_beta["ok"] is True
+    assert res_beta["has_update"] is True
+    assert res_beta["remote"]["tag_name"] == "v2026.12.22-beta"
+    assert res_beta["recent_commits"][0]["sha"] == "v2026.12.22-beta"
+
+    # 2. 稳定版通道的 recent_commits 仅包含稳定版，不混入测试版
+    res_stable = updater.check_upstream_update(
+        tmp_path, channel="stable", releases_override=releases
+    )
+    assert all("beta" not in c["sha"] for c in res_stable["recent_commits"])
