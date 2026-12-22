@@ -1515,12 +1515,32 @@ async def _do_generate_content(
             )
             force_recreate = auth_manager.force_recreate_signer
             auth_manager.force_recreate_signer = False
+            reused_cached_prepared = (
+                auth_manager.current_prepared is not None
+                and not force_recreate
+                and _is_prepared_binding_current(auth_manager.current_prepared)
+            )
+            t_sign_start = time.perf_counter()
             prepared = await _prepare_content_request(
                 client,
                 normalized,
                 auth_manager.current_prepared,
                 force_recreate_signer=force_recreate,
                 ctx=effective_ctx,
+            )
+            sign_elapsed_ms = (time.perf_counter() - t_sign_start) * 1000.0
+            sign_pool_state = (
+                "cached"
+                if reused_cached_prepared
+                else str(
+                    getattr(
+                        getattr(getattr(client, "session", None), "_signer", None),
+                        "last_pool_state",
+                        "",
+                    )
+                    or ""
+                )
+                or None
             )
             request_ctx = prepared.ctx or effective_ctx
             auth_manager.current_prepared = prepared
@@ -1537,6 +1557,8 @@ async def _do_generate_content(
             activity_log.mark_upstream_start(
                 model=normalized.model,
                 attempt=attempt + 1,
+                sign_ms=sign_elapsed_ms,
+                sign_pool_state=sign_pool_state,
             )
             output = await client.generate_content(
                 model=normalized.model, prepared=prepared
@@ -2292,12 +2314,32 @@ def _build_gemini_streaming_response(
                 try:
                     force_recreate = auth_manager.force_recreate_signer
                     auth_manager.force_recreate_signer = False
+                    reused_cached_prepared = (
+                        auth_manager.current_prepared is not None
+                        and not force_recreate
+                        and _is_prepared_binding_current(auth_manager.current_prepared)
+                    )
+                    t_sign_start = time.perf_counter()
                     prepared = await _prepare_content_request(
                         client,
                         normalized,
                         auth_manager.current_prepared,
                         force_recreate_signer=force_recreate,
                         ctx=effective_ctx,
+                    )
+                    sign_elapsed_ms = (time.perf_counter() - t_sign_start) * 1000.0
+                    sign_pool_state = (
+                        "cached"
+                        if reused_cached_prepared
+                        else str(
+                            getattr(
+                                getattr(getattr(client, "session", None), "_signer", None),
+                                "last_pool_state",
+                                "",
+                            )
+                            or ""
+                        )
+                        or None
                     )
                     request_ctx = prepared.ctx or effective_ctx
                     auth_manager.current_prepared = prepared
@@ -2316,6 +2358,8 @@ def _build_gemini_streaming_response(
                         _act_id,
                         model=normalized.model,
                         attempt=stream_attempt + 1,
+                        sign_ms=sign_elapsed_ms,
+                        sign_pool_state=sign_pool_state,
                     )
                     async with aclosing(
                         client.stream_generate_content(

@@ -312,7 +312,22 @@ async def lifespan(_app: FastAPI):
                 logger.debug("后台 Cookie 轮换巡检异常: %s", e)
             await asyncio.sleep(sleep_for)
 
+    async def _warmup_model_discovery() -> None:
+        """启动后后台预热上游模型列表，避免首笔聊天请求被同步拉取阻塞 6~8 秒。"""
+        await asyncio.sleep(1.5)
+        try:
+            from aistudio_api.infrastructure.gateway.model_discovery import (
+                model_discovery,
+            )
+
+            await model_discovery.get_models(session=client.session)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("启动预热上游模型列表失败: %s", exc)
+
     tier_task = asyncio.create_task(_auto_refresh_tiers())
+    model_warmup_task = asyncio.create_task(_warmup_model_discovery())
     # 停用 Python 后端直连 accounts.google.com/RotateCookies 的独立轮换循环，
     # 避免 Python httpx TLS + 伪造 Firefox UA 与真实浏览器争抢轮换 PSIDTS 触发 Google 风控登出。
     rotate_task = None
@@ -344,7 +359,14 @@ async def lifespan(_app: FastAPI):
     stream_replay_hub.clear_all()
     complete_replay_hub.clear_all()
     stop_windows_proxy_watcher()
-    for bg_task in (tier_task, rotate_task, keepalive_task, silent_task, api_key_expiry_task):
+    for bg_task in (
+        tier_task,
+        model_warmup_task,
+        rotate_task,
+        keepalive_task,
+        silent_task,
+        api_key_expiry_task,
+    ):
         if bg_task and not bg_task.done():
             bg_task.cancel()
     if client:

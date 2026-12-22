@@ -25,12 +25,31 @@ const totalMs = computed(() => {
   return props.item.duration_ms ?? props.item.elapsed_ms ?? null
 })
 
+const signPoolLabel = computed(() => {
+  const s = props.item.sign_pool_state
+  if (s === 'hot') return '热签'
+  if (s === 'cold') return '冷启动'
+  if (s === 'cached') return '缓存签名'
+  return '签名'
+})
+
 const latencyBreakdown = computed(() => {
   const total = totalMs.value
   if (total === null || total <= 0) return null
   const prepare = Math.max(0, props.item.prepare_ms ?? 0)
+  const hasSign = props.item.sign_ms !== null && props.item.sign_ms !== undefined
+  const sign = hasSign ? Math.max(0, Math.min(prepare, props.item.sign_ms ?? 0)) : 0
+  const preSign = hasSign
+    ? Math.max(0, props.item.pre_sign_ms ?? (prepare - sign))
+    : 0
+  const showSplitPrepare = hasSign && preSign >= 50
   const ttft = props.item.ttft_ms ?? null
-  const waitFirst = ttft !== null ? Math.max(0, ttft - prepare) : 0
+  const waitFirst =
+    props.item.upstream_wait_ms !== null && props.item.upstream_wait_ms !== undefined
+      ? Math.max(0, props.item.upstream_wait_ms)
+      : ttft !== null
+        ? Math.max(0, ttft - prepare)
+        : 0
   const generation =
     props.item.generation_ms !== null && props.item.generation_ms !== undefined
       ? Math.max(0, props.item.generation_ms)
@@ -42,9 +61,15 @@ const latencyBreakdown = computed(() => {
   const base = Math.max(total, sum, 1)
   return {
     prepare,
+    preSign,
+    sign,
+    hasSign,
+    showSplitPrepare,
     waitFirst,
     generation,
     preparePct: Math.min(100, (prepare / base) * 100),
+    preSignPct: Math.min(100, (preSign / base) * 100),
+    signPct: Math.min(100, (sign / base) * 100),
     waitFirstPct: Math.min(100, (waitFirst / base) * 100),
     generationPct: Math.min(100, (generation / base) * 100),
     hasTtft: ttft !== null,
@@ -93,37 +118,70 @@ const cleanRequested = computed(() => (props.item.requested_model || '').replace
         </span>
       </div>
       <div class="h-2 w-full rounded-full bg-slate-200/80 overflow-hidden flex">
+        <template v-if="latencyBreakdown.showSplitPrepare">
+          <div
+            v-if="latencyBreakdown.preSign > 0"
+            class="bg-violet-400 h-full transition-all"
+            :style="{ width: `${Math.max(latencyBreakdown.preSignPct, 2)}%` }"
+            :title="`前序准备(路由/解析/队列): ${fmtMs(latencyBreakdown.preSign)}`"
+          />
+          <div
+            v-if="latencyBreakdown.sign > 0"
+            class="bg-amber-400 h-full transition-all"
+            :style="{ width: `${Math.max(latencyBreakdown.signPct, 2)}%` }"
+            :title="`${signPoolLabel}: ${fmtMs(latencyBreakdown.sign)}`"
+          />
+        </template>
         <div
-          v-if="latencyBreakdown.prepare > 0"
+          v-else-if="latencyBreakdown.prepare > 0"
           class="bg-amber-400 h-full transition-all"
           :style="{ width: `${Math.max(latencyBreakdown.preparePct, 2)}%` }"
-          :title="`准备/签名: ${fmtMs(latencyBreakdown.prepare)}`"
+          :title="
+            latencyBreakdown.hasSign
+              ? `准备/签名: ${fmtMs(latencyBreakdown.prepare)}（${signPoolLabel} ${fmtMs(latencyBreakdown.sign)}）`
+              : `准备/签名: ${fmtMs(latencyBreakdown.prepare)}`
+          "
         />
         <div
           v-if="latencyBreakdown.waitFirst > 0"
           class="bg-sky-500 h-full transition-all"
           :style="{ width: `${Math.max(latencyBreakdown.waitFirstPct, 2)}%` }"
-          :title="`等待首包: ${fmtMs(latencyBreakdown.waitFirst)}`"
+          :title="`上游等待首包: ${fmtMs(latencyBreakdown.waitFirst)}（TTFT ${fmtMs(item.ttft_ms)}）`"
         />
         <div
           v-if="latencyBreakdown.generation > 0"
           class="bg-emerald-500 h-full transition-all"
           :style="{ width: `${Math.max(latencyBreakdown.generationPct, 2)}%` }"
-          :title="`生成输出: ${fmtMs(latencyBreakdown.generation)}`"
+          :title="`首包到完成: ${fmtMs(latencyBreakdown.generation)}`"
         />
       </div>
       <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-slate-500 font-mono">
+        <span v-if="latencyBreakdown.showSplitPrepare" class="inline-flex items-center gap-1">
+          <span class="w-2 h-2 rounded-full bg-violet-400 shrink-0" />
+          前序准备 {{ fmtMs(latencyBreakdown.preSign) }}
+        </span>
         <span class="inline-flex items-center gap-1">
           <span class="w-2 h-2 rounded-full bg-amber-400 shrink-0" />
-          准备/签名 {{ fmtMs(item.prepare_ms) }}
+          <template v-if="latencyBreakdown.showSplitPrepare">
+            {{ signPoolLabel }} {{ fmtMs(latencyBreakdown.sign) }}
+          </template>
+          <template v-else>
+            准备/签名 {{ fmtMs(item.prepare_ms) }}
+            <template v-if="latencyBreakdown.hasSign">
+              ({{ signPoolLabel }} {{ fmtMs(latencyBreakdown.sign) }})
+            </template>
+          </template>
         </span>
         <span class="inline-flex items-center gap-1">
           <span class="w-2 h-2 rounded-full bg-sky-500 shrink-0" />
-          首包响应(TTFT) {{ fmtMs(item.ttft_ms) }}
+          等待首包 {{ fmtMs(latencyBreakdown.waitFirst) }}
+          <template v-if="latencyBreakdown.hasTtft">
+            (TTFT {{ fmtMs(item.ttft_ms) }})
+          </template>
         </span>
         <span class="inline-flex items-center gap-1">
           <span class="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
-          首包到完成 {{ fmtMs(item.generation_ms) }}
+          首包到完成 {{ fmtMs(latencyBreakdown.generation) }}
         </span>
       </div>
     </div>
@@ -143,6 +201,9 @@ const cleanRequested = computed(() => (props.item.requested_model || '').replace
         </div>
         <div class="text-[10px] text-slate-400">
           准备 {{ fmtMs(item.prepare_ms) }}
+          <template v-if="item.sign_ms !== null && item.sign_ms !== undefined">
+            · {{ signPoolLabel }} {{ fmtMs(item.sign_ms) }}
+          </template>
         </div>
       </div>
       <div class="rounded-lg border border-slate-200/80 bg-white px-2.5 py-2">

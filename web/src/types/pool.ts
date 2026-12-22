@@ -318,6 +318,10 @@ export interface ActivityEntry {
   finished_time?: string | null
   finished_full_time?: string | null
   prepare_ms?: number | null
+  sign_ms?: number | null
+  pre_sign_ms?: number | null
+  sign_pool_state?: 'hot' | 'cold' | 'cached' | string | null
+  upstream_wait_ms?: number | null
   ttft_ms?: number | null
   generation_ms?: number | null
   duration_ms: number | null

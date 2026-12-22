@@ -253,6 +253,7 @@ class ModelDiscoveryService:
         self._quota_family_map: dict[str, str] = {}
         self._quota_family_members: dict[str, list[str]] = {}
         self._lock = asyncio.Lock()
+        self._bg_refresh_task: asyncio.Task[None] | None = None
 
     @property
     def is_fallback(self) -> bool:
@@ -566,6 +567,27 @@ class ModelDiscoveryService:
                             failed_401_ids.append(aid)
         return batches, first_ok_cred, failed_tiers, tier_errors, any_401, failed_401_ids
 
+    def _schedule_background_refresh(
+        self, *, session: GatewaySession | None = None
+    ) -> None:
+        """在不阻塞当前对话请求的前提下，在后台触发一次去重的模型列表刷新。"""
+        if self._bg_refresh_task is not None and not self._bg_refresh_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _worker() -> None:
+            try:
+                await self.get_models(force_refresh=True, session=session)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("后台刷新上游模型列表失败: %s", exc)
+
+        self._bg_refresh_task = loop.create_task(_worker())
+
     async def get_models(
         self,
         *,
@@ -574,15 +596,20 @@ class ModelDiscoveryService:
         auth_user: str = "0",
         session: GatewaySession | None = None,
     ) -> list[dict[str, object]]:
-        """获取可用模型列表（优先聚合号池各等级账号所见模型；401 时通过扩展自动续票并原地重试）。"""
+        """获取可用模型列表（优先聚合号池各等级账号所见模型；缓存过期时 SWR 后台静默刷新，不阻塞对话请求）。"""
         now = time.time()
         if (
             not force_refresh
             and not self._is_fallback
             and self._cached_models
-            and (now - self._last_fetched_at < self._cache_ttl)
         ):
-            return self._cached_models
+            if now - self._last_fetched_at < self._cache_ttl:
+                return self._cached_models
+            # Stale-While-Revalidate: 已有真实上游模型缓存且非显式强制刷新时，
+            # 0ms 返回现有列表并触发后台刷新，避免每 10 分钟同步卡住聊天请求 6~8 秒。
+            if cookies is None:
+                self._schedule_background_refresh(session=session)
+                return self._cached_models
 
         async with self._lock:
             # 双重检查

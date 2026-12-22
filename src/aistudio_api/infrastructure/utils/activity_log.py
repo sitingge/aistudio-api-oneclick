@@ -254,6 +254,10 @@ def begin(
         "finished_time": None,
         "finished_full_time": None,
         "prepare_ms": None,
+        "sign_ms": None,
+        "pre_sign_ms": None,
+        "sign_pool_state": None,
+        "upstream_wait_ms": None,
         "ttft_ms": None,
         "generation_ms": None,
         "duration_ms": None,
@@ -355,6 +359,8 @@ def mark_upstream_start(
     model: str | None = None,
     attempt: int | None = None,
     note: str | None = None,
+    sign_ms: float | None = None,
+    sign_pool_state: str | None = None,
 ) -> None:
     """记录完成鉴权/WAA签名、开始向上游发送请求的时刻。"""
     eid = entry_id or _current_entry_id.get()
@@ -373,7 +379,14 @@ def mark_upstream_start(
             entry["upstream_started_at"] = now
             entry["upstream_started_time"] = _fmt_hms_ms(now)
             base_ts = float(entry.get("received_at") or entry.get("ts") or now)
-            entry["prepare_ms"] = round(max(0.0, (now - base_ts) * 1000.0), 1)
+            prep_ms = round(max(0.0, (now - base_ts) * 1000.0), 1)
+            entry["prepare_ms"] = prep_ms
+            if sign_ms is not None:
+                clean_sign = round(max(0.0, min(prep_ms, float(sign_ms))), 1)
+                entry["sign_ms"] = clean_sign
+                entry["pre_sign_ms"] = round(max(0.0, prep_ms - clean_sign), 1)
+            if sign_pool_state:
+                entry["sign_pool_state"] = str(sign_pool_state)
             stage = "发送上游请求"
         else:
             stage = f"重试上游请求 (#{entry['attempts']})"
@@ -381,7 +394,16 @@ def mark_upstream_start(
         if model:
             detail_parts.append(str(model).removeprefix("models/"))
         if entry.get("prepare_ms") is not None and stage == "发送上游请求":
-            detail_parts.append(f"准备/签名 {entry['prepare_ms']:.0f} ms")
+            prep_txt = f"准备/签名 {entry['prepare_ms']:.0f} ms"
+            if entry.get("sign_ms") is not None:
+                pool_map = {"hot": "热签", "cold": "冷启动", "cached": "缓存签名"}
+                pool_label = pool_map.get(str(entry.get("sign_pool_state") or ""), "签名")
+                pre_ms = float(entry.get("pre_sign_ms") or 0.0)
+                if pre_ms >= 50.0:
+                    prep_txt += f"（前序准备 {pre_ms:.0f} ms + {pool_label} {entry['sign_ms']:.0f} ms）"
+                else:
+                    prep_txt += f"（{pool_label} {entry['sign_ms']:.0f} ms）"
+            detail_parts.append(prep_txt)
         if note:
             detail_parts.append(note)
         _append_event_locked(
@@ -411,6 +433,10 @@ def mark_first_token(
         base_ts = float(entry.get("received_at") or entry.get("ts") or now)
         ttft_ms = round(max(0.0, (now - base_ts) * 1000.0), 1)
         entry["ttft_ms"] = ttft_ms
+        if entry.get("prepare_ms") is not None:
+            entry["upstream_wait_ms"] = round(
+                max(0.0, ttft_ms - float(entry["prepare_ms"])), 1
+            )
         label = detail or ("首包到达" if entry.get("stream") else "上游响应返回")
         _append_event_locked(
             entry,

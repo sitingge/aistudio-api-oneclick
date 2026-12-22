@@ -816,8 +816,16 @@ usePolling(() => {
                     <div class="text-sky-700 font-medium">
                       {{ item.ttft_ms !== null && item.ttft_ms !== undefined ? fmtMs(item.ttft_ms) : (item.status === 'active' ? '等待中' : '-') }}
                     </div>
-                    <div v-if="item.prepare_ms !== null && item.prepare_ms !== undefined" class="text-[10px] text-slate-400">
-                      准 {{ fmtMs(item.prepare_ms) }}
+                    <div
+                      v-if="item.prepare_ms !== null && item.prepare_ms !== undefined"
+                      class="text-[10px] text-slate-400"
+                      :title="
+                        item.sign_ms !== null && item.sign_ms !== undefined
+                          ? `准备/签名总计 ${fmtMs(item.prepare_ms)}（${item.sign_pool_state === 'cold' ? '冷启动' : item.sign_pool_state === 'hot' ? '热签' : item.sign_pool_state === 'cached' ? '缓存签名' : '签名'} ${fmtMs(item.sign_ms)}）`
+                          : `准备/签名 ${fmtMs(item.prepare_ms)}`
+                      "
+                    >
+                      准 {{ fmtMs(item.prepare_ms) }}<template v-if="item.sign_pool_state === 'cold'"> · 冷</template>
                     </div>
                   </td>
                   <td class="px-3 py-2 text-right whitespace-nowrap tabular-nums align-top">
