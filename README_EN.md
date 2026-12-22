@@ -17,13 +17,13 @@
   <a href="./README.md">中文文档</a>
 </p>
 
-> **Recent Updates (2026-12-14)**
+> **Recent Updates (2026-12-22 · `v2026.12.22.2`)**
 >
-> - **Proxy probe hardening**: startup stays direct/TUN when the system proxy is explicitly disabled; fallback port probing now verifies a real HTTP `CONNECT` response, avoiding false positives on ports such as 8889 occupied by Node.js/Web services.
-> - **Visible account probe failures**: network/proxy probe errors log a `WARNING` with the active proxy, and extension import-all returns `probe_failed`, `proxy_url`, and `warnings` so the UI no longer silently creates an unidentified Free account.
-> - **Account-bound verification browser**: verification and PG-login buttons resolve the account's bound browser profile and open its own `u/{auth_user}` page. Missing bindings or unavailable browser executables return a clear error instead of falling back to the system browser at `u/0`.
-> - **Proxy status and force-direct**: `/config`, Settings, and Diagnostics show the effective proxy and its source (environment / system / auto-probe / runtime force-direct), with a runtime toggle applied to both the HTTP pool and `waa-signer`.
-> - Bundled Chrome/Edge and Firefox sync extensions are now **v2.3.0**; packaging excludes `data/`, `dumps/`, `.venv/`, logs, cookies, and local environment files.
+> - **Dual-Channel Releases & In-Place Switching (Stable ↔ Beta)**: Both the Web Console ("Check for Updates") and launcher now pull from GitHub Releases, supporting one-click in-place switching between **Stable (SpiderMonkey 152)** and **Beta (Firefox 159 / SpiderMonkey 159 uTLS `rpc.send`)** while preserving all accounts and configs, with same-tag refresh detection and automatic service restart.
+> - **Beta FF159 Architecture & Concurrency Fix**: Beta upgrades `waa-signer` to Firefox 159 / SpiderMonkey 159 with uTLS-backed `rpc.send` (unifying WAA proof, headers, UA, and TLS fingerprint) and digest-only IPC (`pagePrompt + SHA-256`) for long contexts; fixes same-account `rpc.send` concurrency serialization and parallelizes cold-start RPCs.
+> - **Granular API Key Policies, Templates & Batch Creation**: Configure per-key allowed models, per-model/daily/total/RPM limits, and automatic expiry cleanup; save reusable policy templates and batch-create up to 200 keys. Key-level `429` rate limits no longer trigger upstream Google account cooldowns.
+> - **SWR Background Model Discovery & Exact Latency Breakdown**: Upstream model catalog warms up in the background on startup and refreshes asynchronously via Stale-While-Revalidate (0 ms latency for active chats when expired). Real-time activity records now display **cache-hit tokens / percentage** and an exact **latency breakdown** (pre-sign prep, hot/cold WAA signing, upstream wait, and generation time).
+> - **Windows Hang Fixes & Risk Hardening**: Disables Windows console QuickEdit mode (preventing full event-loop freezes), cleans zombie listeners before restart (`WinError 10048`), adds HTTP/2 PING (25s) + TCP `SO_KEEPALIVE` for long-thinking streams, handles overload `503` without burning quota, isolates `RegionNotSupportedError`, parses Google `429` JSPB details into UI badges, supports dynamic thinking & `xhigh`, and updates Chrome/Edge & Firefox sync extensions to **v2.3.3** (owner-browser silent refresh & ghost-profile cleanup).
 
 ---
 
@@ -55,20 +55,22 @@
 | Module | Description |
 |---|---|
 | **Dual Protocol (OpenAI + Gemini)** | Provides OpenAI-compatible endpoints (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/v1/images/generations`) alongside native Gemini `/v1beta/...` endpoints sharing the same account pool |
-| **Dedicated PG Sync Extension (`v2.3.0`)** | Replaces Playwright headless popups (often blocked by Google security checks) with bundled Chrome/Edge MV3 and Firefox extensions scoped strictly to `*.google.com` and the local gateway |
-| **First-Run Risk Consent & Choice** | On first launch, `start.bat` / [launcher.ps1](scripts/launcher.ps1) explains permissions and asks consent before guiding Chrome or Edge installation; declining enters manual Cookie import mode |
-| **Multi-Browser & Multi-Profile Pooling** | Breaks the 10-Google-account-per-browser limit by running the extension across Chrome, Edge, and multiple browser profiles (`Default`, `Profile 1`, `Profile 2`…), isolating each into `Cookie Group #1 / #2 / #3…` by `instance_id` |
+| **Dedicated PG Sync Extension (`v2.3.3`)** | Replaces Playwright headless popups with bundled Chrome/Edge MV3 and Firefox extensions scoped strictly to `*.google.com` and the local gateway; silently refreshes (or opens a PG tab) only inside the account's bound browser on session expiry |
+| **First-Run Risk Consent & Choice** | On first launch, `start.bat` / [launcher.ps1](scripts/launcher.ps1) explains permissions and asks consent before guiding Chrome, Edge, or Firefox installation; declining enters manual Cookie import mode |
+| **Multi-Browser & Multi-Profile Pooling** | Breaks the 10-Google-account-per-browser limit across Chrome, Edge, Firefox, and multiple profiles (`Default`, `Profile 1`, `Profile 2`…), isolating each into `Cookie Group #1 / #2 / #3…` by `instance_id` while ignoring uninstalled extension leftovers |
 | **Strict Sync vs. Import Boundary** | Background sync, keepalive, and `401` recovery strictly **update existing pool accounts only**; full multi-session probing (`u/0..u/N`) only adds new accounts when you trigger one-click import |
 | **Profile Launch Control & Instant Keepalive** | Toggle auto-launch per browser profile from the Web UI, rename profiles, view per-browser accounts, and apply updated keepalive intervals immediately to backend loops and connected extensions |
-| **Per-Model 429 Cooldown Isolation** | 429 limits isolate only the exhausted model family on that account while keeping other models active; daily quota reset defaults to `16:00 Asia/Shanghai` (configurable); network jitter retries without burning quota |
-| **Indigo Light / Dark Web Console** | 5-page Vue 3 console (Quota Overview, Accounts & Pool, Cookie Sync, Diagnostics/Logs, Settings) with instant persistent Day/Night theme switching |
-| **LAN / Public / Domain Ready** | Binds `0.0.0.0:8080` with proxy header support and CORS enabled for public API paths (`/v1/*`, `/v1beta/*`, `/health`); built-in LAN IP detection and Nginx / Caddy / Cloudflare Tunnel templates |
-| **Local WAA IPC Signing** | Lightweight local Go `waa-signer` daemon (SpiderMonkey 152) over stdio IPC with 5-stage 403 self-healing |
+| **Per-Model 429 Isolation & Precision Error Handling** | Parses real Google `429` JSPB quota details and isolates only the affected model family; prevents overload `503` retries from burning quota; isolates `RegionNotSupportedError`; daily reset defaults to `16:00 Asia/Shanghai` (configurable) |
+| **Granular API Key Policies & Batch Templates** | Per-key model allowlists, per-model/daily/total/RPM limits, expiry auto-cleanup, reusable policy templates, and batch creation; key-level `429` limits never cool down Google accounts |
+| **Dual-Channel Updater & In-Place Switching** | GitHub Releases updater v4 lets both Web UI and launcher update or hot-switch in-place between **Stable (SM152)** and **Beta (FF159 / SM159)** with automatic service restart |
+| **Indigo Light / Dark Web Console** | 5-page responsive Vue 3 console (Quota Overview, Accounts & Pool, Cookie Sync, Diagnostics with latency breakdown & cache hits, Settings) with Day/Night theme switching |
+| **LAN / Public / Domain Ready** | Binds `0.0.0.0:8080` with proxy header support, auto-saved public/domain config, CORS for `/v1/*` & `/v1beta/*`, built-in LAN IP detection, and Nginx / Caddy / Cloudflare Tunnel templates |
+| **Local WAA IPC Signing & Keepalive** | Stable uses local Go `waa-signer` (SpiderMonkey 152) + Python HTTP/2 PING (25s) & TCP Keepalive; Beta upgrades to SpiderMonkey 159 + Firefox 159 uTLS `rpc.send` and digest-only IPC, with 5-stage 403 self-healing and Windows anti-freeze fixes |
 | **Account-Bound Browser Verification** | Verification opens the browser profile to which the account belongs and targets that account's own `u/{auth_user}` index instead of the default browser and `u/0` |
 | **Proxy Diagnostics & Force Direct** | Startup avoids blind port scans, auto-probing validates an HTTP proxy handshake, and Settings/Diagnostics expose the effective proxy, source, and a runtime force-direct toggle |
 
 > [!NOTE]
-> **Automatic Restart on Code Updates**: When a previous gateway process is already running on port `8080`, running `start.bat` again checks file timestamps under `src/aistudio_api` and automatically restarts stale processes.
+> **Automatic Restart & Anti-Freeze Protection**: Updates from the Web UI or re-running `start.bat` automatically restart stale processes; Windows QuickEdit mode is disabled automatically and zombie port `8080` listeners are cleaned before relaunch to prevent hangs and `WinError 10048`.
 
 ---
 
@@ -76,8 +78,8 @@
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────┐
-│  Multiple Browsers / Profiles (Chrome / Edge Profile 1, 2, 3...)     │
-│  [AI Studio PG Cookie Sync v2.3.0] ---> /pool/extension/sync         │
+│  Multiple Browsers / Profiles (Chrome / Edge / Firefox Profile 1..N) │
+│  [AI Studio PG Cookie Sync v2.3.3] ---> /pool/extension/sync         │
 └───────────────────────────────────────┬──────────────────────────────┘
                                         │ Update-only / Explicit Import-All
 ┌───────────────────────────────────────▼──────────────────────────────┐
@@ -92,7 +94,7 @@
 └──────────────────────────────────┼───────────────────────────────────┘
                                    │ Proof Mint IPC
 ┌──────────────────────────────────▼───────────────────────────────────┐
-│        Local WAA Signer Daemon (waa-signer / SpiderMonkey 152)       │
+│     Local WAA Signer Daemon (SM152 Stable / FF159+SM159 Beta)        │
 └──────────────────────────────────┬───────────────────────────────────┘
                                    │ HTTPS / RPC
 ┌──────────────────────────────────▼───────────────────────────────────┐
@@ -118,7 +120,7 @@ Project documentation:
 > [!TIP]
 > **Path Tip**: Extract or clone into a clean path without special characters (e.g. `D:\aistudio-api`), then double-click **`start.bat`** to open the interactive PowerShell launcher.
 
-- **One-Click Bundle** (pre-built `waa-signer.exe` included): Double-click **`start.bat`** directly; it sets up `.venv` and dependencies automatically on first run.
+- **One-Click Bundle (Recommended)**: Download `aistudio-api-oneclick-stable.zip` (or `aistudio-api-oneclick-beta.zip`) from [GitHub Releases](https://github.com/sitingge/aistudio-api-oneclick/releases). Pre-built `waa-signer.exe` is included—just double-click **`start.bat`**; later updates and Stable ↔ Beta switching can be done in-place from the Web Console.
 - **From GitHub Source**:
 
 ```powershell
@@ -207,6 +209,7 @@ Settings in [config.yaml](config.yaml) can be edited and hot-reloaded in the Web
 | `AISTUDIO_DATA_DIR` | string | `data/` | Persistent state directory (`accounts/`, `browser_instances.json`, `launcher_prefs.json`, `gateway.log`, `errors.jsonl`) |
 | `AISTUDIO_CONFIG_FILE` | string | `config.yaml` | Main configuration file path |
 | `AISTUDIO_DEFAULT_TEXT_MODEL` | string | `gemini-flash-latest` | Default fallback model |
+| `AISTUDIO_DISABLE_IPC_TRANSPORT` | bool | `0` | Beta only: set to `1` to bypass Firefox 159 uTLS `rpc.send` in `waa-signer` and fall back to Python `httpx` |
 | `AISTUDIO_DUMP_REQUESTS` | bool | `false` | Dump upstream request/response payloads (`DEBUG=1`) |
 
 ---
@@ -345,11 +348,11 @@ if response.function_calls:
 
 Served directly at `http://localhost:8080` with an indigo palette and instant Day/Night theme toggle:
 
-- **Model Quota Overview (`/`)**: Progress bars and remaining/total request counts per model, reset countdown editor, and one-click model variant copy.
-- **Accounts & Pool (`/accounts`)**: Accounts grouped by `Cookie Credential Group` and source browser profile, bulk toggle/clear-cooldown, and one-click browser Cookie import; probe failures warn with the active proxy.
-- **Cookie Sync (`/cookies`)**: Multi-browser/profile status cards, per-profile auto-launch switch & rename, single-profile import, and instant keepalive interval settings; "Open PG Login" uses the account's bound browser profile and `u` index.
-- **Diagnostics (`/diagnostics`)**: Live backend logs (`data/gateway.log`), persisted error records (`data/errors.jsonl`), request activity feed, plus effective proxy/source and a force-direct toggle.
-- **Settings (`/settings`)**: API Key manager, LAN/Public/Domain setup assistant, enhancement toggles, live model probing, visual `config.yaml` editor, and proxy status/force-direct controls.
+- **Model Quota Overview (`/`)**: Progress bars and remaining/total request counts per model, reset countdown editor, thinking level (`xhigh`) & variant toggles, one-click copy, and live cache-hit stats.
+- **Accounts & Pool (`/accounts`)**: Accounts grouped by `Cookie Credential Group` and source browser profile, bulk toggle/clear-cooldown, structured `429` quota badges, and one-click browser Cookie import; probe failures warn with the active proxy.
+- **Cookie Sync (`/cookies`)**: Chrome / Edge / Firefox multi-profile status cards, per-profile auto-launch switch & rename, single-profile import, and instant keepalive interval settings; "Open PG Login" uses the account's bound browser profile and `u` index.
+- **Diagnostics (`/diagnostics`)**: Live backend logs (`data/gateway.log`), persisted error records (`data/errors.jsonl`), mobile-friendly request activity feed with exact latency breakdown (pre-sign prep / hot or cold WAA signing / upstream wait / generation) & cache-hit display, plus effective proxy/source and a force-direct toggle.
+- **Settings (`/settings`)**: Granular API Key policies, templates & batch creation with expiry auto-cleanup, auto-saved LAN/Public/Domain setup assistant, enhancement toggles, live model probing, visual `config.yaml` editor, proxy controls, and topbar "Check for Updates / Switch Channel".
 
 ---
 
@@ -377,7 +380,7 @@ uv run --with pytest --with pytest-asyncio --python .venv\Scripts\python.exe pyt
 This project builds upon and references the following open-source projects:
 
 - **[DeconstructedCube/aistudio-api](https://github.com/DeconstructedCube/aistudio-api)** (MIT License): Upstream foundation providing the FastAPI proxy core, Wire codec, account rotation skeleton, and `waa-signer` integration.
-- **[Mag1cFall/AIStudio2API](https://github.com/Mag1cFall/AIStudio2API)**: Embedded SpiderMonkey 152 runtime, Firefox 152 DOM/WebIDL host environment, and uTLS transport design adapted into `waa-signer`.
+- **[Mag1cFall/AIStudio2API](https://github.com/Mag1cFall/AIStudio2API)**: Embedded SpiderMonkey (152 / 159) runtime, Firefox DOM/WebIDL host environment, and uTLS transport design adapted into `waa-signer`.
 - **[Lianues/aistudio-pg-bridge](https://github.com/Lianues/aistudio-pg-bridge)**: Browserless WAA proof signing architecture and `/v1/proof/mint` interface design.
 - **[spinsnow](https://waa.spinsnow.fun)**: Public Node.js VM WAA attestation reference.
 - **[Camoufox](https://github.com/daijro/camoufox)** & **[go-browserforge](https://github.com/brainplusplus/go-browserforge)**: Browser fingerprint datasets and anti-fingerprinting algorithms.

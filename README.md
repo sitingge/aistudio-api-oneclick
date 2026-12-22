@@ -17,13 +17,13 @@
   <a href="./README_EN.md">English Documentation</a>
 </p>
 
-> **最近更新（2026-12-14）**
+> **最近更新（2026-12-22 · `v2026.12.22.2`）**
 >
-> - **代理探测防误判**：系统代理关闭时启动阶段保持直连/TUN，不再盲扫本地端口；网络故障自愈时的端口探测新增 HTTP `CONNECT` 真实代理校验，排除被 Node.js/Web 服务占用的 8889 等端口。
-> - **账号探活失败可见**：探活异常会记录当前代理 `WARNING` 日志；扩展一键导入返回 `probe_failed`、`proxy_url`、`warnings`，Web 控制台使用警告提示，不再静默生成一个未识别邮箱的 Free 账号。
-> - **账号验证按归属打开**：号池/总览的「打开验证页」与「打开 PG 登录」会查找账号绑定的浏览器配置，并在该配置中打开对应的 `u/{auth_user}` 页面；无归属或浏览器可执行文件缺失时给出明确错误，不再落到系统默认浏览器和 `u/0`。
-> - **代理状态与强制直连**：`/config`、设置页和诊断页显示当前生效代理及来源（环境变量 / 系统代理 / 自动探测 / 控制台强制直连），支持运行时一键切换并同步到 HTTP 连接池与 `waa-signer`。
-> - 内置 Chrome/Edge 与 Firefox 同步扩展现为 **v2.3.0**；打包同步时排除 `data/`、`dumps/`、`.venv/`、日志、Cookie 与本地环境文件。
+> - **双通道发行与一键原地热切换（稳定版 / 测试版）**：Web 控制台「检查更新」与启动器均接入 GitHub Releases，支持 **稳定版（SpiderMonkey 152）** 与 **测试版（Firefox 159 / SpiderMonkey 159 uTLS 全托管 `rpc.send`）** 一键原地无缝互切，保留全部账号与配置，自动识别同标签热更新并在更新后平滑重启。
+> - **测试版底层升级与并发修复**：测试版升级至 Firefox 159 uTLS 全托管转发（签名、UA、动态头与 TLS 指纹四合一对齐），采用长上下文摘要 IPC 减负（仅传 `pagePrompt + SHA-256`），修复同账号 `rpc.send` 并发串行并优化冷启动并发提速。
+> - **精细化 API Key 权限与批量模板**：支持按单 Key 配置可用模型、单模型次数/全局 RPM/每日与总次数限额及到期自动删除，支持保存「配置模板」一键批量生成最多 200 个密钥；Key 限速 `429` 不再误触发上游账号冷却切号。
+> - **模型列表 SWR 静默刷新与精确耗时分布**：模型目录改为启动后台预热 + 10 分钟到期 0 ms 放行并后台刷新（不再卡顿 6~8 秒）；实时调用记录新增**缓存命中 Token / 命中率**与**精确耗时分布**（区分前序准备、WAA 热签/冷启动、上游等首包与生成耗时）。
+> - **稳定性与风控全面加固**：修复 Windows 最小化控制台 QuickEdit 假死与 `WinError 10048` 端口残留、补齐 HTTP/2 PING (25s) + TCP `SO_KEEPALIVE` 防止长思考静默断流；支持高负载 `503` 防扣额度、地区不支持独立隔离、Google `429` 真实 JSPB 限额徽章、动态思考强度与 `xhigh`；Chrome/Edge 与 Firefox 扩展升级至 **v2.3.3**（支持归属浏览器静默续票并修复卸载残留误激活旧配置）。
 
 ---
 
@@ -55,20 +55,22 @@
 | 功能模块 | 说明 |
 |---|---|
 | **OpenAI + Gemini 双协议** | 同时提供 OpenAI 标准接口（`/v1/chat/completions`、`/v1/completions`、`/v1/models`、`/v1/images/generations`）与 Gemini 原生接口（`/v1beta/...`），共用同一账号池与冷却状态 |
-| **PG 专用同步扩展 (`v2.3.0`)** | 废弃易触发 Google 安全拦截的 Playwright 无头登录弹窗，内置仿照 Cookie-Editor 编写的 Chrome/Edge MV3 与 Firefox 扩展，权限仅限读取 `*.google.com` 并回传本机网关 |
-| **首次运行风险告知与授权** | `start.bat` 启动时自动弹出安全告知：同意后引导在 Chrome 或 Edge 加载扩展；不同意则进入不装扩展的纯手动导入模式 |
-| **多浏览器 / 多配置无限分池** | 突破单浏览器最多登录 10 个 Google 账号上限，支持 Chrome、Edge 及同一浏览器多配置文件并行接入，自动按独立 `instance_id` 拆分归入 `Cookie 凭据组 #1 / #2 / #3…` |
+| **PG 专用同步扩展 (`v2.3.3`)** | 废弃易触发 Google 安全拦截的 Playwright 无头登录弹窗，内置仿照 Cookie-Editor 编写的 Chrome/Edge MV3 与 Firefox 扩展，权限仅限读取 `*.google.com` 并回传本机网关；登录态过期时仅在归属浏览器后台静默刷新或新建 PG 标签页 |
+| **首次运行风险告知与授权** | `start.bat` 启动时自动弹出安全告知：同意后引导在 Chrome / Edge / Firefox 加载扩展；不同意则进入不装扩展的纯手动导入模式 |
+| **多浏览器 / 多配置无限分池** | 突破单浏览器最多登录 10 个 Google 账号上限，支持 Chrome、Edge、Firefox 及同一浏览器多配置文件并行接入，自动按独立 `instance_id` 拆分归入 `Cookie 凭据组 #1 / #2 / #3…`，并自动忽略已卸载扩展的残留目录 |
 | **严格更新与导入边界** | 日常后台同步、定时续期与 `401` 恢复严格遵循**只更新号池已有账号**；新浏览器全量多登账号（`u/0..u/N`）仅在你主动点击「一键导入所有 Cookie」或单配置「导入账号」时入池 |
 | **Web 前台启动控制与即时续期** | 可在控制台查看每个浏览器配置在线状态与名下账号、修改别名、独立开关「启动时打开 PG」；保存新续期间隔后会立刻唤醒后台任务并通知在线扩展重建闹钟 |
-| **按模型独立 429 隔离调度** | 单个模型 429 只冷却该账号对应模型族，同账号其他模型继续可用；默认每日北京时间 `16:00` 重置（可配置），`5xx`/抖动同号退避重试不烧额度 |
-| **电光靛蓝昼夜双主题控制台** | 全新重构的 5 页式控制台（额度进度条首页、凭据组账号池、Cookie 与多浏览器、日志与报错排查、系统接入配置），右上角一键切换白天/夜间模式 |
-| **局域网 / 公网 / 域名就绪** | 默认监听 `0.0.0.0:8080`，支持反代头透传与公开 API 跨域（CORS），设置页自带本机内网 IP 探测与 Nginx / Caddy / Cloudflare Tunnel 模板一键复制 |
-| **本地 WAA 签名与特征对齐** | 通过本地 Go 守护进程 (`waa-signer`, SpiderMonkey 152) 经 `stdin`/`stdout` IPC 生成证明，支持 5 级 403 自愈重试 |
+| **按模型独立 429 隔离与精确容错** | 单个模型 429 解析真实 Google JSPB 限额详情并仅冷却对应模型族；高负载 `503` 识别为扣额度错误禁止盲重试；地区不支持独立隔离不误封号；默认每日北京时间 `16:00` 重置（可配置） |
+| **精细化 API Key 权限与批量模板** | 支持按 Key 单独限制可用模型、单模型次数、每分钟速率 (RPM)、每日/总次数与过期自动删除；支持保存配置模板一键批量创建密钥，Key 限速 `429` 独立拦截不触发号池切号 |
+| **双通道在线更新与原地切换** | 接入 GitHub Releases 双通道更新器 v4，Web 端与启动器均可一键更新或在**稳定版 (SM152)** 与**测试版 (FF159 / SM159)** 之间原地切换并自动重启服务 |
+| **电光靛蓝昼夜双主题控制台** | 5 页式响应式控制台（额度进度条与变体首页、凭据组账号池、Cookie 与多浏览器、实时调用耗时分布/缓存命中/日志报错排查、系统接入配置），支持窄屏与昼夜主题切换 |
+| **局域网 / 公网 / 域名就绪** | 默认监听 `0.0.0.0:8080`，支持反代头透传、自动保存公网/域名配置与公开 API 跨域（CORS），设置页自带本机内网 IP 探测与 Nginx / Caddy / Cloudflare Tunnel 模板一键复制 |
+| **本地 WAA 签名与传输保活** | 稳定版采用本地 Go `waa-signer` (SpiderMonkey 152) + Python HTTP/2 PING (25s) & TCP Keepalive；测试版升级 SpiderMonkey 159 + Firefox 159 uTLS 全托管 `rpc.send` 与摘要级 IPC 减负，支持 5 级 403 自愈与 Windows 防假死 |
 | **账号归属浏览器验证** | 验证账号时按其绑定的浏览器配置打开，并固定到账号自己的 `u/{auth_user}` 索引，不再统一落到默认浏览器和 `u/0` |
 | **代理诊断与强制直连** | 启动阶段不盲扫端口，自动探测会验证 HTTP 代理握手；设置/诊断页展示生效代理与来源，并支持运行时切换强制直连 |
 
 > [!NOTE]
-> **更新自动热重启**：如果后台已有旧版网关在运行，再次双击 `start.bat` 时，[launcher.ps1](scripts/launcher.ps1) 会自动对比运行进程启动时间与代码文件时间，发现更新后自动平滑重启旧进程。
+> **更新自动热重启 & 僵死端口清理**：在 Web 端点击更新，或再次双击 `start.bat` 检测到代码更新时，服务会自动平滑重启；启动器同时内置 Windows QuickEdit 禁用与僵死 `8080` 端口自动清理，避免误点黑框假死或重启触发 `WinError 10048`。
 
 ---
 
@@ -76,8 +78,8 @@
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────┐
-│  多浏览器 / 多配置 (Chrome / Edge Profile 1, 2, 3...)                │
-│  [AI Studio PG · Cookie 同步扩展 v2.3.0] -> /pool/extension/sync     │
+│  多浏览器 / 多配置 (Chrome / Edge / Firefox Profile 1, 2, 3...)      │
+│  [AI Studio PG · Cookie 同步扩展 v2.3.3] -> /pool/extension/sync     │
 └───────────────────────────────────────┬──────────────────────────────┘
                                         │ 仅同步已有账号 / 手动一键导入
 ┌───────────────────────────────────────▼──────────────────────────────┐
@@ -92,7 +94,7 @@
 └──────────────────────────────────┼───────────────────────────────────┘
                                    │ Proof Mint IPC
 ┌──────────────────────────────────▼───────────────────────────────────┐
-│        Local WAA Signer Daemon (waa-signer / SpiderMonkey 152)       │
+│        Local WAA Signer Daemon (SM 152 稳定版 / FF159+SM159 测试版)   │
 └──────────────────────────────────┬───────────────────────────────────┘
                                    │ HTTPS / RPC
 ┌──────────────────────────────────▼───────────────────────────────────┐
@@ -118,7 +120,7 @@
 > [!TIP]
 > **路径提示**：请将目录解压或克隆到不含特殊符号的路径（如 `D:\aistudio-api`），直接双击 **`start.bat`** 即可进入 PowerShell 引导控制台。
 
-- **使用内置签名器的一键包**：无需安装 Go/Zig，双击 **`start.bat`** 自动初始化 `.venv` 并安装 Python 依赖后即可启动。
+- **使用内置签名器的一键包（推荐）**：直接前往 [GitHub Releases](https://github.com/sitingge/aistudio-api-oneclick/releases) 下载稳定版 `aistudio-api-oneclick-stable.zip`（或测试版 `aistudio-api-oneclick-beta.zip`），无需安装 Go/Zig，双击 **`start.bat`** 自动初始化 `.venv` 并安装 Python 依赖后即可启动；后续可在 Web 控制台「检查更新」一键升级或原地互切稳定版/测试版。
 - **从 GitHub 源码部署**：
 
 ```powershell
@@ -209,6 +211,7 @@ docker compose up -d
 | `AISTUDIO_DATA_DIR` | string | `data/` | 持久化数据根目录（含 `accounts/`、`browser_instances.json`、`launcher_prefs.json`、`gateway.log`、`errors.jsonl`） |
 | `AISTUDIO_CONFIG_FILE` | string | `config.yaml` | 主配置文件路径 |
 | `AISTUDIO_DEFAULT_TEXT_MODEL` | string | `gemini-flash-latest` | 默认文本与回落模型 |
+| `AISTUDIO_DISABLE_IPC_TRANSPORT` | bool | `0` | 仅测试版生效：设为 `1` 时绕过 `waa-signer` 的 Firefox 159 uTLS `rpc.send` 转发，临时退回 Python `httpx` 发请求 |
 | `AISTUDIO_DUMP_REQUESTS` | bool | `false` | 是否开启请求/响应详细转储（支持 `DEBUG=1`） |
 
 ---
@@ -347,11 +350,11 @@ if response.function_calls:
 
 内置静态编译的前端控制台（访问 `http://localhost:8080`），采用电光靛蓝配色与顶部/登录页一键切换的**白天 / 夜间模式**：
 
-- **模型额度总览 (`/`)**：以进度条 + 剩余/总次数直观展示所有可用模型余量，支持余量筛选、重置时刻设定、模型变体（`-stream` / `-fake` / `-nt`）一键复制与分账号明细弹窗。
-- **账号与号池 (`/accounts`)**：按 `Cookie 凭据组` 与来源浏览器标识折叠管理所有子账号，支持一键导入全部 Cookie、手动文本导入、批量启用/停用/清冷却；探活异常会以警告提示当前代理。
-- **Cookie 续期 (`/cookies`)**：集中管理多浏览器与多配置文件（实时在线状态、重命名、启动时是否自动打开 PG、单配置导入账号），以及即时生效的网关/扩展自动续期间隔设置；`打开 PG 登录` 会使用账号所属浏览器配置与其 `u` 索引。
-- **日志与报错 (`/diagnostics`)**：实时查看 `data/gateway.log` 运行日志、`data/errors.jsonl` 持久化报错详情与实时请求调用记录，并展示当前生效代理、来源和强制直连开关。
-- **系统配置 (`/settings`)**：API Key 管理、局域网/公网/域名接入指南、抗截断/假流式增强设置、实时模型探测、可视化 YAML 配置编辑，以及代理状态/强制直连控制。
+- **模型额度总览 (`/`)**：以进度条 + 剩余/总次数直观展示所有可用模型余量，支持余量筛选、重置时刻设定、思考档位（含 `xhigh`）与模型变体（`-stream` / `-fake` / `-nt`）开关及一键复制、分账号明细与实时调用缓存命中展示。
+- **账号与号池 (`/accounts`)**：按 `Cookie 凭据组` 与来源浏览器标识折叠管理所有子账号，支持一键导入全部 Cookie、手动文本导入、批量启用/停用/清冷却、429 真实限额原因徽章；探活异常会以警告提示当前代理。
+- **Cookie 续期 (`/cookies`)**：集中管理 Chrome / Edge / Firefox 多浏览器与多配置文件（实时在线状态、重命名、启动时是否自动打开 PG、单配置导入账号），以及即时生效的网关/扩展自动续期间隔设置；`打开 PG 登录` 会使用账号所属浏览器配置与其 `u` 索引。
+- **日志与报错 (`/diagnostics`)**：实时查看 `data/gateway.log` 运行日志、`data/errors.jsonl` 持久化报错详情与窄屏适配的实时请求调用记录（展开可看精确「耗时分布」：前序准备 / WAA 热签或冷启动 / 上游等待首包 / 首包到完成，以及缓存命中率），并展示当前生效代理、来源和强制直连开关。
+- **系统配置 (`/settings`)**：精细化 API Key 权限/模板/批量创建与到期自动删除、局域网/公网/域名接入指南（自动保存）、抗截断/假流式增强设置、实时模型探测、可视化 YAML 配置编辑，以及代理状态/强制直连与顶栏「检查更新 / 稳定版测试版原地切换」。
 
 ---
 
@@ -379,7 +382,7 @@ uv run --with pytest --with pytest-asyncio --python .venv\Scripts\python.exe pyt
 本项目基于上游开源仓库二次开发，并在协议分析、无头签名与扩展设计过程中参考了以下优秀开源项目与社区成果：
 
 - **[DeconstructedCube/aistudio-api](https://github.com/DeconstructedCube/aistudio-api)**（MIT License）：上游基础仓库，提供了核心 FastAPI 代理架构、Wire 编解码器、账号轮换骨架与 `waa-signer` 集成基础。
-- **[Mag1cFall/AIStudio2API](https://github.com/Mag1cFall/AIStudio2API)**：提供了嵌入式 SpiderMonkey 152 运行时与 Firefox 152 DOM / WebIDL 宿主实现及 uTLS 网络栈设计，`waa-signer` 模块基于其核心逻辑适配抽离。
+- **[Mag1cFall/AIStudio2API](https://github.com/Mag1cFall/AIStudio2API)**：提供了嵌入式 SpiderMonkey（152 / 159）运行时与 Firefox DOM / WebIDL 宿主实现及 uTLS 网络栈设计，`waa-signer` 模块基于其核心逻辑适配抽离。
 - **[Lianues/aistudio-pg-bridge](https://github.com/Lianues/aistudio-pg-bridge)**：开创了脱离重型浏览器的轻量化 WAA 证明签名服务思路与 `/v1/proof/mint` 接口规范。
 - **[spinsnow](https://waa.spinsnow.fun)**：提供了稳定的 Node.js VM WAA 签名参考。
 - **[Camoufox](https://github.com/daijro/camoufox)** 与 **[go-browserforge](https://github.com/brainplusplus/go-browserforge)**：提供了真实浏览器指纹数据集与反指纹生成算法。
