@@ -35,6 +35,7 @@ _state: dict[str, Any] = {
     "last_run_text": None,
     "last_duration_ms": None,
     "ok": 0,
+    "skipped": 0,
     "failed": 0,
     "changed": 0,
     "errors": [],
@@ -107,6 +108,7 @@ def snapshot(accounts: list[Any] | None = None) -> dict[str, Any]:
             "last_run_text": _state["last_run_text"],
             "last_duration_ms": _state["last_duration_ms"],
             "ok": _state["ok"],
+            "skipped": _state["skipped"],
             "failed": _state["failed"],
             "changed": _state["changed"],
             "errors": list(_state["errors"]),
@@ -297,6 +299,7 @@ async def refresh_all(
         _state["running"] = True
         _state["running_since"] = time.time()
         _state["ok"] = 0
+        _state["skipped"] = 0
         _state["failed"] = 0
         _state["changed"] = 0
     results: dict[str, Any] = {}
@@ -354,7 +357,8 @@ async def refresh_all(
                 continue
             if skip_direct_rotation:
                 results[acc.id] = {
-                    "ok": True,
+                    "ok": False,
+                    "skipped": True,
                     "status": 200,
                     "changed": False,
                     "updated": [],
@@ -375,8 +379,13 @@ async def refresh_all(
                 record_account(acc.id, ok=False, error=str(exc))
             await asyncio.sleep(0.3)
         with _lock:
-            _state["ok"] = sum(1 for r in results.values() if r.get("ok"))
-            _state["failed"] = sum(1 for r in results.values() if not r.get("ok"))
+            _state["skipped"] = sum(1 for r in results.values() if r.get("skipped"))
+            _state["ok"] = sum(
+                1 for r in results.values() if r.get("ok") and not r.get("skipped")
+            )
+            _state["failed"] = sum(
+                1 for r in results.values() if not r.get("ok") and not r.get("skipped")
+            )
             _state["changed"] = sum(1 for r in results.values() if r.get("changed"))
             _state["last_run"] = time.time()
             _state["last_run_text"] = _now_text()
@@ -384,9 +393,10 @@ async def refresh_all(
                 (time.perf_counter() - started) * 1000, 1
             )
         logger.info(
-            "Cookie 批量续期完成(%s): 成功=%d, 失败=%d, 有变化的=%d, 耗时=%.0fms",
+            "Cookie 批量续期完成(%s): 成功=%d, 跳过=%d, 失败=%d, 有变化的=%d, 耗时=%.0fms",
             reason,
             _state["ok"],
+            _state["skipped"],
             _state["failed"],
             _state["changed"],
             _state["last_duration_ms"],

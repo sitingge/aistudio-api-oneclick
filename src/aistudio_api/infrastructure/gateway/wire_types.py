@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import math
 from dataclasses import dataclass, field
 from enum import IntEnum
 
@@ -370,10 +371,23 @@ class AistudioPart:
         return wire.compact()
 
 
+def _sanitize_non_finite(value):
+    """递归将 NaN / Infinity 清洗为 None，确保发往上游的 JSON 严格符合 RFC 8259。"""
+    if isinstance(value, float):
+        if math.isnan(value) or math.isinf(value):
+            return None
+        return value
+    if isinstance(value, dict):
+        return {k: _sanitize_non_finite(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_non_finite(item) for item in value]
+    return value
+
+
 def _encode_wire_args(value):
     if isinstance(value, dict):
         return [_encode_wire_struct_fields(value)]
-    return value
+    return _sanitize_non_finite(value)
 
 
 def _encode_wire_struct_fields(d: dict):
@@ -385,7 +399,11 @@ def _encode_wire_value(value):
         return [0]
     if isinstance(value, bool):
         return [None, None, None, value]
-    if isinstance(value, (int, float)):
+    if isinstance(value, float):
+        if math.isnan(value) or math.isinf(value):
+            return [0]
+        return [None, value]
+    if isinstance(value, int):
         return [None, value]
     if isinstance(value, str):
         return [None, None, value]

@@ -331,15 +331,11 @@ async def wait_for_command(
 
 
 def _resolve_pending(request_id: str | None, result: dict[str, Any]) -> None:
+    # 严格按 request_id 精确配对，绝不允许乙浏览器的同步结果误判为甲号的刷新成功。
     if request_id and request_id in _pending_futures:
         fut = _pending_futures.pop(request_id, None)
         if fut is not None and not fut.done():
             fut.set_result(result)
-    elif result.get("ok") and _pending_futures:
-        for rid in list(_pending_futures):
-            fut = _pending_futures.pop(rid, None)
-            if fut is not None and not fut.done():
-                fut.set_result(result)
 
 
 def report_from_extension(
@@ -466,21 +462,45 @@ async def sync_pool_cookies_only(
             ):
                 matched_accounts.append(acc)
 
-    # 第二优先级（纯本地 0 网络请求）：当用户在同一浏览器配置文件里重新登录导致 SAPISID 变更时，
-    # 直接通过 browser_instances.json 中该 instance_id 历史绑定的 account_ids / cookie_ids 匹配，
-    # 绝不发 Python httpx 请求去捅 ogs.google.com / aistudio.google.com！
+    # 第二优先级：当浏览器 SAPISID/SID 登录锚点发生变化时（可能是重新登录同一账号，也可能是换登了别的 Google 账号），
+    # 必须先核对邮箱确认是同一个号再更新，绝不能盲按 bound_aids 覆盖原号 Cookie 导致串号！
     clean_iid = str(instance_id or "").strip()
+    anchor_mismatch_skipped = False
     if not matched_accounts and clean_iid and clean_iid != "default":
         records = _load_instance_records()
         rec = records.get(clean_iid)
         if isinstance(rec, dict):
             bound_aids = {str(x) for x in (rec.get("account_ids") or []) if x}
             bound_cids = {str(x) for x in (rec.get("cookie_ids") or []) if x}
-            for acc in existing_accounts:
-                if acc.id in bound_aids or (
-                    acc.cookie_id and acc.cookie_id in bound_cids
-                ):
-                    matched_accounts.append(acc)
+            bound_candidates = [
+                acc
+                for acc in existing_accounts
+                if acc.id in bound_aids
+                or (acc.cookie_id and acc.cookie_id in bound_cids)
+            ]
+            if bound_candidates:
+                try:
+                    emails_map = await probe_account_emails_map(
+                        cookie_dict, auth_user="0"
+                    )
+                except Exception:
+                    emails_map = {}
+                email_to_auth_user = {
+                    em.strip().lower(): str(u_idx)
+                    for u_idx, em in emails_map.items()
+                    if em and "@" in em
+                }
+                if email_to_auth_user:
+                    for acc in bound_candidates:
+                        acc_email = (acc.email or "").strip().lower()
+                        if acc_email and acc_email in email_to_auth_user:
+                            matched_accounts.append(acc)
+                if not matched_accounts:
+                    anchor_mismatch_skipped = True
+                    logger.warning(
+                        "扩展实例 %s 的会话锚点已变更，且无法通过邮箱核对确认属于原绑定账号（疑似切换了其他 Google 账号），已跳过覆盖原有 Cookie",
+                        clean_iid,
+                    )
 
     # 第三优先级（严格限流与触发隔离）：
     # 所有被动/自动同步（cookie-changed / pg-tab-loaded / alarm / startup / keepalive 等）
@@ -521,6 +541,11 @@ async def sync_pool_cookies_only(
                     matched_accounts.append(acc)
 
     if not matched_accounts:
+        skip_msg = (
+            "检测到浏览器登录会话已更换且邮箱核对未匹配原绑定账号，已跳过同步以防覆盖原号 Cookie（如确实换号请手动重新导入）"
+            if anchor_mismatch_skipped
+            else "该浏览器登录账号不在号池中，未自动新增（点「一键导入所有 Cookie」可加入）"
+        )
         res = {
             "ok": True,
             "logged_in": True,
@@ -530,7 +555,8 @@ async def sync_pool_cookies_only(
             "changed_count": 0,
             "matched_accounts": [],
             "skipped_unmatched": True,
-            "message": "该浏览器登录账号不在号池中，未自动新增（点「一键导入所有 Cookie」可加入）",
+            "anchor_mismatch": anchor_mismatch_skipped,
+            "message": skip_msg,
         }
         _state["last_sync_at"] = time.time()
         _state["last_sync_result"] = res

@@ -44,6 +44,11 @@ def _extract_request_token(request: Request) -> str | None:
     return token or None
 
 
+def _safe_compare_digest(a: str, b: str) -> bool:
+    """支持中文及任意 Unicode 字符的常量时间字符串比较，避免 secrets.compare_digest 抛出 TypeError。"""
+    return secrets.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+
 def require_web_auth(request: Request) -> None:
     """保护管理控制台路由 (通过环境变量 AISTUDIO_WEB_PASSWORD 配置密码)。"""
     if not settings.auth_enabled:
@@ -54,7 +59,7 @@ def require_web_auth(request: Request) -> None:
         token
         and settings.web_password
         and settings.web_password.strip()
-        and secrets.compare_digest(token, settings.web_password)
+        and _safe_compare_digest(token, settings.web_password)
     ):
         return
     client_ip = request.client.host if request.client else "unknown"
@@ -79,28 +84,44 @@ def require_api_key(request: Request) -> None:
 
     token = _extract_request_token(request)
     raw_items = get_configured_api_key_items()
-    if any(is_api_key_expired(item) for item in raw_items):
-        removed = purge_expired_api_keys()
-        if token and any(str(r.get("key") or "") == token for r in removed):
-            client_ip = request.client.host if request.client else "unknown"
-            logger.warning("API 鉴权失败: 客户端=%s, API Key 已过期并已自动删除", client_ip)
-            raise HTTPException(
-                status_code=401,
-                detail={
-                    "message": "API key has expired and has been automatically removed.",
-                    "type": "authentication_error",
-                    "code": "api_key_expired",
-                },
-                headers={"WWW-Authenticate": "Bearer"},
-            )
+    if any(
+        is_api_key_expired(item) and not item.get("expired")
+        for item in raw_items
+    ):
+        purge_expired_api_keys()
+        raw_items = get_configured_api_key_items()
+
+    if token:
+        for item in raw_items:
+            if str(item.get("key") or "") == token and (
+                item.get("expired") or is_api_key_expired(item)
+            ):
+                client_ip = request.client.host if request.client else "unknown"
+                logger.warning("API 鉴权失败: 客户端=%s, API Key 已过期", client_ip)
+                raise HTTPException(
+                    status_code=401,
+                    detail={
+                        "message": "API key has expired.",
+                        "type": "authentication_error",
+                        "code": "api_key_expired",
+                    },
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
 
     configured_keys = get_configured_api_keys()
     all_valid_keys = configured_keys | settings.api_keys
+    has_any_configured_key = bool(raw_items) or bool(settings.api_keys)
+    has_web_password = bool(
+        settings.auth_enabled
+        and settings.web_password
+        and settings.web_password.strip()
+    )
 
     from aistudio_api.infrastructure.utils import activity_log
 
-    # 如果 config.yaml 与环境变量均未配置任何 Key，则 API 免密开放
-    if not all_valid_keys:
+    # 仅在既未配置任何 API Key（含已过期/禁用记录）也未设置管理密码时，才允许免密开放；
+    # 防止最后一个 Key 过期或被删后接口意外变成免密！
+    if not all_valid_keys and not has_any_configured_key and not has_web_password:
         request.state.api_key_label = "免密"
         return
 
@@ -120,7 +141,7 @@ def require_api_key(request: Request) -> None:
         note = ""
         for item in raw_items:
             if str(item.get("key") or "") == token:
-                note = str(item.get("note") or "").strip()
+                note = str(item.get("note") or item.get("name") or "").strip()
                 break
         request.state.api_key_token = token
         request.state.is_admin_api_token = False
@@ -132,7 +153,7 @@ def require_api_key(request: Request) -> None:
         token
         and settings.web_password
         and settings.web_password.strip()
-        and secrets.compare_digest(token, settings.web_password)
+        and _safe_compare_digest(token, settings.web_password)
     ):
         request.state.api_key_token = token
         request.state.is_admin_api_token = True

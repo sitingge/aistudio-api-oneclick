@@ -195,26 +195,36 @@ class LocalSignerProcess:
             logger.info(
                 "启动本地 WAA IPC 签名进程: %s (proxy=%s)", bin_path, proxy_hint
             )
-            self._ready_future = loop.create_future()
-            self._pending.clear()
-            self._proc = await asyncio.create_subprocess_exec(*cmd, **popen_kwargs)  # type: ignore[arg-type]
-            self._stdout_task = asyncio.create_task(self._read_stdout_loop())
-            self._stderr_task = asyncio.create_task(self._read_stderr_loop())
+            ready_future: asyncio.Future[dict[str, object]] = loop.create_future()
+            pending: dict[int, asyncio.Future[dict[str, object]]] = {}
+            self._ready_future = ready_future
+            self._pending = pending
+            proc = await asyncio.create_subprocess_exec(*cmd, **popen_kwargs)  # type: ignore[arg-type]
+            self._proc = proc
+            self._stdout_task = asyncio.create_task(
+                self._read_stdout_loop(proc, pending=pending, ready_future=ready_future)
+            )
+            self._stderr_task = asyncio.create_task(self._read_stderr_loop(proc))
 
             try:
-                ready = await asyncio.wait_for(self._ready_future, timeout=10.0)
+                ready = await asyncio.wait_for(ready_future, timeout=10.0)
                 logger.info(
                     "本地 WAA IPC 签名进程已就绪 (PID=%d, engine=%s)",
-                    self._proc.pid,
+                    proc.pid,
                     ready.get("engine", "spidermonkey-152"),
                 )
             except Exception as exc:
-                await self._stop_unlocked()
+                await self._stop_unlocked(target_proc=proc)
                 raise TransportError(f"本地 WAA 签名进程启动失败: {exc}") from exc
 
-    async def _read_stdout_loop(self) -> None:
-        proc = self._proc
-        if proc is None or proc.stdout is None:
+    async def _read_stdout_loop(
+        self,
+        proc: asyncio.subprocess.Process,
+        *,
+        pending: dict[int, asyncio.Future[dict[str, object]]],
+        ready_future: asyncio.Future[dict[str, object]] | None,
+    ) -> None:
+        if proc.stdout is None:
             return
         close_reason = "waa-signer IPC stdout closed"
         try:
@@ -236,13 +246,13 @@ class LocalSignerProcess:
                     continue
 
                 if msg.get("event") == "ready":
-                    if self._ready_future is not None and not self._ready_future.done():
-                        self._ready_future.set_result(msg)
+                    if ready_future is not None and not ready_future.done():
+                        ready_future.set_result(msg)
                     continue
 
                 raw_id = msg.get("id")
                 if isinstance(raw_id, int):
-                    fut = self._pending.pop(raw_id, None)
+                    fut = pending.pop(raw_id, None)
                     if fut is not None and not fut.done():
                         fut.set_result(msg)
         except asyncio.CancelledError:
@@ -252,20 +262,24 @@ class LocalSignerProcess:
             close_reason = f"waa-signer IPC stdout error: {exc}"
             logger.warning("读取 waa-signer IPC 输出异常: %s", exc)
         finally:
-            if self._ready_future is not None and not self._ready_future.done():
-                self._ready_future.set_exception(TransportError(close_reason))
-            for fut in list(self._pending.values()):
+            if ready_future is not None and not ready_future.done():
+                ready_future.set_exception(TransportError(close_reason))
+            for fut in list(pending.values()):
                 if not fut.done():
                     fut.set_exception(TransportError(close_reason))
-            self._pending.clear()
+            pending.clear()
+            if self._proc is proc:
+                self._proc = None
 
-    async def _read_stderr_loop(self) -> None:
-        proc = self._proc
-        if proc is None or proc.stderr is None:
+    async def _read_stderr_loop(
+        self, proc: asyncio.subprocess.Process | None = None
+    ) -> None:
+        target = proc or self._proc
+        if target is None or target.stderr is None:
             return
         try:
             while True:
-                line = await proc.stderr.readline()
+                line = await target.stderr.readline()
                 if not line:
                     break
                 text = line.decode("utf-8", errors="replace").rstrip()
@@ -293,6 +307,7 @@ class LocalSignerProcess:
         await self.ensure_started()
         loop = self._ensure_loop_primitives()
         proc = self._proc
+        pending = self._pending
         if proc is None or proc.stdin is None or proc.returncode is not None:
             raise TransportError("本地 WAA 签名进程不可用")
 
@@ -300,7 +315,7 @@ class LocalSignerProcess:
         self._next_id += 1
         req_id = self._next_id
         fut: asyncio.Future[dict[str, object]] = loop.create_future()
-        self._pending[req_id] = fut
+        pending[req_id] = fut
 
         payload: dict[str, object] = {"id": req_id, "method": method}
         if params is not None:
@@ -315,17 +330,17 @@ class LocalSignerProcess:
                 await proc.stdin.drain()
             return await asyncio.wait_for(fut, timeout=timeout)
         except asyncio.CancelledError:
-            self._pending.pop(req_id, None)
+            pending.pop(req_id, None)
             raise
         except TimeoutError as exc:
-            self._pending.pop(req_id, None)
+            pending.pop(req_id, None)
             raise TransportError(f"waa-signer IPC 请求超时 ({method})") from exc
         except (BrokenPipeError, ConnectionResetError, OSError) as exc:
-            self._pending.pop(req_id, None)
+            pending.pop(req_id, None)
             await self.stop(target_proc=proc)
             raise TransportError(f"waa-signer IPC 管道中断: {exc}") from exc
         except Exception:
-            self._pending.pop(req_id, None)
+            pending.pop(req_id, None)
             raise
 
     async def health(self, *, timeout: float = 5.0) -> dict[str, object]:
@@ -371,6 +386,11 @@ class LocalSignerProcess:
             return
         proc = self._proc
         self._proc = None
+        stdout_task, self._stdout_task = self._stdout_task, None
+        stderr_task, self._stderr_task = self._stderr_task, None
+        pending, self._pending = self._pending, {}
+        ready_future, self._ready_future = self._ready_future, None
+        self._active_proxy = None
 
         if proc is not None and proc.returncode is None:
             pid = proc.pid
@@ -397,19 +417,18 @@ class LocalSignerProcess:
                         proc.kill()
                         await proc.wait()
 
-        for task in (self._stdout_task, self._stderr_task):
+        for task in (stdout_task, stderr_task):
             if task is not None and not task.done():
                 task.cancel()
                 with contextlib.suppress(BaseException):
                     await task
-        self._stdout_task = None
-        self._stderr_task = None
-        self._ready_future = None
-        self._active_proxy = None
-        for fut in list(self._pending.values()):
+        stop_err = TransportError("本地 WAA 签名进程已停止")
+        if ready_future is not None and not ready_future.done():
+            ready_future.set_exception(stop_err)
+        for fut in list(pending.values()):
             if not fut.done():
-                fut.cancel()
-        self._pending.clear()
+                fut.set_exception(stop_err)
+        pending.clear()
 
     def stop_sync(self) -> None:
         """Best-effort synchronous cleanup for interpreter exit (atexit)."""

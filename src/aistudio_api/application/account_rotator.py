@@ -1152,7 +1152,7 @@ class AccountRotator:
             + (tier_weight * 150.0)
             + (req_today * 5.0)
             + (stats.auth_errors * 200.0)
-            + (stats.total_errors * 20.0)
+            + (m_stats.errors * 20.0)
             + drip_penalty
             + network_penalty
             + stickiness_bonus

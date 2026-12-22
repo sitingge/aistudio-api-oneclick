@@ -221,6 +221,10 @@ class GeminiGenerationConfig(BaseModel):
     responseSchema: list[object] | dict[str, object] | None = Field(
         default=None, validation_alias=AliasChoices("responseSchema", "response_schema")
     )
+    responseJsonSchema: list[object] | dict[str, object] | None = Field(
+        default=None,
+        validation_alias=AliasChoices("responseJsonSchema", "response_json_schema"),
+    )
     presencePenalty: float | None = Field(
         default=None,
         validation_alias=AliasChoices("presencePenalty", "presence_penalty"),

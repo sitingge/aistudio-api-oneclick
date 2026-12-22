@@ -635,7 +635,18 @@ async def http_exception_handler(_request: Request, exc: HTTPException) -> JSONR
 async def validation_exception_handler(
     _request: Request, exc: RequestValidationError
 ) -> JSONResponse:
-    code, msg, status_str = 400, str(exc), "INVALID_ARGUMENT"
+    # 仅输出校验失败的字段路径与原因，绝不把原始异常对象（可能含服务端文件路径或内部类型）直接暴露给客户端。
+    parts: list[str] = []
+    for err in exc.errors():
+        loc_items = [str(x) for x in (err.get("loc") or ()) if str(x) != "body"]
+        loc_str = ".".join(loc_items) if loc_items else "request"
+        err_msg = str(err.get("msg") or "invalid value")
+        parts.append(f"{loc_str}: {err_msg}")
+    code, msg, status_str = (
+        400,
+        "; ".join(parts) if parts else "Invalid request parameters",
+        "INVALID_ARGUMENT",
+    )
     record = record_error(
         path=_request.url.path,
         method=_request.method,
@@ -649,7 +660,7 @@ async def validation_exception_handler(
     logger.warning(
         "请求参数校验失败: path=%s, error=%s, error_id=%s",
         _request.url.path,
-        exc,
+        msg,
         record["id"],
     )
     if _is_openai_path(_request.url.path):

@@ -177,6 +177,7 @@ def normalize_api_key_record(raw: Any) -> dict[str, Any] | None:
             "created_at": "",
             "expires_at": None,
             "enabled": True,
+            "expired": False,
             "allowed_models": [],
             "rpm_limit": 0,
             "daily_limit": 0,
@@ -191,7 +192,12 @@ def normalize_api_key_record(raw: Any) -> dict[str, Any] | None:
     name_val = str(raw.get("name") or "API Key").strip() or "API Key"
     created_val = str(raw.get("created_at") or "").strip()
     expires_val = normalize_expires_at(raw.get("expires_at"))
-    enabled_val = True if raw.get("enabled") is None else bool(raw.get("enabled"))
+    expired_val = bool(raw.get("expired"))
+    enabled_val = (
+        False
+        if expired_val
+        else (True if raw.get("enabled") is None else bool(raw.get("enabled")))
+    )
 
     allowed_raw = raw.get("allowed_models")
     allowed_models: list[str] = []
@@ -226,6 +232,7 @@ def normalize_api_key_record(raw: Any) -> dict[str, Any] | None:
         "created_at": created_val,
         "expires_at": expires_val,
         "enabled": enabled_val,
+        "expired": expired_val,
         "allowed_models": allowed_models,
         "rpm_limit": _non_negative_int(raw.get("rpm_limit")),
         "daily_limit": _non_negative_int(raw.get("daily_limit")),
@@ -245,6 +252,9 @@ def serialize_api_key_record_for_yaml(record: dict[str, Any]) -> dict[str, Any]:
     if expires_val:
         out["expires_at"] = expires_val
     if record.get("enabled") is False:
+        out["enabled"] = False
+    if record.get("expired") is True:
+        out["expired"] = True
         out["enabled"] = False
     allowed = record.get("allowed_models")
     if isinstance(allowed, list) and allowed:
@@ -747,18 +757,24 @@ def purge_expired_api_keys(
             return []
 
         current_ts = time.time() if now_ts is None else float(now_ts)
-        expired: list[dict[str, Any]] = []
-        active: list[dict[str, Any]] = []
+        newly_expired: list[dict[str, Any]] = []
+        updated_records: list[dict[str, Any]] = []
         for rec in records:
             if is_api_key_expired(rec, now_ts=current_ts):
-                expired.append(rec)
+                if not rec.get("expired") or rec.get("enabled", True):
+                    rec = {**rec, "enabled": False, "expired": True}
+                    newly_expired.append(rec)
+                updated_records.append(rec)
             else:
-                active.append(rec)
+                updated_records.append(rec)
 
-        if not expired:
+        if not newly_expired:
             return []
 
-        parsed["api_keys"] = [serialize_api_key_record_for_yaml(r) for r in active]
+        # 将过期 Key 标记为 expired=True / enabled=False 保留在列表中，避免最后一个 Key 被删光后接口意外变为免密！
+        parsed["api_keys"] = [
+            serialize_api_key_record_for_yaml(r) for r in updated_records
+        ]
         try:
             resolved.write_text(
                 yaml.dump(parsed, allow_unicode=True, sort_keys=False),
@@ -766,20 +782,20 @@ def purge_expired_api_keys(
             )
             invalidate_config_cache()
         except Exception as exc:
-            logger.warning("自动删除过期 API Key 写回 config.yaml 失败: %s", exc)
+            logger.warning("标记过期 API Key 写回 config.yaml 失败: %s", exc)
             return []
 
-        for rec in expired:
+        for rec in newly_expired:
             k_val = str(rec.get("key") or "")
             if k_val:
                 api_key_usage_store.reset_usage(k_val)
             logger.info(
-                "API Key 已过期并自动删除: 备注=%s, 前缀=%s, 过期时间=%s",
+                "API Key 已过期并自动停用（保留记录以防回退免密）: 备注=%s, 前缀=%s, 过期时间=%s",
                 rec.get("name") or "API Key",
                 k_val[:8] + "...",
                 rec.get("expires_at") or "",
             )
-        return expired
+        return newly_expired
 
 
 async def api_key_expiry_cleanup_loop(interval_seconds: float = 60.0) -> None:
@@ -850,7 +866,9 @@ def filter_model_items_for_request(
     if (
         settings.web_password
         and settings.web_password.strip()
-        and secrets.compare_digest(str(token), settings.web_password)
+        and secrets.compare_digest(
+            str(token).encode("utf-8"), settings.web_password.encode("utf-8")
+        )
     ):
         return items
     policy = get_api_key_policy_for_token(str(token))

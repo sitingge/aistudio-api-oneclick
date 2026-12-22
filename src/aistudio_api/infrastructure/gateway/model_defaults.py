@@ -856,7 +856,16 @@ def get_configured_api_key_items(
                 if norm is not None:
                     items.append(norm)
 
-    keys_set = frozenset(str(item["key"]) for item in items if item.get("key"))
+    from aistudio_api.application.api_key_policy import is_api_key_expired
+
+    keys_set = frozenset(
+        str(item["key"])
+        for item in items
+        if item.get("key")
+        and item.get("enabled", True) is not False
+        and not item.get("expired")
+        and not is_api_key_expired(item)
+    )
     _API_KEYS_CACHE[path_key] = (mtime, keys_set, items)
     return items
 
@@ -864,20 +873,18 @@ def get_configured_api_key_items(
 def get_configured_api_keys(
     config_path: str | os.PathLike[str] | None = None,
 ) -> frozenset[str]:
-    """获取 config.yaml 中配置的所有有效 API Key 集合。"""
-    resolved_path = _resolve_config_path(config_path)
-    path_key = str(resolved_path.resolve())
-    try:
-        mtime = resolved_path.stat().st_mtime if resolved_path.exists() else 0.0
-    except OSError:
-        mtime = 0.0
-
-    cached = _API_KEYS_CACHE.get(path_key)
-    if cached is not None and cached[0] == mtime:
-        return cached[1]
+    """获取 config.yaml 中配置的所有有效（未禁用且未过期）API Key 集合。"""
+    from aistudio_api.application.api_key_policy import is_api_key_expired
 
     items = get_configured_api_key_items(config_path)
-    return frozenset(item["key"] for item in items if item.get("key"))
+    return frozenset(
+        str(item["key"])
+        for item in items
+        if item.get("key")
+        and item.get("enabled", True) is not False
+        and not item.get("expired")
+        and not is_api_key_expired(item)
+    )
 
 
 def get_configured_logging_settings(

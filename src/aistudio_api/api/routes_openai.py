@@ -117,8 +117,9 @@ def _error_from_exc(
 def _iter_sse_payloads(raw_text: str) -> list[str]:
     payloads: list[str] = []
     for block in raw_text.split("\n\n"):
-        for line in block.splitlines():
-            line = line.strip()
+        # 必须使用 split("\n") 而非 splitlines()，避免 U+2028/U+2029/U+0085 等 Unicode 换行符把合法 JSON 拆断丢字。
+        for line in block.split("\n"):
+            line = line.rstrip("\r").strip()
             if line.startswith("data:"):
                 data = line[5:].strip()
                 if data:
@@ -280,6 +281,7 @@ def _build_stream_response(
 
         stream_failure: Exception | None = None
         client_disconnected = False
+        final_finish_reason: str | None = None
         sse_iter = _sse_json(gemini_response)
         pending_next: asyncio.Task[dict[str, Any]] | None = None
         try:
@@ -308,10 +310,19 @@ def _build_stream_response(
                         if isinstance(event.get("error"), dict)
                         else {}
                     )
-                    # 一个字都还没吐给客户端时，这个错误可以靠非流式补偿救回来，
-                    # 不要直接把错误帧推给客户端（客户端会整轮失败）。
-                    stream_failure = RuntimeError(
-                        str(err.get("message") or "upstream error")
+                    # 保留上游真实 HTTP 状态码（429 / 503 / 404 / 401 / 403 / 400 等），不再全部抹平为 500。
+                    raw_code = err.get("code")
+                    err_status_code = (
+                        int(raw_code)
+                        if isinstance(raw_code, int) and 400 <= raw_code <= 599
+                        else 500
+                    )
+                    stream_failure = HTTPException(
+                        status_code=err_status_code,
+                        detail={
+                            "message": str(err.get("message") or "upstream error"),
+                            "type": str(err.get("status") or "upstream_error"),
+                        },
                     )
                     break
 
@@ -386,6 +397,10 @@ def _build_stream_response(
         _failure_text = str(stream_failure) if stream_failure is not None else ""
         _non_recoverable_failure = stream_failure is not None and (
             isinstance(stream_failure, TimeoutError)
+            or (
+                isinstance(stream_failure, HTTPException)
+                and stream_failure.status_code in (400, 401, 403, 404, 429, 503)
+            )
             or "计入账号额度" in _failure_text
             or "experiencing high demand" in _failure_text.lower()
             or "model is overloaded" in _failure_text.lower()
@@ -584,6 +599,7 @@ async def _fake_stream_response(
                     flags.anti_truncation and flags.explicit_anti_truncation
                 ),
             },
+            request=request,
         )
         replay_entry, replay_hit = complete_replay_hub.attach_or_start(
             key=replay_key,
@@ -958,6 +974,7 @@ async def chat_completions(
                     model_id=model_id,
                     gemini_req=gemini_req,
                     extra={"anti_truncation": bool(flags.anti_truncation)},
+                    request=request,
                 )
                 gemini_response, replay_hit = await stream_replay_hub.attach_or_start(
                     key=replay_key,
@@ -993,6 +1010,7 @@ async def chat_completions(
                 model_id=model_id,
                 gemini_req=gemini_req,
                 extra={"anti_truncation": bool(flags.anti_truncation)},
+                request=request,
             )
             replay_entry, replay_hit = complete_replay_hub.attach_or_start(
                 key=replay_key,
@@ -1205,6 +1223,7 @@ def _build_responses_stream_response(
                 ),
             ]
 
+        final_finish_reason: str | None = None
         sse_iter = _sse_json(gemini_response)
         pending_next: asyncio.Task[dict[str, Any]] | None = None
         try:
@@ -1233,8 +1252,18 @@ def _build_responses_stream_response(
                         if isinstance(event.get("error"), dict)
                         else {}
                     )
-                    stream_failure = RuntimeError(
-                        str(err.get("message") or "upstream error")
+                    raw_code = err.get("code")
+                    err_status_code = (
+                        int(raw_code)
+                        if isinstance(raw_code, int) and 400 <= raw_code <= 599
+                        else 500
+                    )
+                    stream_failure = HTTPException(
+                        status_code=err_status_code,
+                        detail={
+                            "message": str(err.get("message") or "upstream error"),
+                            "type": str(err.get("status") or "upstream_error"),
+                        },
                     )
                     break
 
@@ -1243,6 +1272,8 @@ def _build_responses_stream_response(
                     last_usage = usage
 
                 delta, _fr = gemini_sse_event_to_openai_deltas(event)
+                if _fr:
+                    final_finish_reason = _fr
                 if not delta:
                     continue
 
@@ -1444,17 +1475,22 @@ def _build_responses_stream_response(
             yield _emit("error", {"error": err_payload})
             return
 
+        is_truncated = final_finish_reason == "length"
         final_resp = build_openai_response_object(
             response_id=response_id,
             created_at=created_at,
             model=requested_model,
-            status="completed",
+            status="incomplete" if is_truncated else "completed",
+            incomplete_details={"reason": "max_output_tokens"} if is_truncated else None,
             output_items=output_items,
             output_text="".join(text_chunks),
             usage=last_usage or {},
             instructions=instructions,
         )
-        yield _emit("response.completed", {"response": final_resp})
+        yield _emit(
+            "response.incomplete" if is_truncated else "response.completed",
+            {"response": final_resp},
+        )
 
     headers = {
         "Cache-Control": "no-cache",
@@ -1694,7 +1730,12 @@ async def _fake_responses_stream_response(
                         "response.output_item.done",
                         {"output_index": out_idx, "item": item},
                     )
-            yield _emit("response.completed", {"response": final_obj})
+            yield _emit(
+                "response.incomplete"
+                if final_obj.get("status") == "incomplete"
+                else "response.completed",
+                {"response": final_obj},
+            )
         except Exception as exc:
             status, body = openai_error_payload(exc)
             err_dict = body.get("error") if isinstance(body, dict) else {}
@@ -1921,15 +1962,23 @@ async def legacy_completions(
     ):
         if extra_key in payload:
             chat_payload[extra_key] = payload[extra_key]
+    stream = bool(payload.get("stream"))
+    include_usage = _wants_usage(payload)
     try:
         from aistudio_api.application.api_key_policy import enforce_api_key_policy
         from aistudio_api.application.api_service_gemini import (
             generate_complete,
+            handle_gemini_generate_content,
         )
 
         enforce_api_key_policy(request, model_id)
         gemini_req = openai_request_to_gemini(chat_payload, model_id)
-        resp = await generate_complete(model_id, gemini_req, client, flags)
+        if stream:
+            gemini_response = await handle_gemini_generate_content(
+                model_id, gemini_req, client, stream=True, flags=flags
+            )
+        else:
+            resp = await generate_complete(model_id, gemini_req, client, flags)
     except HTTPException as exc:
         resp_err = _error_from_exc(exc, request)
         if exc.headers:
@@ -1938,6 +1987,97 @@ async def legacy_completions(
         return resp_err
     except Exception as exc:
         return _error_from_exc(exc, request)
+
+    if stream:
+        cmpl_id = f"cmpl-{uuid.uuid4().hex}"
+        created = int(time.time())
+
+        async def _legacy_stream() -> AsyncGenerator[str, None]:
+            finish_reason: str | None = None
+            last_usage: dict[str, Any] | None = None
+            sse_iter = _sse_json(gemini_response)
+            try:
+                async for event in sse_iter:
+                    if "error" in event:
+                        err = (
+                            event.get("error")
+                            if isinstance(event.get("error"), dict)
+                            else {}
+                        )
+                        raw_code = err.get("code")
+                        code_val = (
+                            int(raw_code)
+                            if isinstance(raw_code, int) and 400 <= raw_code <= 599
+                            else 500
+                        )
+                        _, body = openai_error_payload(
+                            HTTPException(
+                                status_code=code_val,
+                                detail={
+                                    "message": str(err.get("message") or "upstream error"),
+                                    "type": str(err.get("status") or "upstream_error"),
+                                },
+                            )
+                        )
+                        yield _sse(body)
+                        yield "data: [DONE]\n\n"
+                        return
+                    usage = event.get("usageMetadata")
+                    if isinstance(usage, dict):
+                        last_usage = usage
+                    delta, fr = gemini_sse_event_to_openai_deltas(event)
+                    if fr:
+                        finish_reason = fr
+                    text_piece = delta.get("content")
+                    if isinstance(text_piece, str) and text_piece:
+                        yield _sse(
+                            {
+                                "id": cmpl_id,
+                                "object": "text_completion",
+                                "created": created,
+                                "model": requested_model,
+                                "choices": [
+                                    {
+                                        "text": text_piece,
+                                        "index": 0,
+                                        "logprobs": None,
+                                        "finish_reason": None,
+                                    }
+                                ],
+                            }
+                        )
+                final_payload: dict[str, Any] = {
+                    "id": cmpl_id,
+                    "object": "text_completion",
+                    "created": created,
+                    "model": requested_model,
+                    "choices": [
+                        {
+                            "text": "",
+                            "index": 0,
+                            "logprobs": None,
+                            "finish_reason": finish_reason or "stop",
+                        }
+                    ],
+                }
+                if include_usage and last_usage is not None:
+                    from aistudio_api.application.openai_compat import _usage_to_openai
+
+                    final_payload["usage"] = _usage_to_openai(last_usage)
+                yield _sse(final_payload)
+                yield "data: [DONE]\n\n"
+            finally:
+                with CancelScope(shield=True):
+                    await sse_iter.aclose()
+                    body_iter = getattr(gemini_response, "body_iterator", None)
+                    if body_iter is not None and hasattr(body_iter, "aclose"):
+                        await body_iter.aclose()
+
+        return StreamingResponse(
+            _legacy_stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     chat = gemini_response_to_openai(resp, requested_model=requested_model)
     choice = chat["choices"][0]

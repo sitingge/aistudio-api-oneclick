@@ -75,6 +75,7 @@ async def generate_content(
             channel="gemini_complete",
             model_id=model_path,
             gemini_req=req,
+            request=request,
         )
         replay_entry, replay_hit = complete_replay_hub.attach_or_start(
             key=replay_key,
@@ -180,6 +181,7 @@ async def stream_generate_content(
             channel="gemini_stream",
             model_id=model_path,
             gemini_req=req,
+            request=request,
         )
         streaming_resp, _ = await stream_replay_hub.attach_or_start(
             key=replay_key,

@@ -170,12 +170,12 @@ def _content_parts_from_openai(content: Any) -> list[GeminiPart]:
             continue
         if not isinstance(item, dict):
             continue
-        item_type = str(item.get("type") or "")
-        if item_type in ("text", "input_text"):
-            text = item.get("text")
+        item_type = str(item.get("type") or "").strip().lower()
+        if item_type in ("text", "input_text", "output_text", "summary_text", "refusal"):
+            text = item.get("text") if item.get("text") is not None else item.get("refusal")
             if isinstance(text, str) and text:
                 parts.append(GeminiPart(text=text))
-        elif item_type in ("image_url", "input_image"):
+        elif item_type in ("image_url", "input_image", "image"):
             raw = item.get("image_url")
             url = ""
             if isinstance(raw, dict):
@@ -196,6 +196,37 @@ def _content_parts_from_openai(content: Any) -> list[GeminiPart]:
                 from aistudio_api.api.schemas import GeminiFileData
 
                 parts.append(GeminiPart(fileData=GeminiFileData(fileUri=url)))
+        elif item_type == "input_audio":
+            audio_box = (
+                item.get("input_audio")
+                if isinstance(item.get("input_audio"), dict)
+                else item
+            )
+            raw_data = str(audio_box.get("data") or "").strip()
+            raw_fmt = str(audio_box.get("format") or "wav").strip().lower()
+            if not raw_data:
+                raise ValueError("input_audio 缺少音频 data 字段")
+            parsed = _parse_data_url(raw_data)
+            if parsed is not None:
+                mime, b64 = parsed
+            else:
+                audio_mime_map = {
+                    "wav": "audio/wav",
+                    "mp3": "audio/mpeg",
+                    "mpeg": "audio/mpeg",
+                    "ogg": "audio/ogg",
+                    "flac": "audio/flac",
+                    "aac": "audio/aac",
+                    "m4a": "audio/mp4",
+                    "mp4": "audio/mp4",
+                    "webm": "audio/webm",
+                    "pcm": "audio/L16",
+                }
+                mime = audio_mime_map.get(raw_fmt, f"audio/{raw_fmt or 'wav'}")
+                b64 = raw_data
+            parts.append(
+                GeminiPart(inlineData=GeminiInlineData(mimeType=mime, data=b64))
+            )
         elif item_type in ("file", "input_file"):
             file_box = item.get("file") if isinstance(item.get("file"), dict) else item
             file_data = str(file_box.get("file_data") or "").strip()
@@ -225,6 +256,10 @@ def _content_parts_from_openai(content: Any) -> list[GeminiPart]:
                 from aistudio_api.api.schemas import GeminiFileData
 
                 parts.append(GeminiPart(fileData=GeminiFileData(fileUri=file_url)))
+            else:
+                raise ValueError("file/input_file 缺少 file_data 或 file_url 字段")
+        elif item_type:
+            raise ValueError(f"不支持的内容附件类型: {item_type}")
     return parts
 
 
@@ -1114,6 +1149,21 @@ def _convert_responses_content_parts(raw_content: Any) -> Any:
                 parts.append(
                     {"type": "image_url", "image_url": {"url": img_url.strip()}}
                 )
+        elif ptype == "input_audio":
+            audio_box = (
+                item.get("input_audio")
+                if isinstance(item.get("input_audio"), dict)
+                else item
+            )
+            parts.append(
+                {
+                    "type": "input_audio",
+                    "input_audio": {
+                        "data": audio_box.get("data"),
+                        "format": audio_box.get("format") or "wav",
+                    },
+                }
+            )
         elif ptype == "input_file":
             file_data = item.get("file_data")
             file_url = item.get("file_url")
@@ -1169,19 +1219,55 @@ def responses_request_to_chat_payload(payload: dict[str, Any]) -> dict[str, Any]
                 continue
 
             item_type = str(item.get("type") or "").strip().lower()
-            if item_type == "function_call":
+            if item_type in ("function_call", "custom_tool_call", "local_shell_call"):
                 call_id = str(
                     item.get("call_id")
                     or item.get("id")
                     or f"call_{uuid.uuid4().hex[:16]}"
                 )
-                fn_name = str(item.get("name") or "")
-                raw_args = item.get("arguments")
-                args_str = (
-                    raw_args
-                    if isinstance(raw_args, str)
-                    else json.dumps(raw_args or {}, ensure_ascii=False)
-                )
+                if item_type == "function_call":
+                    fn_name = str(item.get("name") or "")
+                    raw_args = item.get("arguments")
+                    args_str = (
+                        raw_args
+                        if isinstance(raw_args, str)
+                        else json.dumps(raw_args or {}, ensure_ascii=False)
+                    )
+                elif item_type == "custom_tool_call":
+                    fn_name = str(item.get("name") or "custom_tool")
+                    raw_in = (
+                        item.get("input")
+                        if "input" in item
+                        else item.get("arguments")
+                    )
+                    if isinstance(raw_in, str):
+                        try:
+                            parsed_in = json.loads(raw_in)
+                            args_str = (
+                                raw_in
+                                if isinstance(parsed_in, dict)
+                                else json.dumps({"input": parsed_in}, ensure_ascii=False)
+                            )
+                        except Exception:
+                            args_str = json.dumps({"input": raw_in}, ensure_ascii=False)
+                    else:
+                        args_str = json.dumps(
+                            raw_in if isinstance(raw_in, dict) else {"input": raw_in},
+                            ensure_ascii=False,
+                        )
+                else:
+                    fn_name = str(item.get("name") or "local_shell")
+                    action = item.get("action")
+                    raw_args = (
+                        action
+                        if isinstance(action, dict)
+                        else (item.get("arguments") or {})
+                    )
+                    args_str = (
+                        raw_args
+                        if isinstance(raw_args, str)
+                        else json.dumps(raw_args, ensure_ascii=False)
+                    )
                 if fn_name:
                     pending_tool_calls.append(
                         {
@@ -1194,7 +1280,11 @@ def responses_request_to_chat_payload(payload: dict[str, Any]) -> dict[str, Any]
 
             _flush_pending_tool_calls()
 
-            if item_type == "function_call_output":
+            if item_type in (
+                "function_call_output",
+                "custom_tool_call_output",
+                "local_shell_call_output",
+            ):
                 call_id = str(item.get("call_id") or item.get("id") or "")
                 raw_out = item.get("output")
                 out_str = (
@@ -1352,6 +1442,7 @@ def build_openai_response_object(
     usage: dict[str, Any] | None = None,
     instructions: str | None = None,
     error: dict[str, Any] | None = None,
+    incomplete_details: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """构造标准 OpenAI Responses API 响应对象（同时用于非流式返回与流式生命周期事件）。"""
     return {
@@ -1360,7 +1451,7 @@ def build_openai_response_object(
         "created_at": created_at,
         "status": status,
         "error": error,
-        "incomplete_details": None,
+        "incomplete_details": incomplete_details,
         "instructions": instructions,
         "model": model,
         "output": list(output_items or []),
@@ -1455,11 +1546,14 @@ def gemini_response_to_openai_responses(
                 }
             )
 
+    finish_reason = choice.get("finish_reason") if isinstance(choice, dict) else None
+    is_truncated = finish_reason == "length"
     return build_openai_response_object(
         response_id=rid,
         created_at=created_at,
         model=requested_model,
-        status="completed",
+        status="incomplete" if is_truncated else "completed",
+        incomplete_details={"reason": "max_output_tokens"} if is_truncated else None,
         output_items=output_items,
         output_text=text_out,
         usage=chat_obj.get("usage"),

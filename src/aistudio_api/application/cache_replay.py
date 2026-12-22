@@ -33,20 +33,38 @@ T = TypeVar("T")
 _MAX_ENTRY_BYTES = 16 * 1024 * 1024
 
 
+def replay_scope_from_request(request: Request | None) -> str:
+    """提取调用方 API Key 隔离域，避免不同 Key 之间共享同一份缓存回放。"""
+    if request is None:
+        return "anonymous"
+    req_state = getattr(request, "state", None)
+    token = getattr(req_state, "api_key_token", None) if req_state is not None else None
+    if token:
+        return "key:" + hashlib.sha256(str(token).encode("utf-8")).hexdigest()[:16]
+    label = getattr(req_state, "api_key_label", None) if req_state is not None else None
+    if label:
+        return "label:" + str(label)
+    return "anonymous"
+
+
 def build_replay_key(
     *,
     channel: str,
     model_id: str,
     gemini_req: Any,
     extra: dict[str, Any] | None = None,
+    request: Request | None = None,
+    api_key_scope: str | None = None,
 ) -> str:
-    """根据通道类型、基础模型与规范化请求体生成稳定指纹。"""
+    """根据通道类型、API Key 隔离域、基础模型与规范化请求体生成稳定指纹。"""
     if hasattr(gemini_req, "model_dump"):
         req_payload = gemini_req.model_dump(mode="json", exclude_none=True)
     else:
         req_payload = gemini_req
+    scope = api_key_scope if api_key_scope is not None else replay_scope_from_request(request)
     envelope: dict[str, Any] = {
         "channel": channel,
+        "scope": scope,
         "model": str(model_id or "").strip().removeprefix("models/"),
         "request": req_payload,
     }
@@ -67,8 +85,8 @@ def _chunk_looks_like_sse_error(chunk: bytes) -> bool:
     text = chunk.decode("utf-8", errors="ignore").strip()
     if not text:
         return False
-    for line in text.splitlines():
-        line = line.strip()
+    for line in text.split("\n"):
+        line = line.rstrip("\r").strip()
         if not line.startswith("data:"):
             continue
         payload = line[5:].strip()

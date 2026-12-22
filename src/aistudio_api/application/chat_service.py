@@ -140,6 +140,7 @@ def _encode_schema_combiners(
             encode_schema_to_wire(
                 sub if isinstance(sub, dict) else {},
                 include_required=include_required,
+                _refs_expanded=True,
             )
             for sub in one_of
             if isinstance(sub, dict) or sub is True
@@ -151,6 +152,7 @@ def _encode_schema_combiners(
             encode_schema_to_wire(
                 sub if isinstance(sub, dict) else {},
                 include_required=include_required,
+                _refs_expanded=True,
             )
             for sub in any_of
             if isinstance(sub, dict) or sub is True
@@ -162,6 +164,7 @@ def _encode_schema_combiners(
             encode_schema_to_wire(
                 sub if isinstance(sub, dict) else {},
                 include_required=include_required,
+                _refs_expanded=True,
             )
             for sub in all_of
             if isinstance(sub, dict) or sub is True
@@ -170,13 +173,67 @@ def _encode_schema_combiners(
     not_schema = schema.get("not") or schema.get("not_")
     if isinstance(not_schema, dict):
         wire[SchemaIndex.NOT] = encode_schema_to_wire(
-            not_schema, include_required=include_required
+            not_schema, include_required=include_required, _refs_expanded=True
         )
 
 
+def _lookup_json_pointer(root: dict[str, object], ref: str) -> dict[str, object] | None:
+    """按 JSON Pointer（如 #/$defs/User 或 #/definitions/Item）解析目标 Schema 节点。"""
+    if not isinstance(ref, str) or not ref.startswith("#/"):
+        return None
+    cur: object = root
+    for raw_part in ref[2:].split("/"):
+        part = raw_part.replace("~1", "/").replace("~0", "~")
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        else:
+            return None
+    return cur if isinstance(cur, dict) else None
+
+
+def _expand_schema_refs(
+    node: object,
+    root: dict[str, object],
+    seen_refs: frozenset[str] = frozenset(),
+) -> object:
+    """递归展开 JSON Schema 中的 $ref / $defs / definitions（含循环引用保护）。"""
+    if isinstance(node, list):
+        return [_expand_schema_refs(item, root, seen_refs) for item in node]
+    if not isinstance(node, dict):
+        return node
+
+    raw_ref = node.get("$ref")
+    if isinstance(raw_ref, str) and raw_ref.strip():
+        ref_key = raw_ref.strip()
+        if ref_key in seen_refs:
+            # 循环引用兜底，避免无限递归
+            fallback: dict[str, object] = {"type": "object"}
+            if isinstance(node.get("description"), str) and node["description"]:
+                fallback["description"] = node["description"]
+            return fallback
+        target = _lookup_json_pointer(root, ref_key)
+        if target is not None:
+            merged: dict[str, object] = dict(target)
+            for k, v in node.items():
+                if k not in ("$ref", "$defs", "definitions"):
+                    merged[k] = v
+            return _expand_schema_refs(merged, root, seen_refs | {ref_key})
+
+    out: dict[str, object] = {}
+    for k, v in node.items():
+        if k in ("$defs", "definitions", "$ref"):
+            continue
+        out[k] = _expand_schema_refs(v, root, seen_refs)
+    return out
+
+
 def encode_schema_to_wire(
-    schema: dict[str, object], *, include_required: bool = True
+    schema: dict[str, object], *, include_required: bool = True, _refs_expanded: bool = False
 ) -> list[object]:
+    if not _refs_expanded and isinstance(schema, dict):
+        expanded = _expand_schema_refs(schema, schema)
+        if isinstance(expanded, dict):
+            schema = expanded
     type_code, schema_type, is_nullable = _resolve_schema_type_code(schema)
     wire = JspbArray([type_code])
 
@@ -1092,11 +1149,16 @@ def normalize_gemini_request(
             generation_config_overrides["response_mime_type"] = (
                 generation_config.responseMimeType
             )
-        if generation_config.responseSchema is not None:
+        raw_resp_schema = (
+            generation_config.responseSchema
+            if generation_config.responseSchema is not None
+            else getattr(generation_config, "responseJsonSchema", None)
+        )
+        if raw_resp_schema is not None:
             generation_config_overrides["response_schema"] = (
-                encode_schema_to_wire(generation_config.responseSchema)
-                if isinstance(generation_config.responseSchema, dict)
-                else generation_config.responseSchema
+                encode_schema_to_wire(raw_resp_schema)
+                if isinstance(raw_resp_schema, dict)
+                else raw_resp_schema
             )
         if generation_config.presencePenalty is not None:
             generation_config_overrides["presence_penalty"] = (
