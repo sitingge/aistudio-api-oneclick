@@ -1,6 +1,6 @@
 aistudio-api 一键包（稳定版）
-版本标签: v2026.12.22.6-stable
+版本标签: v2026.12.23.1-stable
 通道: stable
-构建时间: 2026-12-22 22:30:00
-包含: 全仓 11 处 httpx 共享 SSLContext 消除 Windows 下 ~1s 事件循环同步阻塞 / 修复滚动 Cookie 回写误清 600s 模型列表缓存 / GET /config/proxy 高频轮询日志降噪 / 修复 /v1/responses 假流式与抗截断 500 及换号重试 UnboundLocalError / SpiderMonkey 152 稳定签名器
+构建时间: 2026-12-23 00:30:00
+包含: 模型列表后台刷新增加 60s 最短间隔（彻底解决单等级失效时反复重拉）/ 全仓 11 处 httpx 共享 SSLContext 消除 ~1s 阻塞 / 修复 /v1/responses 假流式与抗截断 500 及换号重试 UnboundLocalError / SpiderMonkey 152 稳定签名器
 启动: 双击 start.bat

@@ -254,6 +254,8 @@ class ModelDiscoveryService:
         self._quota_family_members: dict[str, list[str]] = {}
         self._lock = asyncio.Lock()
         self._bg_refresh_task: asyncio.Task[None] | None = None
+        self._bg_refresh_min_interval: float = 60.0
+        self._last_bg_refresh_at: float = 0.0
 
     @property
     def is_fallback(self) -> bool:
@@ -272,16 +274,28 @@ class ModelDiscoveryService:
 
         When ``only_if_degraded=True``, skip invalidation if we already hold a healthy
         non-fallback cache with zero failed tiers so routine rolling Set-Cookie writes
-        do not defeat the 600s SWR TTL on every request.
+        do not defeat the 600s SWR TTL on every request. When partially degraded
+        (e.g. one unused tier expired), also enforce the minimum background refresh
+        interval so rolling cookies do not re-trigger ListModels on every request.
         """
-        if (
-            only_if_degraded
-            and self._cached_models
-            and not self._is_fallback
-            and not self._failed_tiers
-            and self._last_fetched_at > 0
-        ):
-            return False
+        if only_if_degraded:
+            if (
+                self._cached_models
+                and not self._is_fallback
+                and not self._failed_tiers
+                and self._last_fetched_at > 0
+            ):
+                return False
+            now = time.time()
+            if (
+                self._cached_models
+                and self._last_bg_refresh_at > 0
+                and (now - self._last_bg_refresh_at) < self._bg_refresh_min_interval
+            ):
+                return False
+        else:
+            # 账号增删/等级变更/启停/解除验证：重置冷却，确保下次立即刷新
+            self._last_bg_refresh_at = 0.0
         self._last_fetched_at = 0.0
         self._is_fallback = False
         self._last_error = None
@@ -584,13 +598,20 @@ class ModelDiscoveryService:
     def _schedule_background_refresh(
         self, *, session: GatewaySession | None = None
     ) -> None:
-        """在不阻塞当前对话请求的前提下，在后台触发一次去重的模型列表刷新。"""
+        """在不阻塞当前对话请求的前提下，在后台触发一次去重且带最短间隔节流的模型列表刷新。"""
         if self._bg_refresh_task is not None and not self._bg_refresh_task.done():
+            return
+        now = time.time()
+        if (
+            self._last_bg_refresh_at > 0
+            and (now - self._last_bg_refresh_at) < self._bg_refresh_min_interval
+        ):
             return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
+        self._last_bg_refresh_at = now
 
         async def _worker() -> None:
             try:
@@ -612,6 +633,15 @@ class ModelDiscoveryService:
     ) -> list[dict[str, object]]:
         """获取可用模型列表（优先聚合号池各等级账号所见模型；缓存过期时 SWR 后台静默刷新，不阻塞对话请求）。"""
         now = time.time()
+        if (
+            not force_refresh
+            and self._is_fallback
+            and self._cached_models
+            and cookies is None
+            and self._last_bg_refresh_at > 0
+            and (now - self._last_bg_refresh_at) < self._bg_refresh_min_interval
+        ):
+            return self._cached_models
         if (
             not force_refresh
             and not self._is_fallback
@@ -696,7 +726,10 @@ class ModelDiscoveryService:
                 models = self._merge_discovered_models(batches) if batches else []
                 if models:
                     self._cached_models = models
-                    self._last_fetched_at = time.time()
+                    now_done = time.time()
+                    self._last_fetched_at = now_done
+                    if cookies is None:
+                        self._last_bg_refresh_at = now_done
                     self._is_fallback = False
                     logger.info(
                         "已更新上游模型列表: count=%d (sources=%d, failed_tiers=%s)",
@@ -714,6 +747,8 @@ class ModelDiscoveryService:
                         except Exception as qe:
                             logger.debug("拉取配额分组列表失败: %s", qe)
                     return models
+            if cookies is None:
+                self._last_bg_refresh_at = time.time()
             if not self._cached_models or self._is_fallback:
                 self._cached_models = [dict(m) for m in _FALLBACK_MODELS]
                 self._last_fetched_at = time.time()
