@@ -358,6 +358,7 @@ async def generate_complete(
             prompt_tokens=getattr(usage, "promptTokenCount", 0) if usage else 0,
             completion_tokens=getattr(usage, "candidatesTokenCount", 0) if usage else 0,
             reasoning_tokens=getattr(usage, "thoughtsTokenCount", 0) if usage else 0,
+            cached_tokens=getattr(usage, "cachedContentTokenCount", 0) if usage else 0,
             total_tokens=getattr(usage, "totalTokenCount", 0) if usage else 0,
             model=getattr(resp, "modelVersion", None) or model_path,
             finish_reason=finish_reason,
@@ -2585,6 +2586,26 @@ def _build_gemini_streaming_response(
                 if isinstance(_comp_details, dict)
                 else 0
             )
+            _prompt_details = (
+                final_usage.get("prompt_tokens_details")
+                if isinstance(final_usage, dict)
+                else None
+            )
+            _cached_tok = (
+                int(
+                    str(
+                        final_usage.get("cached_tokens")
+                        or (
+                            _prompt_details.get("cached_tokens")
+                            if isinstance(_prompt_details, dict)
+                            else 0
+                        )
+                        or 0
+                    )
+                )
+                if isinstance(final_usage, dict)
+                else 0
+            )
             activity_finished = True
             activity_log.finish(
                 _act_id,
@@ -2597,6 +2618,7 @@ def _build_gemini_streaming_response(
                 if final_usage
                 else 0,
                 reasoning_tokens=_reasoning_tok,
+                cached_tokens=_cached_tok,
                 total_tokens=int(str(final_usage.get("total_tokens") or 0))
                 if final_usage
                 else 0,

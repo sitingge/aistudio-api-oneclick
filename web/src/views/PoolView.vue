@@ -66,7 +66,13 @@ const errorsLoading = ref(false)
 // 调用记录（实时活动请求）
 const activity = ref<ActivityEntry[]>([])
 const activeCount = ref(0)
-const activityTotals = ref({ ok: 0, error: 0, avg_ms: 0 })
+const activityTotals = ref<{
+  ok: number
+  error: number
+  avg_ms: number
+  cached_requests?: number
+  total_cached_tokens?: number
+}>({ ok: 0, error: 0, avg_ms: 0, cached_requests: 0, total_cached_tokens: 0 })
 const activityLoading = ref(false)
 
 // 实时模型列表（直接问 Google）
@@ -1462,6 +1468,9 @@ const curlExample = computed(() => {
           </span>
           <span class="text-[11px] text-gray-400">
             成功 {{ activityTotals.ok }} · 失败 {{ activityTotals.error }} · 平均 {{ fmtMs(activityTotals.avg_ms) }}
+            <template v-if="activityTotals.cached_requests">
+              · <strong class="text-teal-600">缓存命中 {{ activityTotals.cached_requests }} 次</strong>
+            </template>
           </span>
         </div>
         <div class="flex items-center gap-1.5">
@@ -1487,6 +1496,7 @@ const curlExample = computed(() => {
               <th class="px-2.5 py-1.5 font-medium whitespace-nowrap">方式</th>
               <th class="px-2.5 py-1.5 font-medium whitespace-nowrap">结果</th>
               <th class="px-2.5 py-1.5 font-medium text-right whitespace-nowrap">上行 Token</th>
+              <th class="px-2.5 py-1.5 font-medium text-right whitespace-nowrap">缓存命中</th>
               <th class="px-2.5 py-1.5 font-medium text-right whitespace-nowrap">下行 Token</th>
               <th class="px-2.5 py-1.5 font-medium text-right whitespace-nowrap">耗时</th>
               <th class="px-2.5 py-1.5 font-medium whitespace-nowrap">账号</th>
@@ -1511,6 +1521,17 @@ const curlExample = computed(() => {
               </td>
               <td class="whitespace-nowrap px-2.5 py-1.5 text-right font-mono text-gray-600">
                 {{ item.prompt_tokens ? item.prompt_tokens.toLocaleString() : '-' }}
+              </td>
+              <td class="whitespace-nowrap px-2.5 py-1.5 text-right font-mono">
+                <span
+                  v-if="item.cached_tokens && item.cached_tokens > 0"
+                  class="inline-flex items-center gap-1 rounded border border-teal-200 bg-teal-50 px-1.5 py-0.5 text-[10px] font-semibold text-teal-700"
+                  :title="`缓存命中 ${item.cached_tokens.toLocaleString()} tokens`"
+                >
+                  <span>{{ item.cached_tokens.toLocaleString() }}</span>
+                  <span v-if="item.cache_hit_percent" class="opacity-80">{{ item.cache_hit_percent }}%</span>
+                </span>
+                <span v-else class="text-gray-300">-</span>
               </td>
               <td
                 class="whitespace-nowrap px-2.5 py-1.5 text-right font-mono text-gray-600"

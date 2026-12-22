@@ -65,12 +65,22 @@ const errorsLoading = ref(false)
 // 3. 实时调用记录
 const activity = ref<ActivityEntry[]>([])
 const activeCount = ref(0)
-const activityTotals = ref<{ ok: number; error: number; aborted?: number; avg_ms: number; avg_ttft_ms?: number }>({
+const activityTotals = ref<{
+  ok: number
+  error: number
+  aborted?: number
+  avg_ms: number
+  avg_ttft_ms?: number
+  cached_requests?: number
+  total_cached_tokens?: number
+}>({
   ok: 0,
   error: 0,
   aborted: 0,
   avg_ms: 0,
   avg_ttft_ms: 0,
+  cached_requests: 0,
+  total_cached_tokens: 0,
 })
 const activityLoading = ref(false)
 const activityOpen = ref<string | null>(null)
@@ -543,6 +553,9 @@ usePolling(() => {
           </span>
           <span class="text-slate-500 whitespace-nowrap font-mono text-[11px]">
             均首包 {{ fmtMs(activityTotals.avg_ttft_ms) }} · 均总耗时 {{ fmtMs(activityTotals.avg_ms) }}
+            <template v-if="activityTotals.cached_requests">
+              · <strong class="text-teal-600">缓存命中 {{ activityTotals.cached_requests }} 次</strong>
+            </template>
           </span>
         </div>
 
@@ -652,6 +665,13 @@ usePolling(() => {
                       {{ thinkingBadgeOf(item).label }}
                     </span>
                     <span
+                      v-if="item.cached_tokens && item.cached_tokens > 0"
+                      class="rounded border border-teal-200 bg-teal-50 px-1.5 py-0.5 text-teal-700 font-semibold"
+                      :title="`缓存命中 ${item.cached_tokens.toLocaleString()} tokens`"
+                    >
+                      缓存 {{ item.cache_hit_percent ? `${item.cache_hit_percent}%` : item.cached_tokens.toLocaleString() }}
+                    </span>
+                    <span
                       v-if="item.attempts && item.attempts > 1"
                       class="rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-amber-700 font-semibold"
                     >
@@ -707,6 +727,9 @@ usePolling(() => {
                 <span class="whitespace-nowrap tabular-nums">
                   ↑{{ item.prompt_tokens ? item.prompt_tokens.toLocaleString() : '-' }}
                   / ↓{{ item.completion_tokens ? item.completion_tokens.toLocaleString() : '-' }}
+                  <template v-if="item.cached_tokens && item.cached_tokens > 0">
+                    · <span class="text-teal-600 font-medium">缓 {{ item.cached_tokens.toLocaleString() }}</span>
+                  </template>
                   <template v-if="item.tokens_per_sec"> · {{ item.tokens_per_sec }} tok/s</template>
                 </span>
                 <span class="truncate max-w-full" :title="item.account_email || item.account_id || '-'">
@@ -811,9 +834,12 @@ usePolling(() => {
                       <span class="text-slate-300">/</span>
                       ↓{{ item.completion_tokens ? item.completion_tokens.toLocaleString() : '-' }}
                     </div>
-                    <div v-if="item.total_tokens || item.reasoning_tokens" class="text-[10px] text-slate-400">
+                    <div v-if="item.total_tokens || item.reasoning_tokens || item.cached_tokens" class="text-[10px] text-slate-400">
                       总 {{ item.total_tokens ? item.total_tokens.toLocaleString() : '-' }}
                       <template v-if="item.reasoning_tokens"> · 思 {{ item.reasoning_tokens.toLocaleString() }}</template>
+                      <template v-if="item.cached_tokens && item.cached_tokens > 0">
+                        · <span class="text-teal-600 font-semibold" :title="`缓存命中 ${item.cached_tokens.toLocaleString()} tokens`">缓 {{ item.cached_tokens.toLocaleString() }}<template v-if="item.cache_hit_percent">({{ item.cache_hit_percent }}%)</template></span>
+                      </template>
                     </div>
                   </td>
                   <td class="px-3 py-2 max-w-[180px] align-top">

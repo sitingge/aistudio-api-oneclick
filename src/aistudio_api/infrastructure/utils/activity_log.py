@@ -242,6 +242,9 @@ def begin(
         "prompt_tokens": 0,
         "completion_tokens": 0,
         "reasoning_tokens": 0,
+        "cached_tokens": 0,
+        "cache_hit_percent": 0.0,
+        "cache_replay_hit": False,
         "total_tokens": 0,
         "upstream_started_at": None,
         "upstream_started_time": None,
@@ -442,6 +445,8 @@ def finish(
     prompt_tokens: int | None = None,
     completion_tokens: int | None = None,
     reasoning_tokens: int | None = None,
+    cached_tokens: int | None = None,
+    cache_replay_hit: bool | None = None,
     total_tokens: int | None = None,
     error: str | None = None,
     model: str | None = None,
@@ -492,6 +497,14 @@ def finish(
             entry["completion_tokens"] = int(completion_tokens)
         if reasoning_tokens:
             entry["reasoning_tokens"] = int(reasoning_tokens)
+        if cached_tokens:
+            entry["cached_tokens"] = int(cached_tokens)
+        if cache_replay_hit is not None:
+            entry["cache_replay_hit"] = bool(cache_replay_hit)
+        p_tok = int(entry.get("prompt_tokens") or 0)
+        c_tok = int(entry.get("cached_tokens") or 0)
+        if p_tok > 0 and c_tok > 0:
+            entry["cache_hit_percent"] = round(min(100.0, (c_tok / p_tok) * 100.0), 1)
         entry["total_tokens"] = int(
             total_tokens
             or (entry["prompt_tokens"] or 0) + (entry["completion_tokens"] or 0)
@@ -528,6 +541,10 @@ def finish(
                 fin_parts.append(str(entry["finish_reason"]))
             if entry["total_tokens"]:
                 fin_parts.append(f"共 {entry['total_tokens']:,} tok")
+            if entry.get("cached_tokens"):
+                pct = entry.get("cache_hit_percent")
+                pct_txt = f" ({pct}%)" if pct else ""
+                fin_parts.append(f"缓存命中 {int(entry['cached_tokens']):,} tok{pct_txt}")
             _append_event_locked(
                 entry,
                 stage="请求完成",
@@ -606,6 +623,8 @@ def snapshot(limit: int = 100) -> dict[str, Any]:
         ttfts = [
             float(e["ttft_ms"]) for e in _entries if e.get("ttft_ms") is not None
         ]
+        cached_requests = sum(1 for e in _entries if int(e.get("cached_tokens") or 0) > 0)
+        total_cached_tokens = sum(int(e.get("cached_tokens") or 0) for e in _entries)
         return {
             "active": active,
             "capacity": _CAPACITY,
@@ -616,6 +635,8 @@ def snapshot(limit: int = 100) -> dict[str, Any]:
                 "aborted": aborted,
                 "avg_ms": round(sum(durations) / len(durations), 1) if durations else 0,
                 "avg_ttft_ms": round(sum(ttfts) / len(ttfts), 1) if ttfts else 0,
+                "cached_requests": cached_requests,
+                "total_cached_tokens": total_cached_tokens,
             },
         }
 

@@ -306,6 +306,9 @@ export interface ActivityEntry {
   prompt_tokens: number
   completion_tokens: number
   reasoning_tokens?: number
+  cached_tokens?: number
+  cache_hit_percent?: number
+  cache_replay_hit?: boolean
   total_tokens: number
   upstream_started_at?: number | null
   upstream_started_time?: string | null
@@ -337,6 +340,8 @@ export interface ActivitySnapshot {
     aborted?: number
     avg_ms: number
     avg_ttft_ms?: number
+    cached_requests?: number
+    total_cached_tokens?: number
   }
 }
 

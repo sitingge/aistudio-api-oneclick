@@ -210,6 +210,16 @@ const cleanRequested = computed(() => (props.item.requested_model || '').replace
           <span>上行: {{ item.prompt_tokens ? item.prompt_tokens.toLocaleString() : '-' }}</span>
           <span>下行: {{ item.completion_tokens ? item.completion_tokens.toLocaleString() : '-' }}</span>
           <span v-if="item.reasoning_tokens">思考: {{ item.reasoning_tokens.toLocaleString() }}</span>
+          <span
+            v-if="item.cached_tokens && item.cached_tokens > 0"
+            class="text-teal-700 dark:text-teal-300 font-semibold"
+          >
+            缓存命中: {{ item.cached_tokens.toLocaleString() }}
+            <template v-if="item.cache_hit_percent">({{ item.cache_hit_percent }}%)</template>
+          </span>
+          <span v-else-if="item.prompt_tokens" class="text-slate-400">
+            缓存: 未命中
+          </span>
           <span>总计: {{ item.total_tokens ? item.total_tokens.toLocaleString() : '-' }}</span>
           <span v-if="item.tokens_per_sec" class="text-emerald-700 font-semibold">
             {{ item.tokens_per_sec }} tok/s
