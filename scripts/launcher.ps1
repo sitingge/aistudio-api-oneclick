@@ -230,15 +230,15 @@ function Test-ExtensionInProfile {
     }
     foreach ($prof in $profiles) {
         $extPath = Join-Path $prof.FullName "Extensions\$ExtensionId"
-        if (Test-Path $extPath) { return $true }
-        $localSettingsPath = Join-Path $prof.FullName "Local Extension Settings\$ExtensionId"
-        if (Test-Path $localSettingsPath) { return $true }
+        if ((Test-Path $extPath) -and (Get-ChildItem $extPath -ErrorAction SilentlyContinue | Select-Object -First 1)) { return $true }
         foreach ($pfName in @("Secure Preferences", "Preferences")) {
             $prefFile = Join-Path $prof.FullName $pfName
             if (Test-Path $prefFile) {
                 try {
-                    $content = Get-Content $prefFile -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
-                    if ($content -and $content.Contains($ExtensionId)) { return $true }
+                    $pdata = Get-Content $prefFile -Raw -Encoding UTF8 -ErrorAction SilentlyContinue | ConvertFrom-Json -ErrorAction Stop
+                    if ($pdata.extensions -and $pdata.extensions.settings -and ($pdata.extensions.settings.PSObject.Properties.Name -contains $ExtensionId)) {
+                        return $true
+                    }
                 } catch {}
             }
         }

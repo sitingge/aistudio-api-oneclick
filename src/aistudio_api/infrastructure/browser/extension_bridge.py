@@ -1529,12 +1529,14 @@ def discover_extension_profiles() -> list[dict[str, Any]]:
                         break
                 except Exception:
                     continue
-            if not has_ext and (
-                (entry / "Extensions" / EXTENSION_ID).exists()
-                or (entry / "Local Extension Settings" / EXTENSION_ID).exists()
-            ):
-                has_ext = True
-                ext_enabled = True
+            # 仅以浏览器扩展注册表或实际安装目录为准；
+            # Local Extension Settings/<ID> 是卸载后浏览器不会立即清理的历史存储残留，绝不能据此误判为已安装。
+            ext_install_dir = entry / "Extensions" / EXTENSION_ID
+            if not has_ext and ext_install_dir.is_dir():
+                with contextlib.suppress(OSError):
+                    if any(ext_install_dir.iterdir()):
+                        has_ext = True
+                        ext_enabled = True
 
             if not has_ext:
                 continue
@@ -1583,12 +1585,15 @@ def discover_extension_profiles() -> list[dict[str, Any]]:
                             ext_enabled = bool(
                                 addon.get("active", True)
                                 and not addon.get("userDisabled", False)
+                                and not addon.get("appDisabled", False)
+                                and not addon.get("softDisabled", False)
                             )
                             break
+        # 仅以 extensions.json 或真实存在的扩展包 (.xpi / extensions/<id>) 为准；
+        # browser-extension-data/<id> 为卸载后残留的历史存储目录，绝不能据此误判为已安装。
         if not has_ext and (
             (prof_path / "extensions" / f"{FIREFOX_EXTENSION_ID}.xpi").is_file()
             or (prof_path / "extensions" / FIREFOX_EXTENSION_ID).is_dir()
-            or (prof_path / "browser-extension-data" / FIREFOX_EXTENSION_ID).is_dir()
         ):
             has_ext = True
             ext_enabled = True
@@ -1961,7 +1966,7 @@ def launch_enabled_extension_browsers(url: str = PG_URL) -> dict[str, Any]:
     launched: list[dict[str, Any]] = []
     skipped: list[str] = []
     for prof in profiles:
-        if not prof.get("auto_launch", True):
+        if not prof.get("auto_launch", True) or prof.get("extension_enabled") is False:
             skipped.append(str(prof["profile_key"]))
             continue
         res = open_pg_in_real_browser(

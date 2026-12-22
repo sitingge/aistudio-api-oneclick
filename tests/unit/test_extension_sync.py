@@ -721,3 +721,53 @@ def test_same_browser_two_profiles_match_exact_instance_ids(tmp_path, monkeypatc
     assert by_dir["Default"]["instance_id"] == "br_aaaa1111bbbb"
     assert by_dir["Profile 1"]["connected"] is True
     assert by_dir["Profile 1"]["instance_id"] == "br_cccc2222dddd"
+
+
+def test_uninstalled_extension_storage_remnants_are_ignored(tmp_path, monkeypatch):
+    import json
+    from aistudio_api.infrastructure.browser import extension_bridge
+
+    # 1. Edge: Profile 1 卸载了扩展，但残留 Local Extension Settings/<ID>；Profile 2 仍装有扩展但禁用(state=0)；Profile 3 正常启用
+    edge_root = tmp_path / "EdgeUserData"
+    p1 = edge_root / "Profile 1"
+    (p1 / "Local Extension Settings" / extension_bridge.EXTENSION_ID).mkdir(parents=True)
+    (p1 / "Secure Preferences").write_text('{"extensions":{"settings":{}}}', encoding="utf-8")
+
+    p2 = edge_root / "Profile 2"
+    p2.mkdir(parents=True)
+    (p2 / "Secure Preferences").write_text(
+        json.dumps({"extensions": {"settings": {extension_bridge.EXTENSION_ID: {"location": 4, "state": 0}}}}),
+        encoding="utf-8",
+    )
+
+    p3 = edge_root / "Profile 3"
+    p3.mkdir(parents=True)
+    (p3 / "Secure Preferences").write_text(
+        json.dumps({"extensions": {"settings": {extension_bridge.EXTENSION_ID: {"location": 4}}}}),
+        encoding="utf-8",
+    )
+
+    # 2. Firefox: 卸载扩展后仅残留 browser-extension-data/<FF_ID>
+    ff_prof = tmp_path / "FirefoxProfiles" / "abc.default-release"
+    (ff_prof / "browser-extension-data" / extension_bridge.FIREFOX_EXTENSION_ID).mkdir(parents=True)
+    (ff_prof / "extensions.json").write_text('{"addons":[]}', encoding="utf-8")
+
+    monkeypatch.setattr(extension_bridge, "_browser_roots", lambda: [("edge", "Microsoft Edge", edge_root)])
+    monkeypatch.setattr(extension_bridge, "_iter_firefox_profiles", lambda: [("default-release", ff_prof)])
+    monkeypatch.setattr(extension_bridge, "load_launcher_prefs", dict)
+
+    profiles = extension_bridge.discover_extension_profiles()
+    keys = [p["profile_key"] for p in profiles]
+    assert "edge:Profile 1" not in keys
+    assert "firefox:default-release" not in keys
+    assert keys == ["edge:Profile 2", "edge:Profile 3"]
+
+    launched: list[str] = []
+    monkeypatch.setattr(
+        extension_bridge,
+        "open_pg_in_real_browser",
+        lambda url, *, preferred_browser=None, profile_dir=None: launched.append(f"{preferred_browser}:{profile_dir}") or {"ok": True},
+    )
+    res = extension_bridge.launch_enabled_extension_browsers()
+    assert launched == ["edge:Profile 3"]
+    assert "edge:Profile 2" in res["skipped"]
