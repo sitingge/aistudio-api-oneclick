@@ -34,11 +34,25 @@ from typing import Any
 
 DEFAULT_REPO = "sitingge/aistudio-api-oneclick"
 DEFAULT_BRANCH = "save"
-USER_AGENT = "aistudio-api-oneclick-updater/1.0"
+DEFAULT_CHANNEL = "stable"
+UPDATER_PROTOCOL_VERSION = 3
+USER_AGENT = "aistudio-api-oneclick-updater/3.0"
 GITHUB_MIRRORS: tuple[str, ...] = (
     "",
     "https://ghfast.top/",
     "https://ghproxy.net/",
+)
+
+# 受管源码/资产目录：大规模重构删除或重命名文件时，若更新包内含对应目录则同步清理已废弃旧文件
+# （严格避开 data/、config.yaml、.venv/、waa-signer/.deps/、web/node_modules/ 等用户数据与缓存）
+MANAGED_SYNC_DIRS: tuple[str, ...] = (
+    "src/aistudio_api",
+    "scripts",
+    "waa-signer/cmd",
+    "waa-signer/internal",
+    "web/src",
+    "extension",
+    "extension-firefox",
 )
 
 # Paths relative to project root that must NEVER be overwritten during update
@@ -277,17 +291,87 @@ def read_app_version_metadata(root: Path) -> tuple[str, str]:
     return app_version or "0.1.0", version_summary
 
 
-def read_local_version_info(root: Path) -> dict[str, Any]:
-    """Read local commit SHA and build timestamp from .git, update_state.json, or VERSION.txt.
+def _normalize_channel(value: str | None) -> str:
+    raw = str(value or "").strip().lower()
+    if raw in ("beta", "test", "testing", "prerelease", "pre", "测试", "测试版"):
+        return "beta"
+    return "stable"
 
-    When both ``.git`` and ``data/update_state.json`` exist (e.g. a user who ``git clone``d
-    and later updated via menu item 10's zip overlay, which intentionally preserves ``.git``),
-    pick whichever record is newer so applied updates are never shadowed by a stale ``.git`` HEAD.
+
+def _read_version_txt_fields(root: Path) -> dict[str, str]:
+    """解析 VERSION.txt 中的版本标签、通道、提交与构建时间字段。"""
+    out: dict[str, str] = {}
+    ver_path = root / "VERSION.txt"
+    if not ver_path.is_file():
+        return out
+    try:
+        txt = ver_path.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return out
+    m_tag = re.search(
+        r"(?:版本标签|发行标签|release_tag|tag)\s*[:：]\s*([A-Za-z0-9._\-]+)",
+        txt,
+        re.I,
+    )
+    if m_tag:
+        out["release_tag"] = m_tag.group(1).strip()
+    m_ch = re.search(
+        r"(?:通道|渠道|channel)\s*[:：]\s*(stable|beta|test|测试版|稳定版)",
+        txt,
+        re.I,
+    )
+    if m_ch:
+        out["channel"] = _normalize_channel(m_ch.group(1))
+    m_sha = re.search(r"(?:提交|commit|sha)\s*[:：]\s*([0-9a-fA-F]{7,40})", txt, re.I)
+    if m_sha:
+        out["commit_sha"] = m_sha.group(1).strip().lower()
+    m_time = re.search(
+        r"(?:构建时间|更新时间|build_time)\s*[:：]\s*([0-9T:\-\s/+Z]+)", txt, re.I
+    )
+    if m_time:
+        out["updated_at"] = m_time.group(1).strip()
+    return out
+
+
+def _resolve_update_channel(root: Path, channel_arg: str | None = None) -> str:
+    """解析更新通道：显式参数 > 环境变量 > update_state.json > VERSION.txt > 默认 stable。"""
+    if channel_arg and str(channel_arg).strip():
+        return _normalize_channel(channel_arg)
+    env_ch = (os.getenv("AISTUDIO_UPDATE_CHANNEL") or "").strip()
+    if env_ch:
+        return _normalize_channel(env_ch)
+    st_path = _state_file(root)
+    if st_path.is_file():
+        try:
+            data = json.loads(st_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("channel"):
+                return _normalize_channel(str(data["channel"]))
+        except Exception:
+            pass
+    vfields = _read_version_txt_fields(root)
+    if vfields.get("channel"):
+        return _normalize_channel(vfields["channel"])
+    return DEFAULT_CHANNEL
+
+
+def read_local_version_info(root: Path) -> dict[str, Any]:
+    """Read local release tag, channel, commit SHA and build timestamp.
+
+    Priority for Release metadata: ``data/update_state.json`` > ``VERSION.txt``.
+    When both ``.git`` and ``data/update_state.json`` exist, pick whichever record is newer.
     """
     app_version, version_summary = read_app_version_metadata(root)
+    vfields = _read_version_txt_fields(root)
+    resolved_channel = _resolve_update_channel(root)
     info: dict[str, Any] = {
         "app_version": app_version,
         "version_summary": version_summary,
+        "channel": resolved_channel,
+        "release_tag": vfields.get("release_tag", ""),
+        "release_prerelease": bool(
+            vfields.get("channel") == "beta"
+            or "beta" in vfields.get("release_tag", "").lower()
+        ),
         "commit_sha": "",
         "short_sha": "",
         "updated_at": "",
@@ -314,6 +398,9 @@ def read_local_version_info(root: Path) -> dict[str, Any]:
                 git_info = {
                     "app_version": app_version,
                     "version_summary": version_summary,
+                    "channel": resolved_channel,
+                    "release_tag": vfields.get("release_tag", ""),
+                    "release_prerelease": info["release_prerelease"],
                     "commit_sha": sha.lower(),
                     "short_sha": sha[:7].lower(),
                     "updated_at": _format_local_time(dt),
@@ -329,18 +416,30 @@ def read_local_version_info(root: Path) -> dict[str, Any]:
     if st_path.is_file():
         try:
             data = json.loads(st_path.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and data.get("commit_sha"):
-                sha = str(data["commit_sha"]).strip().lower()
-                commit_ts = _parse_iso_ts(str(data.get("commit_date") or ""))
+            if isinstance(data, dict) and (data.get("release_tag") or data.get("commit_sha")):
+                sha = str(data.get("commit_sha") or "").strip().lower()
+                rel_tag = str(data.get("release_tag") or "").strip()
+                commit_ts = _parse_iso_ts(
+                    str(data.get("release_published_at") or data.get("commit_date") or "")
+                )
                 applied_ts = _parse_iso_ts(str(data.get("applied_at") or ""))
                 ts_candidates = [t for t in (commit_ts, applied_ts) if t is not None]
                 state_effective_ts = max(ts_candidates) if ts_candidates else None
                 state_info = {
                     "app_version": app_version,
                     "version_summary": version_summary,
+                    "channel": _normalize_channel(str(data.get("channel") or resolved_channel)),
+                    "release_tag": rel_tag or vfields.get("release_tag", ""),
+                    "release_prerelease": bool(
+                        data.get("release_prerelease")
+                        if data.get("release_prerelease") is not None
+                        else ("beta" in (rel_tag or "").lower())
+                    ),
                     "commit_sha": sha,
-                    "short_sha": sha[:7],
-                    "updated_at": str(data.get("commit_date_local") or data.get("applied_at") or ""),
+                    "short_sha": rel_tag or (sha[:7] if sha else ""),
+                    "updated_at": str(
+                        data.get("commit_date_local") or data.get("applied_at") or ""
+                    ),
                     "updated_ts": commit_ts or applied_ts,
                     "source": "update_state",
                 }
@@ -349,38 +448,35 @@ def read_local_version_info(root: Path) -> dict[str, Any]:
 
     if git_info is not None and state_info is not None:
         git_ts = git_info.get("updated_ts")
-        if state_effective_ts is not None and (
-            git_ts is None or state_effective_ts >= float(git_ts)
+        if state_info.get("release_tag") or (
+            state_effective_ts is not None
+            and (git_ts is None or state_effective_ts >= float(git_ts))
         ):
             return state_info
         return git_info
-    if git_info is not None:
-        return git_info
     if state_info is not None:
         return state_info
+    if git_info is not None:
+        return git_info
 
     # 3. VERSION.txt metadata (for freshly unpacked one-click packages)
-    ver_path = root / "VERSION.txt"
-    if ver_path.is_file():
-        try:
-            txt = ver_path.read_text(encoding="utf-8", errors="replace")
-            m_sha = re.search(r"(?:提交|commit|sha)\s*[:：]\s*([0-9a-fA-F]{7,40})", txt, re.I)
-            if m_sha:
-                sha = m_sha.group(1).strip()
-                info["commit_sha"] = sha
+    if vfields:
+        if vfields.get("release_tag"):
+            info["release_tag"] = vfields["release_tag"]
+            info["short_sha"] = vfields["release_tag"]
+            info["source"] = "version_txt"
+        if vfields.get("commit_sha"):
+            sha = vfields["commit_sha"]
+            info["commit_sha"] = sha
+            if not info["short_sha"]:
                 info["short_sha"] = sha[:7]
+            info["source"] = "version_txt"
+        if vfields.get("updated_at"):
+            raw_t = vfields["updated_at"]
+            info["updated_at"] = raw_t
+            info["updated_ts"] = _parse_iso_ts(raw_t)
+            if info["source"] == "unknown":
                 info["source"] = "version_txt"
-            m_time = re.search(
-                r"(?:构建时间|更新时间|build_time)\s*[:：]\s*([0-9T:\-\s/+Z]+)", txt, re.I
-            )
-            if m_time:
-                raw_t = m_time.group(1).strip()
-                info["updated_at"] = raw_t
-                info["updated_ts"] = _parse_iso_ts(raw_t)
-                if info["source"] == "unknown":
-                    info["source"] = "version_txt"
-        except Exception:
-            pass
 
     # Fallback: latest mtime of src/aistudio_api/*.py (useful if VERSION.txt wasn't bumped)
     src_dir = root / "src" / "aistudio_api"
@@ -581,25 +677,510 @@ def _http_download_bytes(
         return resp.read()
 
 
+def _is_prerelease_tag(tag_name: str, title: str = "") -> bool:
+    combined = f"{tag_name} {title}".lower()
+    return any(
+        token in combined
+        for token in ("-beta", ".beta", "beta", "-alpha", "-rc", "测试版", "preview", "canary")
+    )
+
+
+def _normalize_release_record(raw: dict[str, Any]) -> dict[str, Any] | None:
+    if not isinstance(raw, dict) or raw.get("draft"):
+        return None
+    tag_name = str(raw.get("tag_name") or "").strip()
+    if not tag_name:
+        return None
+    name = str(raw.get("name") or tag_name).strip()
+    body = str(raw.get("body") or "").strip()
+    prerelease = bool(raw.get("prerelease"))
+    published_at = str(raw.get("published_at") or raw.get("created_at") or "").strip()
+    published_ts = _parse_iso_ts(published_at) or 0.0
+    html_url = str(raw.get("html_url") or "").strip()
+    zipball_url = str(raw.get("zipball_url") or "").strip()
+    assets: list[dict[str, Any]] = []
+    for asset in raw.get("assets") or []:
+        if not isinstance(asset, dict):
+            continue
+        a_name = str(asset.get("name") or "").strip()
+        a_url = str(asset.get("browser_download_url") or "").strip()
+        if a_name and a_url:
+            assets.append(
+                {
+                    "name": a_name,
+                    "label": str(asset.get("label") or "").strip(),
+                    "size": int(asset.get("size") or 0),
+                    "browser_download_url": a_url,
+                }
+            )
+    return {
+        "tag_name": tag_name,
+        "name": name,
+        "body": body,
+        "prerelease": prerelease,
+        "published_at": published_at,
+        "published_ts": published_ts,
+        "published_local": _format_local_time(published_at),
+        "html_url": html_url,
+        "zipball_url": zipball_url,
+        "assets": assets,
+    }
+
+
+def _parse_github_releases_atom(xml_text: str, repo_name: str) -> list[dict[str, Any]]:
+    """Parse github.com/{repo}/releases.atom feed (zero GitHub API quota)."""
+    root = ET.fromstring(xml_text)
+    releases: list[dict[str, Any]] = []
+    for elem in root:
+        if not elem.tag.endswith("entry"):
+            continue
+        entry_id = ""
+        link_href = ""
+        title_text = ""
+        content_text = ""
+        updated_text = ""
+        for child in elem:
+            tag = child.tag.rsplit("}", 1)[-1]
+            if tag == "id" and child.text:
+                entry_id = child.text.strip()
+            elif tag == "link":
+                href = (child.attrib.get("href") or "").strip()
+                if href:
+                    link_href = href
+            elif tag == "title" and child.text:
+                title_text = child.text.strip()
+            elif tag == "content" and child.text:
+                content_text = child.text
+            elif tag == "updated" and child.text:
+                updated_text = child.text.strip()
+
+        tag_name = ""
+        m = re.search(r"/releases/tag/([^/?#]+)", link_href)
+        if m:
+            tag_name = m.group(1).strip()
+        if not tag_name and entry_id:
+            tag_name = entry_id.rsplit("/", 1)[-1].strip()
+        if not tag_name:
+            continue
+
+        body = ""
+        if content_text:
+            cleaned = re.sub(r"<br\s*/?>", "\n", content_text, flags=re.I)
+            cleaned = re.sub(r"</p>|</li>|</h[1-6]>", "\n", cleaned, flags=re.I)
+            cleaned = re.sub(r"<[^>]+>", "", cleaned)
+            body = re.sub(r"\n{3,}", "\n\n", html.unescape(cleaned)).strip()
+        title = html.unescape(title_text).strip() or tag_name
+        prerelease = _is_prerelease_tag(tag_name, title)
+        html_url = (
+            link_href
+            if link_href.startswith("http")
+            else f"https://github.com/{repo_name}/releases/tag/{tag_name}"
+        )
+        releases.append(
+            {
+                "tag_name": tag_name,
+                "name": title,
+                "body": body,
+                "prerelease": prerelease,
+                "published_at": updated_text,
+                "published_ts": _parse_iso_ts(updated_text) or 0.0,
+                "published_local": _format_local_time(updated_text),
+                "html_url": html_url,
+                "zipball_url": f"https://github.com/{repo_name}/archive/refs/tags/{tag_name}.zip",
+                "assets": [],
+            }
+        )
+    return releases
+
+
+def _fetch_github_releases(
+    repo_name: str,
+    *,
+    timeout: float = 8.0,
+    proxy_url: str | None = None,
+) -> tuple[list[dict[str, Any]], str]:
+    """Fetch published GitHub Releases (GitHub API first, Atom feed fallback with mirror support)."""
+    last_err: Exception | None = None
+    try:
+        api_url = f"https://api.github.com/repos/{repo_name}/releases?per_page=15"
+        raw_list = (
+            _http_get_json(api_url, timeout=timeout, proxy_url=proxy_url)
+            if proxy_url is not None
+            else _http_get_json(api_url, timeout=timeout)
+        )
+        if isinstance(raw_list, list):
+            normalized = [
+                r
+                for item in raw_list
+                if (r := _normalize_release_record(item)) is not None
+            ]
+            if normalized:
+                return normalized, "api"
+    except Exception as exc:
+        last_err = exc
+
+    raw_atom_url = f"https://github.com/{repo_name}/releases.atom"
+    for prefix in GITHUB_MIRRORS:
+        target = f"{prefix}{raw_atom_url}" if prefix else raw_atom_url
+        try:
+            xml_text = (
+                _http_get_text(target, timeout=timeout, proxy_url=proxy_url)
+                if proxy_url is not None
+                else _http_get_text(target, timeout=timeout)
+            )
+            parsed = _parse_github_releases_atom(xml_text, repo_name)
+            if parsed:
+                return parsed, "atom"
+        except Exception as exc:
+            last_err = exc
+            continue
+
+    if last_err is not None:
+        raise last_err
+    return [], "empty"
+
+
+def _select_release_zip_asset(
+    release: dict[str, Any],
+) -> tuple[str, str, int]:
+    """Pick the best .zip asset attached to a GitHub Release."""
+    assets = release.get("assets") or []
+    zip_assets = [
+        a
+        for a in assets
+        if isinstance(a, dict)
+        and str(a.get("name") or "").lower().endswith(".zip")
+        and str(a.get("browser_download_url") or "").startswith("http")
+    ]
+    if not zip_assets:
+        return "", "", 0
+    is_pre = bool(release.get("prerelease"))
+    preferred_tokens = ("beta", "test", "测试") if is_pre else ("stable", "稳定")
+    for asset in zip_assets:
+        hay = f"{asset.get('name', '')} {asset.get('label', '')}".lower()
+        if any(tok in hay for tok in preferred_tokens):
+            return (
+                str(asset["browser_download_url"]),
+                str(asset.get("label") or asset["name"]),
+                int(asset.get("size") or 0),
+            )
+    first = zip_assets[0]
+    return (
+        str(first["browser_download_url"]),
+        str(first.get("label") or first["name"]),
+        int(first.get("size") or 0),
+    )
+
+
+def select_release_for_channel(
+    releases: list[dict[str, Any]], channel: str
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
+    """按通道规则挑选目标 Release：
+
+    - stable 通道：始终只选最新正式版（prerelease == False）。
+    - beta 通道：按发布时间选最新（如果最新稳定版比最新测试版更新，说明测试版已转正，
+      自动跟随该最新稳定版；当后续又有新的测试版发布时，再自动跟进最新测试版）。
+    返回 (target_release, latest_stable, latest_beta)。
+    """
+    ordered = sorted(
+        enumerate(releases),
+        key=lambda pair: (float(pair[1].get("published_ts") or 0.0), -pair[0]),
+        reverse=True,
+    )
+    sorted_releases = [item for _, item in ordered]
+    latest_stable = next(
+        (r for r in sorted_releases if not r.get("prerelease")), None
+    )
+    latest_beta = next(
+        (r for r in sorted_releases if r.get("prerelease")), None
+    )
+    norm_channel = _normalize_channel(channel)
+    if norm_channel == "stable":
+        target = latest_stable
+    else:
+        # beta 通道取全局最新（谁发布时间更新选谁；无更新测试版时自动归位最新稳定版）
+        target = sorted_releases[0] if sorted_releases else None
+    return target, latest_stable, latest_beta
+
+
+def _scrape_release_zip_urls(
+    repo_name: str,
+    tag_name: str,
+    *,
+    timeout: float = 10.0,
+    proxy_url: str | None = None,
+) -> list[str]:
+    """当走 Atom 兜底未拿到 API assets 列表时，从 expanded_assets 页面解析真实 .zip 资产直链。"""
+    raw_url = f"https://github.com/{repo_name}/releases/expanded_assets/{tag_name}"
+    for prefix in GITHUB_MIRRORS:
+        target = f"{prefix}{raw_url}" if prefix else raw_url
+        try:
+            page = (
+                _http_get_text(target, timeout=timeout, proxy_url=proxy_url)
+                if proxy_url is not None
+                else _http_get_text(target, timeout=timeout)
+            )
+            matches = re.findall(
+                r'href="(/[^"]+/releases/download/[^"]+\.zip)"', page, flags=re.I
+            )
+            if matches:
+                urls: list[str] = []
+                for m in matches:
+                    full = f"https://github.com{m}"
+                    if full not in urls:
+                        urls.append(full)
+                return urls
+        except Exception:
+            continue
+    return []
+
+
+def _download_release_archive(
+    repo_name: str,
+    remote: dict[str, Any],
+    *,
+    timeout: float = 120.0,
+    proxy_url: str | None = None,
+) -> bytes:
+    """下载指定 Release 的 ZIP 更新包（优先 Release 资产包，自动支持镜像加速与回退）。"""
+    tag_name = str(remote.get("tag_name") or "").strip()
+    is_pre = bool(remote.get("prerelease"))
+    base_urls: list[str] = []
+
+    asset_url = str(remote.get("asset_url") or "").strip()
+    if asset_url.startswith("http"):
+        base_urls.append(asset_url)
+
+    if not base_urls and tag_name:
+        scraped = _scrape_release_zip_urls(
+            repo_name, tag_name, timeout=10.0, proxy_url=proxy_url
+        )
+        base_urls.extend(scraped)
+
+    if tag_name:
+        std_names = (
+            ("aistudio-api-oneclick-beta.zip", "aistudio-api-oneclick-stable.zip")
+            if is_pre
+            else ("aistudio-api-oneclick-stable.zip", "aistudio-api-oneclick.zip")
+        )
+        for name in std_names:
+            cand = f"https://github.com/{repo_name}/releases/download/{tag_name}/{name}"
+            if cand not in base_urls:
+                base_urls.append(cand)
+        tag_zip = f"https://github.com/{repo_name}/archive/refs/tags/{tag_name}.zip"
+        if tag_zip not in base_urls:
+            base_urls.append(tag_zip)
+
+    zipball_url = str(remote.get("zipball_url") or "").strip()
+    if zipball_url.startswith("http") and zipball_url not in base_urls:
+        base_urls.append(zipball_url)
+
+    errors: list[str] = []
+    for mirror in GITHUB_MIRRORS:
+        for base_url in base_urls:
+            if mirror and ("api.github.com" in base_url or "codeload.github.com" in base_url):
+                continue
+            url = f"{mirror}{base_url}"
+            try:
+                data = (
+                    _http_download_bytes(url, timeout=timeout, proxy_url=proxy_url)
+                    if proxy_url is not None
+                    else _http_download_bytes(url, timeout=timeout)
+                )
+                if data and data[:2] == b"PK":
+                    return data
+                errors.append(f"{url}: 响应不是有效的 ZIP 包")
+            except Exception as exc:
+                errors.append(f"{url}: {exc}")
+    raise RuntimeError("下载 Release 更新包失败: " + " | ".join(errors[:3]))
+
+
+def _summarize_release_channel_item(rel: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not rel:
+        return None
+    asset_url, asset_name, asset_size = _select_release_zip_asset(rel)
+    return {
+        "tag_name": rel.get("tag_name") or "",
+        "name": rel.get("name") or rel.get("tag_name") or "",
+        "prerelease": bool(rel.get("prerelease")),
+        "published_at": rel.get("published_at") or "",
+        "published_local": rel.get("published_local") or "",
+        "html_url": rel.get("html_url") or "",
+        "asset_name": asset_name,
+        "asset_size": asset_size,
+        "asset_url": asset_url,
+    }
+
+
+def _check_release_update(
+    root: Path,
+    *,
+    repo_name: str,
+    branch_name: str,
+    channel: str,
+    local: dict[str, Any],
+    timeout: float,
+    proxy_url: str | None,
+    releases_override: list[dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """从 GitHub Releases 检查更新；若仓库尚无 Release 则返回 None 交由分支模式兜底。"""
+    app_version = str(local.get("app_version") or "0.1.0")
+    version_summary = str(local.get("version_summary") or "")
+    releases_url = f"https://github.com/{repo_name}/releases"
+
+    if releases_override is not None:
+        releases = [
+            r
+            for item in releases_override
+            if (r := _normalize_release_record(item)) is not None
+        ]
+    else:
+        releases, _ = _fetch_github_releases(
+            repo_name, timeout=timeout, proxy_url=proxy_url
+        )
+
+    if not releases:
+        return None
+
+    target, latest_stable, latest_beta = select_release_for_channel(releases, channel)
+    if target is None:
+        return {
+            "ok": False,
+            "source": "release",
+            "channel": channel,
+            "has_update": False,
+            "app_version": app_version,
+            "version_summary": version_summary,
+            "repo": repo_name,
+            "branch": branch_name,
+            "repo_url": releases_url,
+            "local": local,
+            "available_channels": {
+                "stable": _summarize_release_channel_item(latest_stable),
+                "beta": _summarize_release_channel_item(latest_beta),
+            },
+            "error": f"上游仓库暂无可用的 {'稳定版' if channel == 'stable' else '测试版'} Release",
+        }
+
+    target_tag = str(target.get("tag_name") or "")
+    target_title = str(target.get("name") or target_tag)
+    target_body = str(target.get("body") or "").strip()
+    target_is_pre = bool(target.get("prerelease"))
+    target_date_iso = str(target.get("published_at") or "")
+    target_date_local = str(target.get("published_local") or _format_local_time(target_date_iso))
+    target_ts = float(target.get("published_ts") or _parse_iso_ts(target_date_iso) or 0.0)
+    asset_url, asset_name, asset_size = _select_release_zip_asset(target)
+    target_html_url = str(target.get("html_url") or f"{releases_url}/tag/{target_tag}")
+
+    local_tag = str(local.get("release_tag") or "").strip()
+    local_ts = local.get("updated_ts")
+    if local_tag:
+        has_update = local_tag.lower() != target_tag.lower()
+    else:
+        # 旧版（无 release_tag 记录）默认提示可升级到最新 Release
+        has_update = True
+        if isinstance(local_ts, (int, float)) and target_ts > 0 and (float(local_ts) - target_ts) > 86400:
+            has_update = False
+
+    def _release_to_entry(rel: dict[str, Any]) -> dict[str, str]:
+        tag = str(rel.get("tag_name") or "")
+        title = str(rel.get("name") or tag).strip()
+        body = str(rel.get("body") or "").strip()
+        badge = "[测试版] " if rel.get("prerelease") else "[稳定版] "
+        msg = f"{badge}{title}"
+        if body:
+            msg = f"{msg}\n{body}"
+        return {
+            "sha": tag,
+            "date": str(rel.get("published_local") or _format_local_time(str(rel.get("published_at") or ""))),
+            "message": msg,
+        }
+
+    recent_entries = [_release_to_entry(r) for r in releases[:8]]
+    pending_entries = [_release_to_entry(target)] if has_update else recent_entries[:3]
+
+    effective_channel_label = "测试版" if target_is_pre else "稳定版"
+    return {
+        "ok": True,
+        "source": "release",
+        "channel": channel,
+        "effective_release_type": "beta" if target_is_pre else "stable",
+        "effective_release_label": effective_channel_label,
+        "has_update": has_update,
+        "app_version": app_version,
+        "version_summary": version_summary,
+        "repo": repo_name,
+        "branch": branch_name,
+        "repo_url": target_html_url,
+        "local": local,
+        "remote": {
+            "tag_name": target_tag,
+            "name": target_title,
+            "body": target_body,
+            "prerelease": target_is_pre,
+            "commit_sha": target_tag,
+            "short_sha": target_tag,
+            "date_iso": target_date_iso,
+            "date_local": target_date_local,
+            "message": f"{target_title}\n{target_body}".strip() if target_body else target_title,
+            "asset_name": asset_name,
+            "asset_size": asset_size,
+            "asset_url": asset_url,
+            "zipball_url": str(target.get("zipball_url") or ""),
+            "html_url": target_html_url,
+        },
+        "available_channels": {
+            "stable": _summarize_release_channel_item(latest_stable),
+            "beta": _summarize_release_channel_item(latest_beta),
+        },
+        "commits": pending_entries,
+        "recent_commits": recent_entries,
+        "changed_files": [],
+    }
+
+
 def check_upstream_update(
     root: Path,
     *,
     repo: str | None = None,
     branch: str | None = None,
+    channel: str | None = None,
     timeout: float = 6.0,
     include_files: bool = True,
     proxy_url: str | None = None,
+    releases_override: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Check upstream GitHub repository for newer commits and summarize changes."""
+    """Check upstream GitHub Releases (stable / beta dual-channel) with branch commit fallback."""
     repo_name, branch_name = _detect_repo_and_branch(root, repo, branch)
+    resolved_channel = _resolve_update_channel(root, channel)
     local = read_local_version_info(root)
     app_version = str(local.get("app_version") or "0.1.0")
     version_summary = str(local.get("version_summary") or "")
-    repo_url = f"https://github.com/{repo_name}/commits/{branch_name}"
+    repo_url = f"https://github.com/{repo_name}/releases"
 
+    # 优先从 GitHub Releases 检查更新（支持稳定版/测试版双通道）
+    release_err: Exception | None = None
+    try:
+        rel_res = _check_release_update(
+            root,
+            repo_name=repo_name,
+            branch_name=branch_name,
+            channel=resolved_channel,
+            local=local,
+            timeout=timeout,
+            proxy_url=proxy_url,
+            releases_override=releases_override,
+        )
+        if rel_res is not None:
+            return rel_res
+    except Exception as exc:
+        release_err = exc
+
+    # 若仓库尚无任何 Release（或 Release 接口全部失败），回退到分支 commit 检查
+    repo_url = f"https://github.com/{repo_name}/commits/{branch_name}"
     api_ok = False
     commits_raw: Any = None
-    last_err: Exception | None = None
+    last_err: Exception | None = release_err
     try:
         commits_url = f"https://api.github.com/repos/{repo_name}/commits?sha={branch_name}&per_page=10"
         commits_raw = (
@@ -846,17 +1427,30 @@ def _download_archive(
     raise RuntimeError("下载上游更新包失败: " + " | ".join(errors[:3]))
 
 
-def _save_update_state(root: Path, *, repo: str, branch: str, remote: dict[str, Any]) -> None:
+def _save_update_state(
+    root: Path,
+    *,
+    repo: str,
+    branch: str,
+    channel: str,
+    remote: dict[str, Any],
+) -> None:
     st_path = _state_file(root)
     st_path.parent.mkdir(parents=True, exist_ok=True)
+    tag_name = str(remote.get("tag_name") or "").strip()
     payload = {
         "repo": repo,
         "branch": branch,
-        "commit_sha": remote.get("commit_sha") or "",
-        "short_sha": remote.get("short_sha") or "",
-        "commit_date": remote.get("date_iso") or "",
-        "commit_date_local": remote.get("date_local") or "",
-        "commit_message": remote.get("message") or "",
+        "channel": _normalize_channel(channel),
+        "release_tag": tag_name,
+        "release_name": str(remote.get("name") or tag_name),
+        "release_prerelease": bool(remote.get("prerelease")),
+        "release_published_at": str(remote.get("date_iso") or ""),
+        "commit_sha": str(remote.get("commit_sha") or tag_name),
+        "short_sha": str(remote.get("short_sha") or tag_name),
+        "commit_date": str(remote.get("date_iso") or ""),
+        "commit_date_local": str(remote.get("date_local") or ""),
+        "commit_message": str(remote.get("message") or ""),
         "applied_at": datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S"),
     }
     tmp = st_path.with_suffix(".json.tmp")
@@ -864,25 +1458,225 @@ def _save_update_state(root: Path, *, repo: str, branch: str, remote: dict[str, 
     tmp.replace(st_path)
 
 
+def _stop_local_signer_processes(root: Path) -> bool:
+    """在 Windows 下精准结束位于当前项目目录内的 waa-signer.exe，释放文件锁（不误杀其他目录实例）。"""
+    if os.name != "nt":
+        return False
+    try:
+        root_prefix = str(root.resolve()).rstrip("\\") + "\\"
+        ps_script = (
+            f"$p = '{root_prefix.replace(chr(39), chr(39) * 2)}'; "
+            "Get-CimInstance Win32_Process -Filter \"Name='waa-signer.exe'\" -ErrorAction SilentlyContinue | "
+            "Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($p, [System.StringComparison]::OrdinalIgnoreCase) } | "
+            "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; Write-Output $_.ProcessId }"
+        )
+        out = subprocess.check_output(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=6,
+        ).strip()
+        return bool(out)
+    except Exception:
+        return False
+
+
+def _cleanup_old_binary_backups(root: Path) -> None:
+    """清理上一次热替换残留的 *.old 二进制备份文件。"""
+    bin_dir = root / "waa-signer" / "bin"
+    if not bin_dir.is_dir():
+        return
+    for old_file in bin_dir.glob("*.old"):
+        if old_file.is_file():
+            with contextlib.suppress(OSError):
+                old_file.unlink()
+
+
+def _copy_file_with_lock_recovery(src_file: Path, dst_file: Path, *, root: Path, rel_posix: str) -> None:
+    """安全覆盖目标文件；若遇到 Windows 运行中二进制文件锁，自动停进程或重命名热替换。"""
+    dst_file.parent.mkdir(parents=True, exist_ok=True)
+    is_signer_bin = rel_posix.startswith("waa-signer/bin/") and dst_file.suffix.lower() in (".exe", ".dll")
+    if is_signer_bin and dst_file.exists():
+        _stop_local_signer_processes(root)
+
+    try:
+        shutil.copy2(src_file, dst_file)
+        return
+    except PermissionError:
+        if os.name != "nt" or not dst_file.exists():
+            raise
+
+    # Windows 允许将正在运行的 .exe 重命名为 .old，再原地写入新版 .exe，重启后即加载新版
+    _stop_local_signer_processes(root)
+    backup = dst_file.with_name(dst_file.name + ".old")
+    with contextlib.suppress(OSError):
+        if backup.exists():
+            backup.unlink()
+    try:
+        dst_file.replace(backup)
+    except OSError:
+        # 若 .old 也被占用，换带时间戳的备份名再试一次
+        ts_backup = dst_file.with_name(f"{dst_file.name}.{int(datetime.now().timestamp())}.old")
+        dst_file.replace(ts_backup)
+    shutil.copy2(src_file, dst_file)
+
+
+def _extract_protocol_version(updater_file: Path) -> int:
+    try:
+        txt = updater_file.read_text(encoding="utf-8", errors="replace")
+        m = re.search(r"^\s*UPDATER_PROTOCOL_VERSION\s*=\s*(\d+)", txt, re.M)
+        return int(m.group(1)) if m else 1
+    except Exception:
+        return 1
+
+
+def _try_bootstrap_newer_updater(
+    *,
+    extract_root: Path,
+    root: Path,
+    repo_name: str,
+    branch_name: str,
+    channel: str,
+    raw_zip: bytes,
+    remote: dict[str, Any],
+    proxy_url: str | None,
+) -> dict[str, Any] | None:
+    """两段式自举：若更新包携带更新版本的 scripts/updater.py，先更新自身并移交其执行大规模落盘（复用已下载压缩包）。"""
+    new_updater_src = extract_root / "scripts" / "updater.py"
+    dst_updater = root / "scripts" / "updater.py"
+    if not new_updater_src.is_file():
+        return None
+    if _files_have_same_content(new_updater_src, dst_updater):
+        return None
+    new_proto = _extract_protocol_version(new_updater_src)
+    # 仅当目标包内的 updater 协议版本 >= 当前版本（且兼容 _bootstrapped 参数）时自举，避免回退到旧逻辑
+    if new_proto < UPDATER_PROTOCOL_VERSION:
+        return None
+    try:
+        import importlib.util
+        import inspect
+
+        dst_updater.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(new_updater_src, dst_updater)
+        spec = importlib.util.spec_from_file_location(
+            f"aistudio_updater_bootstrap_{new_proto}", dst_updater
+        )
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        apply_fn = getattr(mod, "apply_upstream_update", None)
+        if apply_fn is None:
+            return None
+        sig = inspect.signature(apply_fn)
+        if "_bootstrapped" not in sig.parameters:
+            return None
+        call_kwargs: dict[str, Any] = {
+            "repo": repo_name,
+            "branch": branch_name,
+            "archive_bytes": raw_zip,
+            "remote_override": remote,
+            "proxy_url": proxy_url,
+            "_bootstrapped": True,
+        }
+        if "channel" in sig.parameters:
+            call_kwargs["channel"] = channel
+        res = apply_fn(root, **call_kwargs)
+        if isinstance(res, dict):
+            res["bootstrapped"] = True
+            return res
+    except Exception:
+        return None
+    return None
+
+
+def _prune_removed_managed_files(extract_root: Path, root: Path) -> list[str]:
+    """清理受管源码目录中上游已删除的旧文件，避免大规模重构后残留旧模块或冲突 Go/Python 文件。"""
+    removed: list[str] = []
+    for rel_dir in MANAGED_SYNC_DIRS:
+        src_dir = extract_root / rel_dir
+        dst_dir = root / rel_dir
+        if not src_dir.is_dir() or not dst_dir.is_dir():
+            continue
+        expected_rel = {
+            p.relative_to(extract_root).as_posix()
+            for p in src_dir.rglob("*")
+            if p.is_file()
+        }
+        for existing in list(dst_dir.rglob("*")):
+            if not existing.is_file():
+                continue
+            rel_posix = existing.relative_to(root).as_posix()
+            if _should_preserve(rel_posix):
+                continue
+            if "__pycache__/" in rel_posix or existing.suffix.lower() in (".pyc", ".pyo", ".old"):
+                continue
+            if rel_posix not in expected_rel:
+                try:
+                    existing.unlink()
+                    removed.append(rel_posix)
+                except OSError:
+                    pass
+        # 清理空子目录
+        for sub in sorted(
+            (p for p in dst_dir.rglob("*") if p.is_dir()),
+            key=lambda p: len(p.parts),
+            reverse=True,
+        ):
+            if sub.name == "__pycache__":
+                continue
+            with contextlib.suppress(OSError):
+                if not any(sub.iterdir()):
+                    sub.rmdir()
+    return removed
+
+
+def _verify_signer_binary(root: Path) -> dict[str, Any] | None:
+    """更新完 waa-signer.exe 后执行一次快速 -check 校验可执行性与引擎版本。"""
+    exe = root / "waa-signer" / "bin" / ("waa-signer.exe" if os.name == "nt" else "waa-signer")
+    if not exe.is_file():
+        return None
+    try:
+        out = subprocess.check_output(
+            [str(exe), "-check"],
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=10,
+        ).strip()
+        parsed = json.loads(out)
+        if isinstance(parsed, dict):
+            return parsed
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    return None
+
+
 def apply_upstream_update(
     root: Path,
     *,
     repo: str | None = None,
     branch: str | None = None,
+    channel: str | None = None,
     archive_bytes: bytes | None = None,
     remote_override: dict[str, Any] | None = None,
     proxy_url: str | None = None,
+    _bootstrapped: bool = False,
 ) -> dict[str, Any]:
-    """Download and safely overlay upstream files onto ``root`` while preserving user data."""
+    """Download and safely overlay upstream Release (or branch) files onto ``root`` while preserving user data."""
     repo_name, branch_name = _detect_repo_and_branch(root, repo, branch)
+    resolved_channel = _resolve_update_channel(root, channel)
+    update_source = "release"
 
     if remote_override is not None:
         remote = dict(remote_override)
+        if not remote.get("tag_name"):
+            update_source = "branch"
     else:
         check = check_upstream_update(
             root,
             repo=repo_name,
             branch=branch_name,
+            channel=resolved_channel,
             timeout=10.0,
             include_files=False,
             proxy_url=proxy_url,
@@ -890,26 +1684,37 @@ def apply_upstream_update(
         if not check.get("ok"):
             return {"ok": False, "error": check.get("error") or "检查上游更新失败"}
         remote = dict(check.get("remote") or {})
+        update_source = str(check.get("source") or ("release" if remote.get("tag_name") else "branch"))
 
-    raw_zip = (
-        archive_bytes
-        if archive_bytes is not None
-        else _download_archive(
+    if archive_bytes is not None:
+        raw_zip = archive_bytes
+    elif update_source == "release" and remote.get("tag_name"):
+        raw_zip = _download_release_archive(
+            repo_name,
+            remote,
+            proxy_url=proxy_url,
+        )
+    else:
+        raw_zip = _download_archive(
             repo_name,
             branch_name,
             commit_sha=str(remote.get("commit_sha") or ""),
             proxy_url=proxy_url,
         )
-    )
 
     updated_files: list[str] = []
     unchanged_count = 0
     skipped_files: list[str] = []
     failed_files: list[str] = []
+    removed_files: list[str] = []
     extension_changed_files: list[str] = []
     deps_changed_files: list[str] = []
     extension_updated = False
     deps_updated = False
+    signer_updated = False
+    signer_check: dict[str, Any] | None = None
+
+    _cleanup_old_binary_backups(root)
 
     with tempfile.TemporaryDirectory(prefix="aistudio_update_") as tmp_dir:
         tmp_path = Path(tmp_dir)
@@ -919,6 +1724,21 @@ def apply_upstream_update(
         # GitHub archives wrap everything inside a single top-level directory
         entries = list(tmp_path.iterdir())
         extract_root = entries[0] if len(entries) == 1 and entries[0].is_dir() else tmp_path
+
+        # 两段式自举：若上游携带更新版本的 updater.py，先升级更新器再由新版接管大规模落盘
+        if not _bootstrapped:
+            boot_res = _try_bootstrap_newer_updater(
+                extract_root=extract_root,
+                root=root,
+                repo_name=repo_name,
+                branch_name=branch_name,
+                channel=resolved_channel,
+                raw_zip=raw_zip,
+                remote=remote,
+                proxy_url=proxy_url,
+            )
+            if boot_res is not None:
+                return boot_res
 
         # 若更新包包含新版前端编译产物，清理本地旧版带旧哈希/无哈希的残留静态资源
         new_static_assets_dir = extract_root / "src" / "aistudio_api" / "static" / "assets"
@@ -949,9 +1769,10 @@ def apply_upstream_update(
                 rel_posix == "pyproject.toml"
                 and _pyproject_deps_changed(src_file, dst_file)
             )
-            dst_file.parent.mkdir(parents=True, exist_ok=True)
             try:
-                shutil.copy2(src_file, dst_file)
+                _copy_file_with_lock_recovery(
+                    src_file, dst_file, root=root, rel_posix=rel_posix
+                )
                 updated_files.append(rel_posix)
                 if rel_posix.startswith(("extension/", "extension-firefox/")):
                     extension_updated = True
@@ -959,24 +1780,46 @@ def apply_upstream_update(
                 if rel_posix in ("requirements.txt", "uv.lock") or pyproject_dep_diff:
                     deps_updated = True
                     deps_changed_files.append(rel_posix)
+                if rel_posix.startswith("waa-signer/bin/"):
+                    signer_updated = True
             except PermissionError:
                 failed_files.append(rel_posix)
 
-    _save_update_state(root, repo=repo_name, branch=branch_name, remote=remote)
+        # 清理受管源码目录中上游已删除的旧文件
+        removed_files = _prune_removed_managed_files(extract_root, root)
+
+    if signer_updated:
+        signer_check = _verify_signer_binary(root)
+
+    _save_update_state(
+        root,
+        repo=repo_name,
+        branch=branch_name,
+        channel=resolved_channel,
+        remote=remote,
+    )
     return {
         "ok": True,
+        "protocol_version": UPDATER_PROTOCOL_VERSION,
+        "source": update_source,
+        "channel": resolved_channel,
+        "bootstrapped": _bootstrapped,
         "repo": repo_name,
         "branch": branch_name,
         "remote": remote,
         "updated_count": len(updated_files),
         "unchanged_count": unchanged_count,
         "skipped_count": len(skipped_files),
+        "removed_count": len(removed_files),
         "updated_files": updated_files[:30],
+        "removed_files": removed_files[:30],
         "failed_files": failed_files,
         "extension_updated": extension_updated,
         "extension_changed_files": extension_changed_files,
         "deps_updated": deps_updated,
         "deps_changed_files": deps_changed_files,
+        "signer_updated": signer_updated,
+        "signer_check": signer_check,
     }
 
 
@@ -987,6 +1830,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--root", default="", help="Project root directory")
     parser.add_argument("--repo", default="", help="GitHub owner/repo")
     parser.add_argument("--branch", default="", help="GitHub branch")
+    parser.add_argument(
+        "--channel",
+        default="",
+        choices=("", "stable", "beta"),
+        help="Release channel: stable or beta",
+    )
     parser.add_argument("--timeout", type=float, default=5.0, help="HTTP timeout in seconds")
     parser.add_argument(
         "--fast",
@@ -1001,6 +1850,7 @@ def main(argv: list[str] | None = None) -> int:
             root,
             repo=args.repo or None,
             branch=args.branch or None,
+            channel=args.channel or None,
             timeout=args.timeout,
             include_files=not args.fast,
         )
@@ -1009,6 +1859,7 @@ def main(argv: list[str] | None = None) -> int:
             root,
             repo=args.repo or None,
             branch=args.branch or None,
+            channel=args.channel or None,
         )
     print(json.dumps(res, ensure_ascii=False))
     return 0 if res.get("ok") else 1

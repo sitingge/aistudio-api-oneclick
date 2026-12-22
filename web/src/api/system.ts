@@ -172,13 +172,17 @@ export const systemApi = {
     })
   },
 
-  checkUpdate(fast = false): Promise<SystemUpdateCheckResponse> {
-    const qs = fast ? '?fast=true' : ''
+  checkUpdate(fast = false, channel?: 'stable' | 'beta'): Promise<SystemUpdateCheckResponse> {
+    const params = new URLSearchParams()
+    if (fast) params.set('fast', 'true')
+    if (channel) params.set('channel', channel)
+    const qs = params.toString() ? `?${params.toString()}` : ''
     return request<SystemUpdateCheckResponse>(`/system/update/check${qs}`)
   },
 
-  applyUpdate(): Promise<SystemUpdateApplyResponse> {
-    return request<SystemUpdateApplyResponse>('/system/update/apply', {
+  applyUpdate(channel?: 'stable' | 'beta'): Promise<SystemUpdateApplyResponse> {
+    const qs = channel ? `?channel=${encodeURIComponent(channel)}` : ''
+    return request<SystemUpdateApplyResponse>(`/system/update/apply${qs}`, {
       method: 'POST',
     })
   },

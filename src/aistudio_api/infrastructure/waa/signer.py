@@ -12,10 +12,12 @@ from aistudio_api.config import refresh_proxy_on_network_error, settings
 from aistudio_api.domain.errors import (
     AccountRestrictedError,
     AistudioError,
+    RegionNotSupportedError,
     SessionExpiredError,
     TransportError,
     is_account_restricted_payload,
     is_login_redirect_payload,
+    is_region_restricted_payload,
 )
 from aistudio_api.infrastructure.account.cookie_parser import (
     filter_minimal_cookies,
@@ -166,6 +168,10 @@ class LocalIpcProofSigner:
                         or is_login_redirect_payload(err_msg)
                     ):
                         raise SessionExpiredError(f"WAA 签名检测登录态失效: {err_msg}")
+                    if is_region_restricted_payload(err_msg):
+                        raise RegionNotSupportedError(
+                            f"当前代理出口地区不支持访问 AI Studio: {err_msg}"
+                        )
                     if is_account_restricted_payload(err_msg):
                         raise AccountRestrictedError(
                             f"AI Studio 账号服务受限: {err_msg}"

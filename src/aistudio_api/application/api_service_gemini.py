@@ -58,12 +58,17 @@ from aistudio_api.domain.errors import (
     AccountVerificationRequiredError,
     AistudioError,
     AuthError,
+    QuotaErrorInfo,
+    RegionNotSupportedError,
     RequestError,
     SessionExpiredError,
     StaleSessionError,
     TransportError,
     UsageLimitExceeded,
+    is_quota_counting_503_error,
+    is_quota_counting_503_payload,
     is_transient_rpc_error,
+    parse_quota_error_info,
     parse_upstream_grpc_error,
 )
 from aistudio_api.infrastructure.account.account_store import AccountMeta
@@ -75,6 +80,10 @@ from aistudio_api.infrastructure.gateway.session import SessionContext
 from aistudio_api.infrastructure.utils.logger import get_logger
 
 logger = get_logger("api.gemini")
+
+QUOTA_COUNTING_503_HINT = (
+    "此 503 高负载错误仍会计入账号额度，已停止自动重试，请耐心等待后再试，不要反复重试。"
+)
 
 
 def _request_context_snapshot(client: AIStudioClient) -> SessionContext:
@@ -118,10 +127,14 @@ def _record_request_rotator_event(
     model: str,
     request_ctx: SessionContext | None,
     usage: dict[str, object] | None = None,
+    daily: bool = False,
+    quota_info: QuotaErrorInfo | None = None,
 ) -> None:
     """只记录本次请求的当前代际账号，未知或已删除来源不影响新活跃账号。"""
     if request_ctx is None:
-        record_rotator_event(event, model=model, usage=usage)
+        record_rotator_event(
+            event, model=model, usage=usage, daily=daily, quota_info=quota_info
+        )
         return
     if not request_ctx.auth_file:
         return
@@ -134,7 +147,14 @@ def _record_request_rotator_event(
         or not _is_request_generation_current(request_ctx)
     ):
         return
-    record_rotator_event(event, model=model, usage=usage, account_id=account_id)
+    record_rotator_event(
+        event,
+        model=model,
+        usage=usage,
+        account_id=account_id,
+        daily=daily,
+        quota_info=quota_info,
+    )
 
 
 def _is_prepared_binding_current(prepared: PreparedRequest) -> bool:
@@ -672,7 +692,12 @@ def is_network_class_error(exc: Exception) -> bool:
 
     这类故障只影响本次请求的连通性，不代表账号在该模型上的日额度耗尽，
     因此只能计入网络故障分并做「同账号退避 → 再轮询换号」处理。
+    但特定高负载 503 仍计入额度且严禁重试，必须排除在外。
     """
+    if isinstance(exc, RegionNotSupportedError):
+        return False
+    if is_quota_counting_503_error(exc):
+        return False
     if isinstance(exc, (TransportError, asyncio.TimeoutError, TimeoutError)):
         return True
     if isinstance(exc, RequestError):
@@ -712,6 +737,8 @@ def classify_gemini_error_payload(exc: Exception) -> tuple[int, str, str]:
             "All accounts have expired sessions. Please import fresh cookies.",
             "UNAUTHENTICATED",
         )
+    if isinstance(exc, RegionNotSupportedError):
+        return 403, str(exc), "PERMISSION_DENIED"
     if isinstance(exc, AuthError):
         return 403, str(exc), "PERMISSION_DENIED"
     if isinstance(exc, UsageLimitExceeded):
@@ -802,6 +829,8 @@ def _describe_thinking_level(
                 return _WIRE_LEVEL_NAMES[level_code]
             budget_val = wire_tc[1] if len(wire_tc) > 1 else None
             if isinstance(budget_val, int) and not isinstance(budget_val, bool):
+                if budget_val == -1:
+                    return "auto"
                 return "none" if budget_val <= 0 else f"budget:{budget_val}"
             return "auto"
 
@@ -1025,6 +1054,21 @@ async def handle_attempt_exception(
             },
         ) from exc
 
+    if isinstance(exc, RegionNotSupportedError):
+        # 代理出口地区不受支持与账号本身无关：严禁禁用账号、严禁记 auth_errors、严禁标需验证
+        logger.warning(
+            "出口节点地区不受 AI Studio 支持（已隔离保护，未禁用账号 %s）: %s",
+            failed_id or "unknown",
+            exc,
+        )
+        raise HTTPException(
+            403,
+            detail={
+                "message": str(exc),
+                "type": "region_not_supported",
+            },
+        ) from exc
+
     if isinstance(exc, (AccountVerificationRequiredError, AccountRestrictedError)):
         if not _is_request_generation_current(request_ctx):
             if not has_yielded_data:
@@ -1102,6 +1146,8 @@ async def handle_attempt_exception(
             ) from exc
         raise HTTPException(403, detail={"message": str(exc), "type": "auth_error"}) from exc
 
+    if isinstance(exc, RegionNotSupportedError):
+        return 403, str(exc), "PERMISSION_DENIED"
     if isinstance(exc, AuthError):
         logger.warning("账号权限被拒绝 (HTTP 403): %s", exc)
         _record_request_rotator_event(
@@ -1113,19 +1159,38 @@ async def handle_attempt_exception(
         ) from exc
 
     if isinstance(exc, UsageLimitExceeded):
+        upstream_detail = clean_upstream_error_message(str(exc))
+        quota_info = getattr(exc, "quota_info", None)
+        if quota_info is None:
+            quota_info = parse_quota_error_info(
+                upstream_detail, getattr(exc, "raw_body", "") or str(exc)
+            )
+        daily_flag = bool(
+            quota_info.is_daily or is_daily_quota_message(upstream_detail)
+        )
         runtime_state.record(target_model, "rate_limited")
         _record_request_rotator_event(
-            "rate_limited", model=target_model, request_ctx=request_ctx
+            "rate_limited",
+            model=target_model,
+            request_ctx=request_ctx,
+            daily=daily_flag,
+            quota_info=quota_info,
         )
-        upstream_detail = clean_upstream_error_message(str(exc))
         logger.warning(
-            "账号触发 429 限流: model=%s, detail=%s", target_model, upstream_detail
+            "账号触发 429 限流 [%s]: model=%s, retry_after=%s, detail=%s",
+            quota_info.badge_label,
+            target_model,
+            f"{int(quota_info.retry_after_seconds)}s"
+            if quota_info.retry_after_seconds is not None
+            else "-",
+            upstream_detail,
         )
         if not has_yielded_data and await try_switch_account(
             model=target_model, failed_account_id=failed_id
         ):
             logger.warning(
-                "触发 429 限流，切换账号重试 (%d/%d): model=%s",
+                "触发 429 限流 [%s]，切换账号重试 (%d/%d): model=%s",
+                quota_info.badge_label,
                 attempt + 1,
                 MAX_RETRIES,
                 target_model,
@@ -1133,13 +1198,18 @@ async def handle_attempt_exception(
             return True
         cooldown_remaining = active_account_cooldown_remaining(failed_id, target_model)
         is_daily_quota = (
-            is_daily_quota_message(upstream_detail)
+            daily_flag
             or cooldown_remaining > SHORT_RATE_LIMIT_COOLDOWN_SECONDS
         )
         if is_daily_quota:
+            retry_note = (
+                f" (~{int(cooldown_remaining)}s remaining)"
+                if cooldown_remaining > 0
+                else " Quota resets at 00:00 PST."
+            )
             message = (
-                f"All accounts reached daily quota for model '{target_model}'. "
-                "Quota resets at 00:00 PST."
+                f"All accounts reached daily quota [{quota_info.badge_label}] "
+                f"for model '{target_model}'.{retry_note}"
             )
         else:
             retry_hint = (
@@ -1148,18 +1218,50 @@ async def handle_attempt_exception(
                 else "retry shortly"
             )
             message = (
-                f"Rate limit exceeded (HTTP 429, {retry_hint}): "
+                f"Rate limit exceeded [{quota_info.badge_label}] (HTTP 429, {retry_hint}): "
                 f"{upstream_detail or 'upstream quota exhausted'}"
             )
         logger.warning(
-            "模型 %s 所有账号均在冷却中 (cooldown_remaining=%ds, daily_quota=%s)",
+            "模型 %s 所有账号均在冷却中 [%s] (cooldown_remaining=%ds, daily_quota=%s)",
             target_model,
+            quota_info.badge_label,
             int(cooldown_remaining),
             is_daily_quota,
         )
         raise HTTPException(
             429,
-            detail={"message": message, "type": "rate_limit_exceeded"},
+            detail={
+                "message": message,
+                "type": "rate_limit_exceeded",
+                "limit_badge": quota_info.badge_label,
+                "limit_dimension": quota_info.dimension,
+                "limit_unit": quota_info.unit,
+            },
+        ) from exc
+
+    if isinstance(exc, RequestError) and exc.status == 503 and (
+        is_quota_counting_503_payload(clean_upstream_error_message(str(exc)))
+        or is_quota_counting_503_payload(str(exc))
+    ):
+        clean_msg = clean_upstream_error_message(str(exc))
+        message_with_hint = (
+            f"{clean_msg} [{QUOTA_COUNTING_503_HINT}]"
+            if clean_msg
+            else QUOTA_COUNTING_503_HINT
+        )
+        runtime_state.record(target_model, "errors")
+        _record_request_rotator_event(
+            "error", model=target_model, request_ctx=request_ctx
+        )
+        logger.warning(
+            "触发计入额度的 503 高负载错误，已禁止重试并立即报错: model=%s, account=%s, message=%s",
+            target_model,
+            failed_id or "unknown",
+            clean_msg,
+        )
+        raise HTTPException(
+            503,
+            detail={"message": message_with_hint, "type": "upstream_overload"},
         ) from exc
 
     budget_attempts = _effective_ordinary_max_attempts()

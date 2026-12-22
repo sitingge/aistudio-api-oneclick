@@ -13,8 +13,14 @@ export interface ModelDailyDetail {
   quota_used_percent: number
   token_quota_used_percent?: number
   cooldown_remaining: number
+  cooldown_until?: string | null
   drip_mode: boolean
   is_available: boolean
+  last_limit_metric?: string | null
+  last_limit_unit?: string | null
+  last_limit_dimension?: string | null
+  last_limit_reason?: string | null
+  last_limit_badge?: string | null
 }
 
 export interface AccountRotationStats {

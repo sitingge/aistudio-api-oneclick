@@ -25,6 +25,10 @@ from aistudio_api.infrastructure.account.cookie_parser import (
 from aistudio_api.infrastructure.gateway.headers import (
     merge_header_case_insensitive,
 )
+from aistudio_api.infrastructure.gateway.h2_keepalive import (
+    _build_keepalive_socket_options,
+    _install_http2_ping_keepalive,
+)
 from aistudio_api.infrastructure.utils.logger import get_logger
 
 logger = get_logger("transport")
@@ -231,6 +235,18 @@ class HTTPStreamTransport:
         if not reused:
             self._client_proxy = effective_proxy
             use_http2 = _http2_enabled() and not force_http1
+            if use_http2:
+                _install_http2_ping_keepalive()
+            transport = httpx.AsyncHTTPTransport(
+                proxy=effective_proxy or None,
+                http2=use_http2,
+                limits=httpx.Limits(
+                    max_keepalive_connections=20,
+                    max_connections=50,
+                    keepalive_expiry=60.0,
+                ),
+                socket_options=_build_keepalive_socket_options(),
+            )
             self._client = httpx.AsyncClient(
                 timeout=httpx.Timeout(
                     timeout=None,
@@ -239,13 +255,7 @@ class HTTPStreamTransport:
                     write=60.0,
                     pool=20.0,
                 ),
-                proxy=effective_proxy,
-                http2=use_http2,
-                limits=httpx.Limits(
-                    max_keepalive_connections=20,
-                    max_connections=50,
-                    keepalive_expiry=20.0,
-                ),
+                transport=transport,
             )
         assert self._client is not None
         return self._client, reused

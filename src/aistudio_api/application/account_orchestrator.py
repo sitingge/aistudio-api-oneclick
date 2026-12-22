@@ -505,6 +505,9 @@ def record_rotator_event(
     model: str | None = None,
     usage: dict[str, object] | None = None,
     account_id: str | None = None,
+    *,
+    daily: bool = False,
+    quota_info: object | None = None,
 ) -> None:
     """记录指定账号事件；未指定时沿用活跃账号，显式未知目标不能回退。"""
     rotator = runtime_state.rotator
@@ -526,7 +529,12 @@ def record_rotator_event(
     if event == "success":
         rotator.record_success(target_account_id, model=model, usage=usage)
     elif event == "rate_limited":
-        rotator.record_rate_limited(target_account_id, model=model)
+        rotator.record_rate_limited(
+            target_account_id,
+            model=model,
+            daily=daily,
+            quota_info=quota_info,  # type: ignore[arg-type]
+        )
     elif event == "auth_error":
         rotator.record_auth_error(target_account_id, model=model)
     elif event == "network":

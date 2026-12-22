@@ -1,4 +1,6 @@
-aistudio-api 一键包
-构建时间: 2026-12-16
-包含: 签名器 exe / 电光靛蓝新主题（白天+夜间模式）/ 首页模型额度进度条 UI / 后端实时运行日志 / 多浏览器多配置扩展 v2.3.1（Chrome/Edge + Firefox，支持过期静默后台续票）/ 账号归属浏览器验证 / 代理误判防护与强制直连 / 断连后台续收与缓存回放开关 / Web 控制台检查更新与自动重启
+aistudio-api 一键包（稳定版）
+版本标签: v2026.12.22-stable
+通道: stable
+构建时间: 2026-12-22
+包含: SpiderMonkey 152 稳定签名器 / 高负载 503 防扣额度 / 地区不支持独立隔离 / Google 429 JSPB 详情与徽章 / 动态 thinkingBudget=-1 / gemini-helium 长输出 / 订阅等级识别修复 / Windows 防假死与端口清理 / HTTP/2 PING 25s 保活 / GitHub Releases 双通道更新器
 启动: 双击 start.bat

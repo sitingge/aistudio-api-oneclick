@@ -17,6 +17,18 @@ from aistudio_api.infrastructure.utils.common import atomic_write_json
 
 def _atomic_write_json(path: Path, data: object) -> None:
     atomic_write_json(path, data, compact=True)
+    try:
+        from aistudio_api.infrastructure.account.cookie_parser import (
+            invalidate_auth_cookie_cache,
+            invalidate_meta_cache,
+        )
+
+        if path.name == "meta.json":
+            invalidate_meta_cache(path)
+        elif path.name == "auth.json":
+            invalidate_auth_cookie_cache(path)
+    except Exception:
+        pass
 
 
 # 默认搜索路径（与 config.py 保持一致）

@@ -309,25 +309,44 @@ def set_log_level(level: str | int) -> None:
         logging.getLogger(logger_name).setLevel(httpx_level)
 
 
+def disable_windows_console_quick_edit() -> bool:
+    """在 Windows 控制台下禁用 QuickEdit 快速编辑模式，避免误点窗口选中文本挂起 WriteConsoleW 导致整进程假死。"""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32
+        std_input_handle = -10
+        enable_quick_edit_mode = 0x0040
+        enable_extended_flags = 0x0080
+
+        handle = kernel32.GetStdHandle(std_input_handle)
+        if not handle or handle == -1:
+            return False
+        mode = wintypes.DWORD(0)
+        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            return False
+        new_mode = (mode.value & ~enable_quick_edit_mode) | enable_extended_flags
+        if new_mode == mode.value:
+            return True
+        return bool(kernel32.SetConsoleMode(handle, new_mode))
+    except Exception:
+        return False
+
+
 def setup_logging(level: str | int = "INFO") -> None:
     """初始化全局日志系统并统一所有子系统的格式与输出。"""
     global _root_handler, _ring_handler, _file_handler
+    disable_windows_console_quick_edit()
+
     formatter = UnifiedFormatter()
     plain_formatter = UnifiedFormatter(use_color=False)
 
     root = logging.getLogger()
-    if _root_handler is None:
-        _root_handler = logging.StreamHandler(sys.stderr)
-        _root_handler.setFormatter(formatter)
-        root.handlers.clear()
-        root.addHandler(_root_handler)
-    else:
-        _root_handler.setFormatter(formatter)
-
     if _ring_handler is None:
         _ring_handler = _RingLogHandler()
-    if _ring_handler not in root.handlers:
-        root.addHandler(_ring_handler)
 
     if _file_handler is None:
         try:
@@ -344,8 +363,21 @@ def setup_logging(level: str | int = "INFO") -> None:
             _file_handler.setFormatter(plain_formatter)
         except Exception:
             _file_handler = None
-    if _file_handler is not None and _file_handler not in root.handlers:
-        root.addHandler(_file_handler)
+
+    if _root_handler is None:
+        _root_handler = logging.StreamHandler(sys.stderr)
+    _root_handler.setFormatter(formatter)
+
+    # 内存环形缓冲与文件日志排在控制台 StreamHandler 之前：
+    # 即使极端情况下控制台输出受阻，gateway.log 依然优先落盘。
+    ordered_handlers: list[logging.Handler] = [_ring_handler]
+    if _file_handler is not None:
+        ordered_handlers.append(_file_handler)
+    ordered_handlers.append(_root_handler)
+
+    root.handlers.clear()
+    for handler in ordered_handlers:
+        root.addHandler(handler)
 
     # 将 uvicorn 与 httpx 的日志器也接入统一格式与内存/文件记录
     for logger_name in (
@@ -357,12 +389,8 @@ def setup_logging(level: str | int = "INFO") -> None:
     ):
         lgr = logging.getLogger(logger_name)
         lgr.handlers.clear()
-        if _root_handler not in lgr.handlers:
-            lgr.addHandler(_root_handler)
-        if _ring_handler not in lgr.handlers:
-            lgr.addHandler(_ring_handler)
-        if _file_handler is not None and _file_handler not in lgr.handlers:
-            lgr.addHandler(_file_handler)
+        for handler in ordered_handlers:
+            lgr.addHandler(handler)
         lgr.propagate = False
 
     set_log_level(level)

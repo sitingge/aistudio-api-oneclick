@@ -21,6 +21,33 @@ try {
     $OutputEncoding = [System.Text.Encoding]::UTF8
 } catch {}
 
+# 禁用 Windows 控制台 QuickEdit（快速编辑）模式，防止误点窗口选中文本导致控制台输出阻塞假死
+try {
+    if (-not ("Win32ConsoleQuickEdit" -as [type])) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class Win32ConsoleQuickEdit {
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr GetStdHandle(int nStdHandle);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool GetConsoleMode(IntPtr hConsoleHandle, out uint lpMode);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool SetConsoleMode(IntPtr hConsoleHandle, uint dwMode);
+    public static void Disable() {
+        IntPtr handle = GetStdHandle(-10);
+        if (handle == IntPtr.Zero || handle == new IntPtr(-1)) return;
+        uint mode;
+        if (!GetConsoleMode(handle, out mode)) return;
+        mode = (mode & ~0x0040u) | 0x0080u;
+        SetConsoleMode(handle, mode);
+    }
+}
+"@ -ErrorAction SilentlyContinue
+    }
+    [Win32ConsoleQuickEdit]::Disable()
+} catch {}
+
 if ($Port -le 0) {
     if ($env:AISTUDIO_PORT -match '^\d+$') {
         $Port = [int]$env:AISTUDIO_PORT
@@ -315,18 +342,20 @@ function Get-ExtensionLiveStatus {
 function Get-UpstreamUpdateStatus {
     param(
         [switch]$Force,
-        [switch]$Fast
+        [switch]$Fast,
+        [string]$Channel = ""
     )
     if (-not (Test-Path $UpdaterPy) -or -not (Test-Path $PyExe)) {
         return $null
     }
     $now = Get-Date
-    if (-not $Force -and $null -ne $script:UpdateCache -and (($now - $script:UpdateCheckedAt).TotalSeconds -lt 600)) {
+    if (-not $Force -and [string]::IsNullOrWhiteSpace($Channel) -and $null -ne $script:UpdateCache -and (($now - $script:UpdateCheckedAt).TotalSeconds -lt 600)) {
         return $script:UpdateCache
     }
     try {
         $argsList = @($UpdaterPy, "check", "--root", $Root, "--timeout", $(if ($Fast) { "4" } else { "10" }))
         if ($Fast) { $argsList += "--fast" }
+        if (-not [string]::IsNullOrWhiteSpace($Channel)) { $argsList += @("--channel", $Channel) }
         $raw = & $PyExe @argsList 2>$null
         $joined = ($raw -join "`n").Trim()
         if ([string]::IsNullOrWhiteSpace($joined)) {
@@ -344,87 +373,99 @@ function Get-UpstreamUpdateStatus {
 }
 
 function Invoke-CheckAndUpdate {
-    Write-Host ""
-    Write-Tag ".." "正在检查上游仓库更新..." Yellow
-    $info = Get-UpstreamUpdateStatus -Force
-    if (-not $info -or -not $info.ok) {
-        $errMsg = if ($info -and $info.error) { $info.error } else { "无法获取上游更新信息，请检查网络连接或代理配置。" }
-        Write-Tag "!!" $errMsg Red
-        return
-    }
-
-    Write-Host ""
-    Write-Host "┌──────────────────────────────────────────────────────────────────┐" -ForegroundColor Cyan
-    Write-Host ("│  上游仓库更新检查: {0,-45} │" -f "$($info.repo) ($($info.branch))") -ForegroundColor Cyan
-    Write-Host "└──────────────────────────────────────────────────────────────────┘" -ForegroundColor Cyan
-
-    $localVer = if ($info.local -and $info.local.short_sha) {
-        "$($info.local.short_sha) ($($info.local.updated_at))"
-    } elseif ($info.local -and $info.local.updated_at) {
-        "构建时间 $($info.local.updated_at)"
-    } else {
-        "未记录本地提交版本"
-    }
-    $remoteVer = if ($info.remote) {
-        "$($info.remote.short_sha) ($($info.remote.date_local))"
-    } else {
-        "未知"
-    }
-    Write-Tag "本地" $localVer Gray
-    Write-Tag "上游" $remoteVer Cyan
-
-    if ($info.has_update) {
-        Write-Tag "NEW" "检测到上游仓库有新版本可更新！" Yellow
-    } else {
-        Write-Tag "OK" "当前已是最新版本。" Green
-    }
-
-    if ($info.commits -and @($info.commits).Count -gt 0) {
+    $selectedChannel = ""
+    while ($true) {
         Write-Host ""
-        $titleLabel = if ($info.has_update) { "─── 上游更新内容 ───" } else { "─── 上游最新提交 ───" }
-        Write-Host $titleLabel -ForegroundColor Cyan
-        foreach ($c in @($info.commits)) {
-            Write-Host ("  [{0}] {1}" -f $c.sha, $c.date) -ForegroundColor Yellow -NoNewline
-            $lines = @([string]$c.message -split "`r?`n")
-            Write-Host ("  {0}" -f $lines[0]) -ForegroundColor White
-            for ($li = 1; $li -lt $lines.Count; $li++) {
-                if (-not [string]::IsNullOrWhiteSpace($lines[$li])) {
-                    Write-Host ("      {0}" -f $lines[$li]) -ForegroundColor Gray
+        Write-Tag ".." "正在检查上游 GitHub Releases 更新..." Yellow
+        $info = Get-UpstreamUpdateStatus -Force -Channel $selectedChannel
+        if (-not $info -or -not $info.ok) {
+            $errMsg = if ($info -and $info.error) { $info.error } else { "无法获取上游更新信息，请检查网络连接或代理配置。" }
+            Write-Tag "!!" $errMsg Red
+            return
+        }
+
+        $curChannel = if ($info.channel) { [string]$info.channel } else { "stable" }
+        $chLabel = if ($curChannel -eq "beta") { "测试版 (beta)" } else { "稳定版 (stable)" }
+        $targetTypeLabel = if ($info.effective_release_label) { [string]$info.effective_release_label } else { $chLabel }
+
+        Write-Host ""
+        Write-Host "┌──────────────────────────────────────────────────────────────────┐" -ForegroundColor Cyan
+        Write-Host ("│  上游 Release 更新检查: {0,-40} │" -f "$($info.repo) [$curChannel]") -ForegroundColor Cyan
+        Write-Host "└──────────────────────────────────────────────────────────────────┘" -ForegroundColor Cyan
+
+        $localVer = if ($info.local -and $info.local.release_tag) {
+            "$($info.local.release_tag) ($($info.local.updated_at))"
+        } elseif ($info.local -and $info.local.short_sha) {
+            "$($info.local.short_sha) ($($info.local.updated_at))"
+        } elseif ($info.local -and $info.local.updated_at) {
+            "构建时间 $($info.local.updated_at)"
+        } else {
+            "未记录本地版本"
+        }
+        $remoteVer = if ($info.remote) {
+            $rTag = if ($info.remote.tag_name) { $info.remote.tag_name } else { $info.remote.short_sha }
+            "$rTag [$targetTypeLabel] ($($info.remote.date_local))"
+        } else {
+            "未知"
+        }
+        Write-Tag "通道" $chLabel Cyan
+        Write-Tag "本地" $localVer Gray
+        Write-Tag "上游" $remoteVer Cyan
+
+        if ($info.available_channels) {
+            $stTag = if ($info.available_channels.stable) { $info.available_channels.stable.tag_name } else { "暂无" }
+            $btTag = if ($info.available_channels.beta) { $info.available_channels.beta.tag_name } else { "暂无" }
+            Write-Tag "版本" "最新稳定版: $stTag  |  最新测试版: $btTag" DarkGray
+        }
+
+        if ($info.has_update) {
+            Write-Tag "NEW" "检测到上游有新版本可更新！" Yellow
+        } else {
+            Write-Tag "OK" "当前已是该通道最新版本。" Green
+        }
+
+        if ($info.commits -and @($info.commits).Count -gt 0) {
+            Write-Host ""
+            $titleLabel = if ($info.has_update) { "─── 上游更新说明 ───" } else { "─── 最近发布说明 ───" }
+            Write-Host $titleLabel -ForegroundColor Cyan
+            foreach ($c in @($info.commits)) {
+                Write-Host ("  [{0}] {1}" -f $c.sha, $c.date) -ForegroundColor Yellow -NoNewline
+                $lines = @([string]$c.message -split "`r?`n")
+                Write-Host ("  {0}" -f $lines[0]) -ForegroundColor White
+                for ($li = 1; $li -lt $lines.Count; $li++) {
+                    if (-not [string]::IsNullOrWhiteSpace($lines[$li])) {
+                        Write-Host ("      {0}" -f $lines[$li]) -ForegroundColor Gray
+                    }
                 }
             }
         }
-    }
 
-    if ($info.changed_files -and @($info.changed_files).Count -gt 0) {
         Write-Host ""
-        Write-Host ("─── 涉及变动文件（共 {0} 项）───" -f @($info.changed_files).Count) -ForegroundColor Cyan
-        $shown = 0
-        foreach ($f in @($info.changed_files)) {
-            if ($shown -ge 20) {
-                Write-Host ("  ... 其余 {0} 项已省略" -f (@($info.changed_files).Count - 20)) -ForegroundColor DarkGray
-                break
+        $otherChannel = if ($curChannel -eq "beta") { "stable" } else { "beta" }
+        $otherLabel = if ($otherChannel -eq "beta") { "测试版" } else { "稳定版" }
+        if ($info.has_update) {
+            $ans = (Read-Host "输入 Y 立即更新 / 输入 C 切换到$otherLabel通道 / 输入 N 取消 [Y/c/n]").Trim().ToLower()
+            if ($ans -eq "c") {
+                $selectedChannel = $otherChannel
+                continue
             }
-            $stColor = switch ($f.status) {
-                "added"   { "Green" }
-                "removed" { "Red" }
-                default   { "Gray" }
+            if ($ans -ne "" -and $ans -ne "y" -and $ans -ne "yes") {
+                Write-Tag "提示" "已取消本次更新。" Gray
+                return
             }
-            Write-Host ("  [{0,-8}] {1}" -f $f.status, $f.filename) -ForegroundColor $stColor
-            $shown++
-        }
-    }
-
-    Write-Host ""
-    if ($info.has_update) {
-        $ans = (Read-Host "是否立即下载并更新到本地？（保留 data/ 账号数据与 config.yaml）[Y/n]").Trim().ToLower()
-        if ($ans -ne "" -and $ans -ne "y" -and $ans -ne "yes") {
-            Write-Tag "提示" "已取消本次更新。" Gray
-            return
-        }
-    } else {
-        $ans = (Read-Host "当前已是最新，是否仍要强制从上游重新同步代码？[y/N]").Trim().ToLower()
-        if ($ans -ne "y" -and $ans -ne "yes") {
-            return
+            $selectedChannel = $curChannel
+            break
+        } else {
+            $ans = (Read-Host "当前已是最新：输入 Y 强制重新同步 / 输入 C 切换到$otherLabel通道 / 回车返回 [y/c/N]").Trim().ToLower()
+            if ($ans -eq "c") {
+                $selectedChannel = $otherChannel
+                continue
+            }
+            if ($ans -ne "y" -and $ans -ne "yes") {
+                return
+            }
+            $selectedChannel = $curChannel
+            break
         }
     }
 
@@ -432,9 +473,11 @@ function Invoke-CheckAndUpdate {
     Stop-GatewayProcess
     Start-Sleep -Seconds 1
 
-    Write-Tag ".." "正在下载并应用上游更新包..." Yellow
+    Write-Tag ".." "正在下载并应用上游更新包（通道: $selectedChannel）..." Yellow
     try {
-        $applyRaw = & $PyExe $UpdaterPy apply --root $Root 2>&1
+        $applyArgs = @($UpdaterPy, "apply", "--root", $Root)
+        if (-not [string]::IsNullOrWhiteSpace($selectedChannel)) { $applyArgs += @("--channel", $selectedChannel) }
+        $applyRaw = & $PyExe @applyArgs 2>&1
         $applyJoined = ($applyRaw -join "`n").Trim()
         $applyRes = $null
         try {
@@ -449,7 +492,16 @@ function Invoke-CheckAndUpdate {
         }
 
         $unchangedCount = if ($null -ne $applyRes.unchanged_count) { $applyRes.unchanged_count } else { 0 }
-        Write-Tag "OK" ("更新完成！本次实际更新 {0} 个文件（跳过 {1} 个未改动文件，保留 {2} 项本地数据/配置，版本: {3}）" -f $applyRes.updated_count, $unchangedCount, $applyRes.skipped_count, $applyRes.remote.short_sha) Green
+        $removedCount = if ($null -ne $applyRes.removed_count) { $applyRes.removed_count } else { 0 }
+        $extraInfo = if ($removedCount -gt 0) { "，清理 $removedCount 个已废弃旧文件" } else { "" }
+        Write-Tag "OK" ("更新完成！本次实际更新 {0} 个文件（跳过 {1} 个未改动文件{2}，保留 {3} 项本地数据/配置，版本: {4}）" -f $applyRes.updated_count, $unchangedCount, $extraInfo, $applyRes.skipped_count, $applyRes.remote.short_sha) Green
+        if ($applyRes.bootstrapped) {
+            Write-Tag "OK" "本次更新已自动先升级更新器并由新版更新器完成大规模文件同步。" Cyan
+        }
+        if ($applyRes.signer_updated) {
+            $engineInfo = if ($applyRes.signer_check -and $applyRes.signer_check.engine) { "（引擎: $($applyRes.signer_check.engine)）" } else { "" }
+            Write-Tag "OK" "本地签名器 waa-signer.exe 已同步更新并完成自检$engineInfo。" Green
+        }
         if ($applyRes.failed_files -and @($applyRes.failed_files).Count -gt 0) {
             Write-Tag "!!" ("以下文件被其他进程占用未能替换，可关闭相关进程后重试: {0}" -f (@($applyRes.failed_files) -join ", ")) Yellow
         }
@@ -513,6 +565,19 @@ function Start-GatewayProcess {
         }
         Stop-GatewayProcess
         Start-Sleep -Seconds 1
+    } else {
+        # /health 超时或无响应时，检查端口是否仍被僵死进程占用，先清理以免重启触发 WinError 10048
+        try {
+            $staleConns = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
+            if ($staleConns) {
+                $stalePids = @($staleConns | ForEach-Object { $_.OwningProcess } | Where-Object { $_ -gt 0 } | Select-Object -Unique)
+                if ($stalePids.Count -gt 0) {
+                    Write-Tag "!!" ("检测到端口 $Port 仍被无响应的旧进程占用 (PID=$($stalePids -join ', '))，正在自动清理...") Yellow
+                    Stop-GatewayProcess
+                    Start-Sleep -Seconds 1
+                }
+            }
+        } catch {}
     }
     Write-Tag ".." "正在启动 aistudio-api 网关服务（端口 $Port）..." Yellow
     $logFile = Join-Path $DataDir "gateway.log"
@@ -557,6 +622,22 @@ function Start-GatewayProcess {
     return $false
 }
 
+function Stop-LocalSignerProcesses {
+    $stoppedSigner = $false
+    try {
+        $rootPrefix = $Root.TrimEnd('\') + '\'
+        $procs = Get-CimInstance Win32_Process -Filter "Name='waa-signer.exe'" -ErrorAction SilentlyContinue
+        foreach ($p in $procs) {
+            $exePath = [string]$p.ExecutablePath
+            if (-not [string]::IsNullOrWhiteSpace($exePath) -and $exePath.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+                $stoppedSigner = $true
+            }
+        }
+    } catch {}
+    return $stoppedSigner
+}
+
 function Stop-GatewayProcess {
     $stoppedAny = $false
     if ($script:ServerProc -and -not $script:ServerProc.HasExited) {
@@ -575,7 +656,16 @@ function Stop-GatewayProcess {
             }
         }
     } catch {}
+    if (Stop-LocalSignerProcesses) {
+        $stoppedAny = $true
+    }
+    # 等待端口彻底释放（最多 5 秒），防止立刻重启时偶发 WinError 10048
     if ($stoppedAny) {
+        for ($w = 0; $w -lt 20; $w++) {
+            $stillListening = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
+            if (-not $stillListening) { break }
+            Start-Sleep -Milliseconds 250
+        }
         Write-Tag "OK" "已停止端口 $Port 的网关服务。" Green
     } else {
         Write-Tag "提示" "未发现监听端口 $Port 的服务进程。" Gray

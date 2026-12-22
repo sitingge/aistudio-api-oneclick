@@ -3328,8 +3328,11 @@ def _call_updater_fn(fn: Any, *args: Any, **kwargs: Any) -> Any:
 
 
 @protected_router.get("/system/update/check")
-async def check_system_update(fast: bool = False) -> dict[str, object]:
-    """检查上游 GitHub 仓库是否有新版本，返回本地/上游版本号、更新记录与变更文件列表。"""
+async def check_system_update(
+    fast: bool = False,
+    channel: str | None = None,
+) -> dict[str, object]:
+    """检查上游 GitHub Releases 是否有新版本（支持 stable / beta 双通道）。"""
     import asyncio
 
     from aistudio_api.config import settings
@@ -3344,6 +3347,7 @@ async def check_system_update(fast: bool = False) -> dict[str, object]:
         _call_updater_fn,
         updater.check_upstream_update,
         project_root,
+        channel=channel or None,
         timeout=8.0,
         include_files=not fast,
         proxy_url=proxy_url,
@@ -3392,6 +3396,14 @@ def _spawn_restart_helper(*, old_pid: int, project_root: Any, port: int) -> bool
         "        break\n"
         "    time.sleep(0.25)\n"
         "time.sleep(0.3)\n"
+        "bin_dir = os.path.join(root, 'waa-signer', 'bin')\n"
+        "if os.path.isdir(bin_dir):\n"
+        "    for fn in os.listdir(bin_dir):\n"
+        "        if fn.endswith('.old'):\n"
+        "            try:\n"
+        "                os.remove(os.path.join(bin_dir, fn))\n"
+        "            except OSError:\n"
+        "                pass\n"
         "env = os.environ.copy()\n"
         "src_path = os.path.join(root, 'src')\n"
         "env['PYTHONPATH'] = src_path\n"
@@ -3469,8 +3481,11 @@ def _schedule_gateway_restart(
 
 
 @protected_router.post("/system/update/apply")
-async def apply_system_update(auto_restart: bool = True) -> dict[str, object]:
-    """从上游仓库下载最新压缩包并安全覆盖更新（保留 data/、config.yaml、.venv/），完成后自动重启服务。"""
+async def apply_system_update(
+    auto_restart: bool = True,
+    channel: str | None = None,
+) -> dict[str, object]:
+    """从上游 GitHub Release 下载最新压缩包并安全覆盖更新（保留 data/、config.yaml、.venv/），完成后自动重启服务。"""
     import asyncio
 
     from aistudio_api.config import settings
@@ -3486,12 +3501,18 @@ async def apply_system_update(auto_restart: bool = True) -> dict[str, object]:
 
     proxy_url = settings.proxy_url or ""
     async with lock:
-        logger.info("收到 Web 控制台在线更新请求，开始拉取上游更新包...")
+        logger.info("收到 Web 控制台在线更新请求（通道=%s），开始拉取上游更新包...", channel or "默认")
+        # 先优雅释放托管的 waa-signer 子进程文件锁，确保大规模重建更新可平滑替换 waa-signer.exe
+        with contextlib.suppress(Exception):
+            from aistudio_api.infrastructure.waa.daemon import stop_signer_daemon
+
+            await stop_signer_daemon()
         try:
             result = await asyncio.to_thread(
                 _call_updater_fn,
                 updater.apply_upstream_update,
                 project_root,
+                channel=channel or None,
                 proxy_url=proxy_url,
             )
         except Exception as exc:

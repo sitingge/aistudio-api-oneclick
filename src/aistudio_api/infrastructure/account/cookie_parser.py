@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -13,10 +14,15 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     import httpx
 
+from aistudio_api.domain.jspb_utils import normalize_sparse_jspb
 from aistudio_api.infrastructure.utils.common import mask_email
 from aistudio_api.infrastructure.utils.logger import get_logger
 
 logger = get_logger("cookie_parser")
+
+_CRED_CACHE_LOCK = threading.RLock()
+_META_CACHE: dict[Path, tuple[int, int, dict[str, object]]] = {}
+_AUTH_COOKIE_CACHE: dict[Path, tuple[int, int, dict[str, str]]] = {}
 
 
 class AccountProbeError(RuntimeError):
@@ -47,10 +53,21 @@ BENEFIT_TIER_TO_HEADER: dict[str, str] = {
 
 _CANONICAL_TIERS: dict[str, str] = {
     "free": "Free",
+    "tier0": "Free",
     "plus": "Plus",
+    "ai plus": "Plus",
+    "google ai plus": "Plus",
     "pro": "Pro",
+    "tier1": "Pro",
+    "ai pro": "Pro",
+    "google ai pro": "Pro",
     "ultra": "Ultra",
+    "tier2": "Ultra",
+    "ai ultra": "Ultra",
+    "google ai ultra": "Ultra",
     "ultra_20x": "Ultra_20X",
+    "ultra 20x": "Ultra_20X",
+    "ultra20x": "Ultra_20X",
 }
 
 
@@ -61,23 +78,49 @@ def normalize_benefit_tier(tier: str | None) -> str:
     return _CANONICAL_TIERS.get(tier.strip().lower(), "Free")
 
 
+def _parse_tier_scalar(val: object) -> str | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        return BENEFIT_TIER_TO_NAME.get(int(val))
+    if isinstance(val, str):
+        stripped = val.strip()
+        if not stripped:
+            return None
+        if stripped.isdigit():
+            return BENEFIT_TIER_TO_NAME.get(int(stripped))
+        low = stripped.lower()
+        if low in _CANONICAL_TIERS:
+            return _CANONICAL_TIERS[low]
+    return None
+
+
 def parse_benefit_tier_response(raw_data: object) -> str:
     """解析 GetAiStudioBenefitTier 响应数组为标准权益名称 (Free / Pro / Ultra / Plus)。"""
     if isinstance(raw_data, str):
-        text = raw_data.strip().removeprefix(")]}'").strip()
-        if text.startswith("[,"):
-            text = "[null," + text[2:]
+        text = normalize_sparse_jspb(raw_data)
         try:
             raw_data = json.loads(text)
         except Exception:
             return "Free"
-    if not isinstance(raw_data, list) or not raw_data or raw_data[0] is None:
+    if isinstance(raw_data, dict):
+        for key in ("benefitTier", "benefit_tier", "tier", "g1Tier"):
+            parsed = _parse_tier_scalar(raw_data.get(key))
+            if parsed is not None:
+                return parsed
         return "Free"
-    val = raw_data[0]
-    if isinstance(val, bool):
+    if not isinstance(raw_data, list) or not raw_data:
         return "Free"
-    if isinstance(val, (int, float)):
-        return BENEFIT_TIER_TO_NAME.get(int(val), "Free")
+    first = raw_data[0]
+    parsed = _parse_tier_scalar(first)
+    if parsed is not None:
+        return parsed
+    # 兼容嵌套单层数组 [[1]]；当 raw_data[0] 为 null 时 Field 1 为默认 0 (Free)，
+    # raw_data[1] 为 Field 2 布尔标志，绝不能当作权益枚举。
+    if isinstance(first, list) and first:
+        nested = _parse_tier_scalar(first[0])
+        if nested is not None:
+            return nested
     return "Free"
 
 
@@ -466,63 +509,112 @@ def _extract_cookie_domains(raw: object) -> dict[str, str]:
     return result
 
 
+def invalidate_meta_cache(auth_file: str | Path | None = None) -> None:
+    """Clear meta.json cache globally or for a specific auth_file / meta.json path."""
+    with _CRED_CACHE_LOCK:
+        if auth_file is None:
+            _META_CACHE.clear()
+        else:
+            try:
+                p = Path(auth_file).resolve()
+                meta_path = p if p.name == "meta.json" else (p.parent / "meta.json")
+                _META_CACHE.pop(meta_path, None)
+            except Exception:
+                _META_CACHE.clear()
+
+
+def invalidate_auth_cookie_cache(auth_file: str | Path | None = None) -> None:
+    """Clear cached auth.json cookies globally or for a specific path."""
+    with _CRED_CACHE_LOCK:
+        if auth_file is None:
+            _AUTH_COOKIE_CACHE.clear()
+        else:
+            try:
+                _AUTH_COOKIE_CACHE.pop(Path(auth_file).resolve(), None)
+            except Exception:
+                _AUTH_COOKIE_CACHE.clear()
+
+
+def _read_meta_dict(auth_file: str | Path | None) -> dict[str, object]:
+    """Read meta.json adjacent to auth_file with (mtime_ns, size) caching."""
+    if not auth_file:
+        return {}
+    try:
+        p = Path(auth_file).resolve()
+        meta_path = p if p.name == "meta.json" else (p.parent / "meta.json")
+        st = meta_path.stat()
+        with _CRED_CACHE_LOCK:
+            cached = _META_CACHE.get(meta_path)
+            if (
+                cached is not None
+                and cached[0] == st.st_mtime_ns
+                and cached[1] == st.st_size
+            ):
+                return cached[2]
+        parsed = json.loads(meta_path.read_text(encoding="utf-8"))
+        if isinstance(parsed, dict):
+            with _CRED_CACHE_LOCK:
+                if len(_META_CACHE) > 512:
+                    _META_CACHE.clear()
+                _META_CACHE[meta_path] = (st.st_mtime_ns, st.st_size, parsed)
+            return parsed
+    except Exception:
+        pass
+    return {}
+
+
 def get_auth_user_from_meta(auth_file: str | Path | None) -> str:
     """Read auth_user index from meta.json adjacent to auth_file."""
-    if auth_file:
-        try:
-            meta_path = Path(auth_file).parent / "meta.json"
-            if meta_path.is_file():
-                meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                return str(meta.get("auth_user") or "0")
-        except Exception:
-            pass
-    return "0"
+    meta = _read_meta_dict(auth_file)
+    return str(meta.get("auth_user") or "0") if meta else "0"
 
 
 def get_cookie_id_from_meta(auth_file: str | Path | None) -> str:
     """读取导入代际；旧版元数据缺少 cookie_id 时使用空串。"""
-    if auth_file:
-        try:
-            meta_path = Path(auth_file).parent / "meta.json"
-            if meta_path.is_file():
-                meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                return str(meta.get("cookie_id") or "")
-        except Exception:
-            pass
-    return ""
+    meta = _read_meta_dict(auth_file)
+    return str(meta.get("cookie_id") or "") if meta else ""
 
 
 def get_tier_from_meta(auth_file: str | Path | None) -> str:
     """Read benefit tier from meta.json adjacent to auth_file."""
-    if auth_file:
-        try:
-            meta_path = Path(auth_file).parent / "meta.json"
-            if meta_path.is_file():
-                meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                return normalize_benefit_tier(str(meta.get("tier") or "Free"))
-        except Exception:
-            pass
-    return "Free"
+    meta = _read_meta_dict(auth_file)
+    return normalize_benefit_tier(str(meta.get("tier") or "Free")) if meta else "Free"
 
 
 def load_cookies_from_auth_file(auth_file: str | Path | None) -> dict[str, str]:
-    """Read cookies from auth_file into a name-value dictionary."""
+    """Read cookies from auth_file into a name-value dictionary with (mtime_ns, size) caching."""
     if not auth_file:
         return {}
-    path = Path(auth_file)
-    if not path.is_file():
-        return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        resolved = Path(auth_file).resolve()
+        st = resolved.stat()
+    except OSError:
+        return {}
+    with _CRED_CACHE_LOCK:
+        cached = _AUTH_COOKIE_CACHE.get(resolved)
+        if (
+            cached is not None
+            and cached[0] == st.st_mtime_ns
+            and cached[1] == st.st_size
+        ):
+            return dict(cached[2])
+    try:
+        data = json.loads(resolved.read_text(encoding="utf-8"))
         cookies = data.get("cookies") or []
+        parsed_map: dict[str, str] = {}
         if isinstance(cookies, list):
-            return {
+            parsed_map = {
                 str(c.get("name") or ""): str(c.get("value") or "")
                 for c in cookies
                 if isinstance(c, dict) and c.get("name")
             }
-        if isinstance(cookies, dict):
-            return {str(k): str(v) for k, v in cookies.items() if k}
+        elif isinstance(cookies, dict):
+            parsed_map = {str(k): str(v) for k, v in cookies.items() if k}
+        with _CRED_CACHE_LOCK:
+            if len(_AUTH_COOKIE_CACHE) > 512:
+                _AUTH_COOKIE_CACHE.clear()
+            _AUTH_COOKIE_CACHE[resolved] = (st.st_mtime_ns, st.st_size, parsed_map)
+        return dict(parsed_map)
     except Exception as e:
         logger.warning("读取 Cookie 文件失败 (%s): %s", auth_file, e)
     return {}
@@ -651,8 +743,9 @@ async def probe_account_benefit_tier(
     from aistudio_api.config import settings
 
     u_index = str(auth_user or "0")
+    rpc_cookies = filter_minimal_cookies(cookie_dict) or cookie_dict
     headers = build_makersuite_headers(
-        filter_minimal_cookies(cookie_dict),
+        rpc_cookies,
         auth_user=u_index,
         include_visit_id=True,
     )
@@ -662,19 +755,27 @@ async def probe_account_benefit_tier(
             resp = await client.post(tier_url, headers=headers, content="[]")
             if resp.status_code == 200:
                 return parse_benefit_tier_response(resp.text)
-            logger.debug(
-                "探测子账号 u/%s 权益等级返回 HTTP %d", u_index, resp.status_code
+            logger.warning(
+                "探测子账号 u/%s 权益等级返回 HTTP %d: %s",
+                u_index,
+                resp.status_code,
+                resp.text[:160],
             )
             return default
-        async with httpx.AsyncClient(timeout=8.0, proxy=settings.proxy_url) as new_cli:
+        async with httpx.AsyncClient(
+            timeout=10.0, proxy=settings.proxy_url, http2=True
+        ) as new_cli:
             resp = await new_cli.post(tier_url, headers=headers, content="[]")
             if resp.status_code == 200:
                 return parse_benefit_tier_response(resp.text)
-            logger.debug(
-                "探测子账号 u/%s 权益等级返回 HTTP %d", u_index, resp.status_code
+            logger.warning(
+                "探测子账号 u/%s 权益等级返回 HTTP %d: %s",
+                u_index,
+                resp.status_code,
+                resp.text[:160],
             )
     except Exception as e:
-        logger.debug("探测子账号 u/%s 权益等级失败: %s", u_index, e)
+        logger.warning("探测子账号 u/%s 权益等级失败: %s", u_index, e)
     return default
 
 

@@ -211,16 +211,48 @@ export interface UpdateChangedFileItem {
   filename: string
 }
 
+export interface ReleaseChannelSummary {
+  tag_name: string
+  name: string
+  prerelease: boolean
+  published_at: string
+  published_local: string
+  html_url?: string
+  asset_name?: string
+  asset_size?: number
+  asset_url?: string
+}
+
 export interface SystemUpdateCheckResponse {
   ok: boolean
+  source?: 'release' | 'branch'
+  channel?: 'stable' | 'beta'
+  effective_release_type?: 'stable' | 'beta'
+  effective_release_label?: string
   has_update: boolean
   app_version?: string
   version_summary?: string
   repo: string
   branch: string
   repo_url?: string
-  local: LocalVersionInfo
-  remote?: RemoteVersionInfo
+  local: LocalVersionInfo & {
+    channel?: 'stable' | 'beta'
+    release_tag?: string
+    release_prerelease?: boolean
+  }
+  remote?: RemoteVersionInfo & {
+    tag_name?: string
+    name?: string
+    body?: string
+    prerelease?: boolean
+    asset_name?: string
+    asset_size?: number
+    html_url?: string
+  }
+  available_channels?: {
+    stable?: ReleaseChannelSummary | null
+    beta?: ReleaseChannelSummary | null
+  }
   commits?: UpdateCommitItem[]
   recent_commits?: UpdateCommitItem[]
   changed_files?: UpdateChangedFileItem[]
@@ -229,18 +261,30 @@ export interface SystemUpdateCheckResponse {
 
 export interface SystemUpdateApplyResponse {
   ok: boolean
+  protocol_version?: number
+  source?: 'release' | 'branch'
+  channel?: 'stable' | 'beta'
+  bootstrapped?: boolean
   repo: string
   branch: string
-  remote?: RemoteVersionInfo
+  remote?: RemoteVersionInfo & {
+    tag_name?: string
+    name?: string
+    prerelease?: boolean
+  }
   updated_count: number
   unchanged_count?: number
   skipped_count: number
+  removed_count?: number
   updated_files?: string[]
+  removed_files?: string[]
   failed_files: string[]
   extension_updated: boolean
   extension_changed_files?: string[]
   deps_updated: boolean
   deps_changed_files?: string[]
+  signer_updated?: boolean
+  signer_check?: { ok?: boolean; engine?: string; mode?: string; error?: string } | null
   restarting?: boolean
   error?: string
 }

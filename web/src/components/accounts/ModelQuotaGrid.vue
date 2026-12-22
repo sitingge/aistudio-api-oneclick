@@ -98,6 +98,27 @@ const hiddenCount = computed(() => Math.max(0, modelEntries.value.length - visib
 function togglePin(key: string) {
   pinnedModel.value = pinnedModel.value === key ? '' : key
 }
+
+function fmtCooldown(seconds: number): string {
+  const s = Math.max(0, Math.round(seconds))
+  if (s < 60) return `${s}s`
+  const h = Math.floor(s / 3600)
+  const m = Math.floor((s % 3600) / 60)
+  const rem = s % 60
+  if (h > 0) return m > 0 ? `${h}h${m}m` : `${h}h`
+  return rem > 0 ? `${m}m${rem}s` : `${m}m`
+}
+
+function limitBadgeOf(detail: ModelDailyDetail | null): string {
+  return detail?.last_limit_badge || '429'
+}
+
+function limitTooltipOf(detail: ModelDailyDetail | null): string {
+  const parts = ['点击重置该模型锁定']
+  if (detail?.last_limit_badge) parts.push(`类型: ${detail.last_limit_badge}`)
+  if (detail?.last_limit_reason) parts.push(detail.last_limit_reason)
+  return parts.join(' · ')
+}
 </script>
 
 <template>
@@ -215,11 +236,11 @@ function togglePin(key: string) {
             v-if="item.cooldown > 0"
             type="button"
             class="px-2 py-0.5 rounded-md text-[10px] font-medium bg-rose-50 text-rose-700 hover:bg-rose-100 border border-rose-200 cursor-pointer flex items-center gap-1"
-            title="点击重置该模型锁定"
+            :title="limitTooltipOf(item.detail)"
             @click="emit('clearModel', item.key)"
           >
             <RotateCcw class="w-2.5 h-2.5" />
-            <span>429 ({{ item.cooldown }}s)</span>
+            <span>{{ limitBadgeOf(item.detail) }} ({{ fmtCooldown(item.cooldown) }})</span>
           </button>
           <span
             v-else-if="item.drip"

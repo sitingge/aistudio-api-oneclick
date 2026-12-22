@@ -538,7 +538,7 @@ def _thinking_config_explicitly_disables(value: object) -> bool:
     return bool(
         raw_budget is not None
         and not isinstance(raw_budget, bool)
-        and int(str(raw_budget)) <= 0
+        and int(str(raw_budget)) == 0
     )
 
 
@@ -585,7 +585,11 @@ def _normalize_gemini_thinking_config(
     budget: int | None = None
     if raw_budget is not None and not isinstance(raw_budget, bool):
         budget = int(str(raw_budget))
-        if gemini4 and budget <= 0:
+        if budget < -1:
+            raise ValueError(
+                f"thinkingBudget must be -1 (dynamic) or >= 0, got {budget}"
+            )
+        if gemini4 and budget == 0:
             raise ValueError(
                 f"Thinking cannot be disabled (thinkingBudget={budget}) on gemini-4 models"
             )

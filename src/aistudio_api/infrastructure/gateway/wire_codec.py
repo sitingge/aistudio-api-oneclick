@@ -33,13 +33,13 @@ from .wire_types import (
 )
 
 _LONG_OUTPUT_CAPABILITY_MODEL_RE = re.compile(
-    r"^(?:models/)?gemini-4(?:-(?:argon|carbon|hydrogen|neon))?(?:-google)?$",
+    r"^(?:models/)?gemini-(?:4(?:-(?:argon|carbon|hydrogen|neon))?|helium)(?:-google)?$",
     re.IGNORECASE,
 )
 
 
 def _supports_long_output_capability(model: str | None) -> bool:
-    """Return True if model belongs to Gemini 4 series supporting gc[45] long-output flag."""
+    """Return True if model belongs to Gemini 4 / Helium series supporting gc[45] long-output flag."""
     if not model:
         return False
     lowered = model.strip().lower()
@@ -47,7 +47,7 @@ def _supports_long_output_capability(model: str | None) -> bool:
         return True
     return any(
         token in lowered
-        for token in ("argon", "carbon", "hydrogen", "neon", "gemini-4")
+        for token in ("argon", "carbon", "hydrogen", "helium", "neon", "gemini-4")
     )
 
 

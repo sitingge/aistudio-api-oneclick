@@ -17,6 +17,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main():
+    from aistudio_api.infrastructure.utils.logger import (
+        disable_windows_console_quick_edit,
+    )
+
+    disable_windows_console_quick_edit()
     parser = build_parser()
     args = parser.parse_args()
 

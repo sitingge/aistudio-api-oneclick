@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 
+from .jspb_utils import normalize_sparse_jspb
+from .quota_error_parser import QuotaErrorInfo, parse_quota_error_info
+
 
 class AistudioError(Exception):
     pass
@@ -22,7 +25,11 @@ class AccountVerificationRequiredError(AuthError):
 
 
 class AccountRestrictedError(AuthError):
-    """账号在 AI Studio 服务受限 (servicerestricted / 地区或账户受限)。"""
+    """账号在 AI Studio 服务受限 (servicerestricted / 账户受限)。"""
+
+
+class RegionNotSupportedError(AistudioError):
+    """当前出口代理节点地区不受 Google AI Studio 支持（与账号本身无关，绝不禁用账号）。"""
 
 
 class StaleSessionError(AistudioError):
@@ -30,7 +37,16 @@ class StaleSessionError(AistudioError):
 
 
 class UsageLimitExceeded(AistudioError):
-    pass
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        quota_info: QuotaErrorInfo | None = None,
+        raw_body: str = "",
+    ) -> None:
+        self.quota_info = quota_info
+        self.raw_body = raw_body
+        super().__init__(message)
 
 
 class RequestError(AistudioError):
@@ -68,10 +84,7 @@ def parse_upstream_grpc_error(raw_response: str) -> tuple[int | None, str]:
     if not raw_response:
         return None, ""
     text = raw_response.strip()
-
-    normalized = text
-    if normalized.startswith("[,"):
-        normalized = "[null," + normalized[2:]
+    normalized = normalize_sparse_jspb(text)
 
     try:
         data = json.loads(normalized)
@@ -173,16 +186,55 @@ def is_account_verification_required_payload(text: str) -> bool:
     )
 
 
-def is_account_restricted_payload(text: str) -> bool:
-    """检测响应或 WAA 诊断是否表明账号被 AI Studio 服务级限制拦截。"""
+def is_region_restricted_payload(text: str) -> bool:
+    """检测响应或 WAA 诊断是否表明当前代理出口地区不受 AI Studio 支持（非账号本身封禁）。"""
     if not text:
+        return False
+    lower = text.lower()
+    return (
+        "user location is not supported" in lower
+        or "available-regions" in lower
+        or "not available in your country" in lower
+        or "not available in your region" in lower
+        or "region is not supported" in lower
+        or "country/region" in lower
+        or "不支持当前出口地区" in text
+        or "当前出口节点地区不受" in text
+    )
+
+
+def is_account_restricted_payload(text: str) -> bool:
+    """检测响应或 WAA 诊断是否表明账号本身被 AI Studio 服务级限制拦截。"""
+    if not text:
+        return False
+    if is_region_restricted_payload(text):
         return False
     lower = text.lower()
     return (
         "servicerestricted" in lower
         or "myaccount.google.com/restrictions" in lower
-        or "available-regions" in lower
-        or "不支持当前出口地区或账户" in text
+        or "account is restricted" in lower
+    )
+
+
+def is_quota_counting_503_payload(text: str) -> bool:
+    """识别计入账号额度的上游高负载 503 报错文本。"""
+    if not text:
+        return False
+    lower = text.lower()
+    return (
+        "this model is currently experiencing high demand" in lower
+        or "spikes in demand are usually temporary" in lower
+        or "the model is overloaded" in lower
+    )
+
+
+def is_quota_counting_503_error(exc: Exception) -> bool:
+    """判断异常是否为需要计入额度且禁止重试的特定高负载 503 错误。"""
+    return (
+        isinstance(exc, RequestError)
+        and exc.status == 503
+        and is_quota_counting_503_payload(str(exc))
     )
 
 
@@ -199,8 +251,17 @@ def classify_error(
         )
     grpc_code, msg = parse_upstream_grpc_error(body)
     clean_msg = msg or body[:200]
+    if is_region_restricted_payload(clean_msg) or is_region_restricted_payload(body):
+        return RegionNotSupportedError(
+            f"当前出口节点地区不受 AI Studio 支持，请切换代理节点后重试: {clean_msg}"
+        )
     if grpc_code == 8 or status == 429:
-        return UsageLimitExceeded(f"配额耗尽: {clean_msg}")
+        quota_info = parse_quota_error_info(clean_msg, body)
+        return UsageLimitExceeded(
+            f"配额耗尽: {clean_msg}",
+            quota_info=quota_info,
+            raw_body=body,
+        )
     if grpc_code == 16 or status == 401:
         return SessionExpiredError(f"认证失效 (HTTP 401): {clean_msg}")
     if grpc_code == 7 or status == 403:

@@ -37,6 +37,13 @@ const showFiles = ref(false)
 const errorMsg = ref('')
 const data = ref<SystemUpdateCheckResponse | null>(props.initialData ?? null)
 const applyResult = ref<SystemUpdateApplyResponse | null>(null)
+const selectedChannel = ref<'stable' | 'beta'>(
+  props.initialData?.channel === 'beta' || props.initialData?.local?.channel === 'beta'
+    ? 'beta'
+    : 'stable',
+)
+
+const isReleaseMode = computed(() => data.value?.source === 'release')
 
 const appVersionLabel = computed(() => {
   const v = data.value?.app_version || data.value?.local?.app_version || '0.1.0'
@@ -44,13 +51,23 @@ const appVersionLabel = computed(() => {
 })
 
 const localVersionTag = computed(() => {
+  const tag = data.value?.local?.release_tag
+  if (tag) return tag
   const sha = data.value?.local?.short_sha
   return sha ? `${appVersionLabel.value} (${sha})` : appVersionLabel.value
 })
 
 const remoteVersionTag = computed(() => {
+  const tag = data.value?.remote?.tag_name
+  if (tag) return tag
   const sha = data.value?.remote?.short_sha
   return sha ? `${appVersionLabel.value} (${sha})` : '--'
+})
+
+const remoteAssetSizeLabel = computed(() => {
+  const bytes = data.value?.remote?.asset_size
+  if (!bytes || bytes <= 0) return ''
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 })
 
 const displayCommits = computed(() => {
@@ -63,10 +80,10 @@ const displayCommits = computed(() => {
 
 const repoUrl = computed(() => {
   if (data.value?.repo_url) return data.value.repo_url
-  if (data.value?.repo && data.value?.branch) {
-    return `https://github.com/${data.value.repo}/commits/${data.value.branch}`
+  if (data.value?.repo) {
+    return `https://github.com/${data.value.repo}/releases`
   }
-  return 'https://github.com/sitingge/aistudio-api-oneclick/commits/save'
+  return 'https://github.com/sitingge/aistudio-api-oneclick/releases'
 })
 
 function sourceLabel(source?: string): string {
@@ -109,12 +126,16 @@ function fileStatusMeta(status: string): { label: string; cls: string } {
   }
 }
 
-async function runCheck() {
+async function runCheck(overrideChannel?: 'stable' | 'beta') {
   loading.value = true
   errorMsg.value = ''
   try {
-    const res = await systemApi.checkUpdate(false)
+    const reqChannel = overrideChannel ?? selectedChannel.value
+    const res = await systemApi.checkUpdate(false, reqChannel)
     data.value = res
+    if (res.channel === 'beta' || res.channel === 'stable') {
+      selectedChannel.value = res.channel
+    }
     emit('checked', res)
     if (!res.ok) {
       errorMsg.value = res.error || '无法连接上游仓库检查更新'
@@ -124,6 +145,14 @@ async function runCheck() {
   } finally {
     loading.value = false
   }
+}
+
+function switchChannel(ch: 'stable' | 'beta') {
+  if (loading.value || applying.value || restarting.value) return
+  if (selectedChannel.value === ch && data.value?.channel === ch) return
+  selectedChannel.value = ch
+  applyResult.value = null
+  void runCheck(ch)
 }
 
 async function waitForGatewayRestart() {
@@ -159,14 +188,14 @@ async function handleApplyUpdate() {
   applyResult.value = null
   restartStatusText.value = ''
   try {
-    const res = await systemApi.applyUpdate()
+    const res = await systemApi.applyUpdate(selectedChannel.value)
     applyResult.value = res
     if (res.restarting) {
       toast.success(`本次实际更新 ${res.updated_count} 个文件，服务正在自动重启...`)
       void waitForGatewayRestart()
     } else {
       toast.success(`本次实际更新 ${res.updated_count} 个文件，请重启服务后生效`)
-      await runCheck()
+      await runCheck(selectedChannel.value)
     }
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : '拉取更新失败'
@@ -185,7 +214,12 @@ watch(
       if (props.initialData && !data.value) {
         data.value = props.initialData
       }
-      void runCheck()
+      const detectedCh =
+        data.value?.channel ?? data.value?.local?.channel ?? props.initialData?.channel
+      if (detectedCh === 'beta' || detectedCh === 'stable') {
+        selectedChannel.value = detectedCh
+      }
+      void runCheck(detectedCh === 'beta' || detectedCh === 'stable' ? detectedCh : undefined)
     }
   },
 )
@@ -199,6 +233,48 @@ watch(
     @update:model-value="emit('update:modelValue', $event)"
   >
     <div class="space-y-4 text-sm">
+      <!-- Release 更新通道切换 -->
+      <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-50/70 dark:bg-slate-800/50 px-3.5 py-2.5">
+        <div class="space-y-0.5">
+          <div class="text-xs font-semibold text-slate-800 dark:text-slate-100">更新通道（GitHub Releases）</div>
+          <div class="text-[11px] text-slate-500 dark:text-slate-400">
+            {{
+              selectedChannel === 'beta'
+                ? '测试版通道：自动跟进最新测试版；当测试版转正发布新版稳定版时，自动跟进最新稳定版'
+                : '稳定版通道：仅跟进正式稳定版（SpiderMonkey 152），不自动接收测试版'
+            }}
+          </div>
+        </div>
+        <div class="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-0.5 text-xs shrink-0">
+          <button
+            type="button"
+            :disabled="loading || applying || restarting"
+            :class="[
+              'px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer disabled:opacity-50',
+              selectedChannel === 'stable'
+                ? 'bg-brand-600 text-white shadow-xs'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800',
+            ]"
+            @click="switchChannel('stable')"
+          >
+            稳定版
+          </button>
+          <button
+            type="button"
+            :disabled="loading || applying || restarting"
+            :class="[
+              'px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer disabled:opacity-50',
+              selectedChannel === 'beta'
+                ? 'bg-amber-500 text-white shadow-xs'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800',
+            ]"
+            @click="switchChannel('beta')"
+          >
+            测试版
+          </button>
+        </div>
+      </div>
+
       <!-- 顶部状态横幅 -->
       <div
         v-if="loading && !data"
@@ -236,7 +312,13 @@ watch(
               {{ data.has_update ? '发现上游新版本，可立即拉取更新' : '当前已是最新版本' }}
             </div>
             <div class="text-[11px] opacity-80">
-              上游仓库：{{ data.repo }}（分支：{{ data.branch }}）
+              <template v-if="isReleaseMode">
+                更新源：{{ data.repo }} Releases（当前目标：{{ data.effective_release_label || (selectedChannel === 'beta' ? '测试版' : '稳定版') }}
+                <template v-if="remoteAssetSizeLabel"> · {{ remoteAssetSizeLabel }}</template>）
+              </template>
+              <template v-else>
+                上游仓库：{{ data.repo }}（分支：{{ data.branch }}）
+              </template>
             </div>
           </div>
         </div>
@@ -409,11 +491,11 @@ watch(
           class="inline-flex items-center gap-1 text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-brand-600 dark:hover:text-brand-400"
         >
           <ExternalLink class="w-3.5 h-3.5" />
-          <span>查看 GitHub 提交记录</span>
+          <span>{{ isReleaseMode ? '查看 GitHub Releases' : '查看 GitHub 提交记录' }}</span>
         </a>
 
         <div class="flex items-center gap-2">
-          <Button variant="outline" size="sm" :loading="loading" :disabled="applying || restarting" @click="runCheck">
+          <Button variant="outline" size="sm" :loading="loading" :disabled="applying || restarting" @click="runCheck()">
             <RefreshCw class="w-3.5 h-3.5" />
             <span>重新检查</span>
           </Button>
