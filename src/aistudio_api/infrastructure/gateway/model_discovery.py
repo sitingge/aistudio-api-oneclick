@@ -1061,6 +1061,12 @@ class ModelDiscoveryService:
                     "ListModels 网络异常，检测到代理变更(%s)，自动重试一次",
                     new_proxy or "直连/TUN",
                 )
+                try:
+                    from aistudio_api.infrastructure.waa.daemon import sync_signer_proxy
+
+                    await sync_signer_proxy(new_proxy)
+                except Exception:
+                    pass
                 return await _run_with_proxy(new_proxy)
             raise first_err
 

@@ -332,6 +332,24 @@ class LocalSignerProcess:
         """Query local IPC signer health and active worker count."""
         return await self.request("health", timeout=timeout)
 
+    async def sync_proxy(self, new_proxy: str | None) -> bool:
+        """Stop the running waa-signer when its active egress proxy differs from ``new_proxy``."""
+        normalized = (new_proxy or "").strip() or None
+        if not self.is_running or normalized == self._active_proxy:
+            return False
+        self._ensure_loop_primitives()
+        assert self._start_lock is not None
+        async with self._start_lock:
+            if not self.is_running or normalized == self._active_proxy:
+                return False
+            logger.info(
+                "同步切换 waa-signer 出口代理: %s -> %s（停止旧签名进程待下次重建）",
+                self._active_proxy or "直连/TUN",
+                normalized or "直连/TUN",
+            )
+            await self.stop()
+            return True
+
     async def stop(self) -> None:
         """Gracefully shut down the local waa-signer child process."""
         proc = self._proc
@@ -410,6 +428,13 @@ async def ensure_signer_ready() -> None:
         await get_signer_process().ensure_started()
     except Exception as exc:
         logger.warning("预启动本地 WAA IPC 签名进程失败（将在首次请求时重试）: %s", exc)
+
+
+async def sync_signer_proxy(new_proxy: str | None) -> bool:
+    """Stop shared waa-signer if running on a different proxy so next sign uses ``new_proxy``."""
+    if _signer_process is None:
+        return False
+    return await _signer_process.sync_proxy(new_proxy)
 
 
 async def stop_signer_daemon() -> None:

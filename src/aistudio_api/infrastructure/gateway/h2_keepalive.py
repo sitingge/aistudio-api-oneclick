@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import socket
 import struct
 import time
@@ -12,14 +13,35 @@ from aistudio_api.infrastructure.utils.logger import get_logger
 
 logger = get_logger("h2_keepalive")
 
-# 上游长思考/长工具调用无数据时，每 25s 发送一次端到端 HTTP/2 PING 帧（穿透代理与 NAT），
+# 上游长思考/长工具调用无数据时，默认每 25s 发送一次端到端 HTTP/2 PING 帧（穿透代理与 NAT），
 # 防止中间代理、TUN 或 Google GFE 在 60s~120s 静默期强制断连导致静默假死或 502。
+# 可通过环境变量 AISTUDIO_H2_PING_INTERVAL（秒，<=0 关闭）和 AISTUDIO_TCP_KEEPALIVE（1/0）排障调整。
 H2_PING_INTERVAL_SECONDS = 25.0
 _h2_ping_installed = False
 
 
+def _tcp_keepalive_enabled() -> bool:
+    raw = (os.getenv("AISTUDIO_TCP_KEEPALIVE") or "1").strip().lower()
+    return raw not in ("0", "false", "off", "no")
+
+
+def _h2_ping_interval_seconds() -> float:
+    raw = (os.getenv("AISTUDIO_H2_PING_INTERVAL") or "").strip().lower()
+    if not raw:
+        return H2_PING_INTERVAL_SECONDS
+    if raw in ("0", "false", "off", "no"):
+        return 0.0
+    try:
+        val = float(raw)
+        return val if val > 0.0 else 0.0
+    except ValueError:
+        return H2_PING_INTERVAL_SECONDS
+
+
 def _build_keepalive_socket_options() -> list[tuple[int, int, int]]:
     """Build portable TCP SO_KEEPALIVE socket options for long-lived streams."""
+    if not _tcp_keepalive_enabled():
+        return []
     opts: list[tuple[int, int, int]] = [(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)]
     keepidle = getattr(socket, "TCP_KEEPIDLE", None) or getattr(
         socket, "TCP_KEEPALIVE", None
@@ -69,9 +91,15 @@ def _install_http2_ping_keepalive() -> None:
         _h2_ping_installed = True
         return
 
+    orig_read_incoming = getattr(conn_cls, "_read_incoming_data", None)
+
     async def _read_incoming_data_with_ping(
         self: object, request: httpcore.Request
     ) -> list[object]:
+        ping_interval = _h2_ping_interval_seconds()
+        if ping_interval <= 0.0 and callable(orig_read_incoming):
+            return await orig_read_incoming(self, request)  # type: ignore[misc]
+
         timeouts = request.extensions.get("timeout", {})
         total_timeout = timeouts.get("read", None)
         write_timeout = timeouts.get("write", 30.0)
@@ -93,11 +121,9 @@ def _install_http2_ping_keepalive() -> None:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise httpcore.ReadTimeout("Timed out reading HTTP/2 stream")
-                    slice_timeout: float | None = min(
-                        remaining, H2_PING_INTERVAL_SECONDS
-                    )
+                    slice_timeout: float | None = min(remaining, ping_interval)
                 else:
-                    slice_timeout = H2_PING_INTERVAL_SECONDS
+                    slice_timeout = ping_interval
 
                 try:
                     data = await self._network_stream.read(  # type: ignore[attr-defined]

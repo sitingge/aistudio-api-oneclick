@@ -37,6 +37,63 @@ logger = get_logger("transport")
 # 协议帧错乱、连接被重置。这类异常意味着「这条 TCP 已经死了」，不是请求本身有问题。
 _CONNECTION_LEVEL_ERRORS = (httpx.TransportError, OSError)
 
+# 仅短时间内断连才按旧连接复用闪断 / 代理热切自动补发，避免 600s 超时断连盲目整包重试变成 1200s。
+_STALE_RETRY_MAX_ELAPSED_SECONDS = 30.0
+_PROXY_CHANGE_RETRY_MAX_ELAPSED_SECONDS = 120.0
+
+
+def _is_force_direct_proxy(explicit_proxy_url: str | None) -> bool:
+    """判断当前是否显式要求强制直连（控制台强制直连 / AISTUDIO_PROXY=direct / 显式空串）。"""
+    if explicit_proxy_url == "":
+        return True
+    if explicit_proxy_url is None:
+        if getattr(settings, "_has_proxy_url_override", False) and not getattr(
+            settings, "_proxy_url_override", None
+        ):
+            return True
+        raw_explicit = (os.getenv("AISTUDIO_PROXY") or "").strip().lower()
+        if raw_explicit in ("none", "off", "direct", "disabled", "false"):
+            return True
+    return False
+
+
+def _build_env_proxy_mounts(
+    *,
+    use_http2: bool,
+    limits: httpx.Limits,
+    socket_options: list[tuple[int, int, int]] | None,
+) -> dict[str, httpx.AsyncBaseTransport] | None:
+    """显式传入 transport= 时 httpx 会跳过环境代理，按需保留 HTTPS_PROXY/HTTP_PROXY mounts。"""
+    try:
+        from httpx._utils import get_environment_proxies
+
+        env_proxies = get_environment_proxies()
+    except Exception:
+        return None
+    if not env_proxies:
+        return None
+    mounts: dict[str, httpx.AsyncBaseTransport] = {}
+    for pattern, proxy_url in env_proxies.items():
+        if not proxy_url:
+            continue
+        mounts[pattern] = httpx.AsyncHTTPTransport(
+            proxy=proxy_url,
+            http2=use_http2,
+            limits=limits,
+            socket_options=socket_options,
+        )
+    return mounts or None
+
+
+async def _sync_signer_proxy_after_switch(new_proxy: str | None) -> None:
+    """全局代理切换时同步停止旧出口 waa-signer，消除签名器与 HTTP 出口错位窗口。"""
+    try:
+        from aistudio_api.infrastructure.waa.daemon import sync_signer_proxy
+
+        await sync_signer_proxy(new_proxy)
+    except Exception:
+        pass
+
 
 def _http2_enabled() -> bool:
     """AISTUDIO_HTTP2=0 时退回 HTTP/1.1。
@@ -237,16 +294,27 @@ class HTTPStreamTransport:
             use_http2 = _http2_enabled() and not force_http1
             if use_http2:
                 _install_http2_ping_keepalive()
+            limits = httpx.Limits(
+                max_keepalive_connections=20,
+                max_connections=50,
+                keepalive_expiry=60.0,
+            )
+            sock_opts = _build_keepalive_socket_options() or None
             transport = httpx.AsyncHTTPTransport(
                 proxy=effective_proxy or None,
                 http2=use_http2,
-                limits=httpx.Limits(
-                    max_keepalive_connections=20,
-                    max_connections=50,
-                    keepalive_expiry=60.0,
-                ),
-                socket_options=_build_keepalive_socket_options(),
+                limits=limits,
+                socket_options=sock_opts,
             )
+            mounts = None
+            if effective_proxy is None and not _is_force_direct_proxy(
+                self._explicit_proxy_url
+            ):
+                mounts = _build_env_proxy_mounts(
+                    use_http2=use_http2,
+                    limits=limits,
+                    socket_options=sock_opts,
+                )
             self._client = httpx.AsyncClient(
                 timeout=httpx.Timeout(
                     timeout=None,
@@ -256,6 +324,7 @@ class HTTPStreamTransport:
                     pool=20.0,
                 ),
                 transport=transport,
+                mounts=mounts,
             )
         assert self._client is not None
         return self._client, reused
@@ -290,6 +359,10 @@ class HTTPStreamTransport:
             auth_file=auth_file,
             cookies=request_cookies,
         )
+        is_generate_content = url.endswith("/GenerateContent")
+        if is_generate_content:
+            # 禁用 gzip 整包压缩缓冲，让假流式/非流式 GenerateContent 持续收包，避免思考期 0 字节撞代理/GFE 超时。
+            merge_header_case_insensitive(clean_headers, "Accept-Encoding", "identity")
         logger.debug(
             "发送请求: url=%s, body_len=%d, u/%s",
             url,
@@ -299,32 +372,64 @@ class HTTPStreamTransport:
 
         force_http1 = False
         for attempt in range(2):
+            attempt_t0 = time.perf_counter()
             client, reused = await self._get_client(force_http1=force_http1)
+            status_received = False
             try:
-                resp = await client.post(
-                    url,
-                    headers=clean_headers,
-                    content=body.encode("utf-8", errors="replace"),
-                )
-                _sync_response_cookies(
-                    resp,
-                    auth_file=auth_file,
-                    cookies=request_cookies,
-                    expected_cookie_id=cookie_id,
-                )
+                if is_generate_content:
+                    body_buf = bytearray()
+                    async with client.stream(
+                        "POST",
+                        url,
+                        headers=clean_headers,
+                        content=body.encode("utf-8", errors="replace"),
+                    ) as resp:
+                        _sync_response_cookies(
+                            resp,
+                            auth_file=auth_file,
+                            cookies=request_cookies,
+                            expected_cookie_id=cookie_id,
+                        )
+                        status_received = True
+                        status_code = resp.status_code
+                        async for chunk in resp.aiter_bytes():
+                            if chunk:
+                                body_buf.extend(chunk)
+                    raw_content = bytes(body_buf)
+                else:
+                    resp = await client.post(
+                        url,
+                        headers=clean_headers,
+                        content=body.encode("utf-8", errors="replace"),
+                    )
+                    _sync_response_cookies(
+                        resp,
+                        auth_file=auth_file,
+                        cookies=request_cookies,
+                        expected_cookie_id=cookie_id,
+                    )
+                    status_received = True
+                    status_code = resp.status_code
+                    raw_content = resp.content
                 elapsed_ms = (time.perf_counter() - t0) * 1000
                 logger.debug(
                     "请求完成: status=%d, 耗时=%.1fms, 响应长度=%d",
-                    resp.status_code,
+                    status_code,
                     elapsed_ms,
-                    len(resp.content),
+                    len(raw_content),
                 )
-                return resp.status_code, resp.content
+                return status_code, raw_content
             except _CONNECTION_LEVEL_ERRORS as exc:
+                attempt_elapsed = time.perf_counter() - attempt_t0
                 err_detail = (
                     f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
                 )
-                logger.error("HTTP 请求失败(连接层): url=%s, error=%s", url, err_detail)
+                logger.error(
+                    "HTTP 请求失败(连接层): url=%s, elapsed=%.1fs, error=%s",
+                    url,
+                    attempt_elapsed,
+                    err_detail,
+                )
                 failed_proxy = (
                     self._client_proxy if isinstance(self._client_proxy, str) else None
                 )
@@ -340,18 +445,38 @@ class HTTPStreamTransport:
                             failed_proxy or "直连/TUN",
                             new_proxy or "直连/TUN",
                         )
+                        await _sync_signer_proxy_after_switch(new_proxy)
                 is_stale_h2_or_socks = isinstance(
                     exc, (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError)
                 )
-                if attempt == 0 and (proxy_changed or reused or is_stale_h2_or_socks):
+                can_retry_proxy = (
+                    proxy_changed
+                    and attempt_elapsed < _PROXY_CHANGE_RETRY_MAX_ELAPSED_SECONDS
+                )
+                can_retry_stale = (
+                    reused or is_stale_h2_or_socks
+                ) and attempt_elapsed < _STALE_RETRY_MAX_ELAPSED_SECONDS
+                if (
+                    not status_received
+                    and attempt == 0
+                    and (can_retry_proxy or can_retry_stale)
+                ):
                     if is_stale_h2_or_socks and failed_proxy and failed_proxy.startswith("socks"):
                         force_http1 = True
                     logger.info(
-                        "连接层断连（未收到响应），自动重建连接补发一次: reason=%s, force_http1=%s",
-                        "proxy_changed" if proxy_changed else "stale_connection",
+                        "连接层断连（未收到响应，耗时=%.1fs），自动重建连接补发一次: reason=%s, force_http1=%s",
+                        attempt_elapsed,
+                        "proxy_changed" if can_retry_proxy else "stale_connection",
                         force_http1,
                     )
                     continue
+                if attempt == 0 and (proxy_changed or reused or is_stale_h2_or_socks):
+                    logger.warning(
+                        "连接层断连不自动补发: elapsed=%.1fs, status_received=%s, proxy_changed=%s",
+                        attempt_elapsed,
+                        status_received,
+                        proxy_changed,
+                    )
                 raise TransportError(f"HTTP request failed: {err_detail}") from exc
             except Exception as exc:
                 err_detail = (
@@ -398,6 +523,7 @@ class HTTPStreamTransport:
 
         force_http1 = False
         for attempt in range(2):
+            attempt_t0 = time.perf_counter()
             client, reused = await self._get_client(force_http1=force_http1)
             resp = None
             status_emitted = False
@@ -429,10 +555,15 @@ class HTTPStreamTransport:
                 return
 
             except _CONNECTION_LEVEL_ERRORS as exc:
+                attempt_elapsed = time.perf_counter() - attempt_t0
                 err_detail = (
                     f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
                 )
-                logger.warning("流式传输异常(连接层): %s", err_detail)
+                logger.warning(
+                    "流式传输异常(连接层, elapsed=%.1fs): %s",
+                    attempt_elapsed,
+                    err_detail,
+                )
                 failed_proxy = (
                     self._client_proxy if isinstance(self._client_proxy, str) else None
                 )
@@ -448,22 +579,39 @@ class HTTPStreamTransport:
                             failed_proxy or "直连/TUN",
                             new_proxy or "直连/TUN",
                         )
+                        await _sync_signer_proxy_after_switch(new_proxy)
                 is_stale_h2_or_socks = isinstance(
                     exc, (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError)
                 )
+                can_retry_proxy = (
+                    proxy_changed
+                    and attempt_elapsed < _PROXY_CHANGE_RETRY_MAX_ELAPSED_SECONDS
+                )
+                can_retry_stale = (
+                    reused or is_stale_h2_or_socks
+                ) and attempt_elapsed < _STALE_RETRY_MAX_ELAPSED_SECONDS
                 if (
                     not status_emitted
                     and attempt == 0
-                    and (proxy_changed or reused or is_stale_h2_or_socks)
+                    and (can_retry_proxy or can_retry_stale)
                 ):
                     if is_stale_h2_or_socks and failed_proxy and failed_proxy.startswith("socks"):
                         force_http1 = True
                     logger.info(
-                        "流式握手阶段连接断连（尚未收到响应头），自动重建连接补发一次: reason=%s, force_http1=%s",
-                        "proxy_changed" if proxy_changed else "stale_connection",
+                        "流式握手阶段连接断连（尚未收到响应头，耗时=%.1fs），自动重建连接补发一次: reason=%s, force_http1=%s",
+                        attempt_elapsed,
+                        "proxy_changed" if can_retry_proxy else "stale_connection",
                         force_http1,
                     )
                     continue
+                if not status_emitted and attempt == 0 and (
+                    proxy_changed or reused or is_stale_h2_or_socks
+                ):
+                    logger.warning(
+                        "流式握手断连超过闪断补发阈值，不再自动重发: elapsed=%.1fs, proxy_changed=%s",
+                        attempt_elapsed,
+                        proxy_changed,
+                    )
                 yield ("error", err_detail)
                 return
             except Exception as exc:
