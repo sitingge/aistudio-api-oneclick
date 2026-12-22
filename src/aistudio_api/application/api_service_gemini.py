@@ -1488,7 +1488,7 @@ async def _do_generate_content(
                         break
                 else:
                     ordinary_attempt += 1
-                if isinstance(exc, SessionExpiredError):
+                if isinstance(bind_exc, SessionExpiredError):
                     auth_manager.force_recreate_signer = True
                 auth_manager.current_prepared = None
                 auth_manager.pinned_ctx = None
@@ -2288,14 +2288,17 @@ def _build_gemini_streaming_response(
                                 UsageLimitExceeded,
                                 AccountVerificationRequiredError,
                                 AccountRestrictedError,
+                                SessionExpiredError,
+                                StaleSessionError,
+                                AuthError,
                             ),
                         ):
                             failover_attempts += 1
                             if failover_attempts >= MAX_RETRIES:
-                                raise
+                                break
                         else:
                             ordinary_attempt += 1
-                        if isinstance(exc, SessionExpiredError):
+                        if isinstance(bind_exc, SessionExpiredError):
                             auth_manager.force_recreate_signer = True
                         auth_manager.current_prepared = None
                         auth_manager.pinned_ctx = None

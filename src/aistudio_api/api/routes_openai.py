@@ -1424,7 +1424,11 @@ async def _fake_responses_stream_response(
     request: Request | None = None,
 ) -> StreamingResponse:
     """假流式 / 抗截断变体在 /v1/responses 下的完整结果切片推送。"""
-    from aistudio_api.application.api_service_gemini import generate_complete
+    from aistudio_api.application.api_service_gemini import (
+        _close_generation_task,
+        _RequestStreamingResponse,
+        generate_complete,
+    )
 
     response_id = f"resp_{uuid.uuid4().hex[:24]}"
     created_at = int(time.time())
@@ -1659,11 +1663,15 @@ async def _fake_responses_stream_response(
         finally:
             await _close_generation_task(gen_task)
 
-    return _RequestStreamingResponse(
-        event_stream(),
-        media_type="text/event-stream",
-        generation_task=gen_task,
-    )
+    try:
+        return _RequestStreamingResponse(
+            event_stream(),
+            media_type="text/event-stream",
+            generation_task=gen_task,
+        )
+    except Exception:
+        await _close_generation_task(gen_task)
+        raise
 
 
 @router.post("/v1/responses/", include_in_schema=False)
