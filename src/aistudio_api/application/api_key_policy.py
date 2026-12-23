@@ -27,7 +27,7 @@ import yaml
 from fastapi import HTTPException, Request
 
 from aistudio_api.config import resolve_data_dir
-from aistudio_api.infrastructure.utils.common import atomic_write_json
+from aistudio_api.infrastructure.utils.common import atomic_write_json, atomic_write_text
 from aistudio_api.infrastructure.utils.logger import get_logger
 
 logger = get_logger("api_key_policy")
@@ -146,16 +146,34 @@ def is_api_key_expired(record: dict[str, Any], *, now_ts: float | None = None) -
 
 
 def normalize_policy_model_id(model_id: str | None) -> str:
-    """将客户端请求的模型名（可能带 models/ 前缀或增强/思考/图片后缀）归一化为基础模型本名。"""
+    """将客户端请求的模型名（可能带 models/ 前缀、增强/思考/图片后缀或 model_aliases 别名）归一化为真实基础模型本名。"""
     from aistudio_api.application.enhancements import split_model_flags
-    from aistudio_api.infrastructure.gateway.model_defaults import normalize_model_name
+    from aistudio_api.infrastructure.gateway.model_defaults import (
+        get_configured_model_aliases,
+        normalize_model_name,
+    )
 
     raw = str(model_id or "").strip().removeprefix("models/")
     if not raw:
         return ""
     base, _, _ = split_model_flags(raw)
     cleaned = (base or raw).strip().removeprefix("models/")
-    # 兼容 model_aliases 映射后的目标基础名
+    # 先按 model_aliases.mapping 解析用户自定义别名（如 gpt-5 -> gemini-4-argon），防止通过别名绕过单模型限额
+    try:
+        alias_cfg = get_configured_model_aliases()
+        mapping = alias_cfg.get("mapping") if isinstance(alias_cfg, dict) else None
+        if isinstance(mapping, dict):
+            lowered = cleaned.lower()
+            for alias_k, alias_v in mapping.items():
+                if str(alias_k).strip().removeprefix("models/").lower() == lowered:
+                    target = str(alias_v).strip().removeprefix("models/")
+                    if target:
+                        target_base, _, _ = split_model_flags(target)
+                        cleaned = (target_base or target).strip().removeprefix("models/")
+                    break
+    except Exception:
+        pass
+    # 再按规范化模型名归一
     try:
         mapped = normalize_model_name(cleaned)
         if mapped:
@@ -778,9 +796,9 @@ def purge_expired_api_keys(
             serialize_api_key_record_for_yaml(r) for r in updated_records
         ]
         try:
-            resolved.write_text(
+            atomic_write_text(
+                resolved,
                 yaml.dump(parsed, allow_unicode=True, sort_keys=False),
-                encoding="utf-8",
             )
             invalidate_config_cache()
         except Exception as exc:
@@ -789,10 +807,9 @@ def purge_expired_api_keys(
 
         for rec in newly_expired:
             k_val = str(rec.get("key") or "")
-            if k_val:
-                api_key_usage_store.reset_usage(k_val)
+            # 过期仅停用保留记录，不清空历史累计用量（续期后总次数限额仍继续生效；只有真正删除 Key 时才清零）
             logger.info(
-                "API Key 已过期并自动停用（保留记录以防回退免密）: 备注=%s, 前缀=%s, 过期时间=%s",
+                "API Key 已过期并自动停用（保留记录与历史用量）: 备注=%s, 前缀=%s, 过期时间=%s",
                 rec.get("name") or "API Key",
                 k_val[:8] + "...",
                 rec.get("expires_at") or "",

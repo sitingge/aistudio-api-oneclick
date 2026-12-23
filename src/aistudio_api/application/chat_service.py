@@ -131,44 +131,78 @@ def _resolve_schema_type_code(schema: dict[str, object]) -> tuple[int, str, bool
     return type_code, schema_type, is_nullable
 
 
+def _is_required_only_schema_branch(sub: object) -> bool:
+    """判断 anyOf/oneOf/allOf 分支是否只写了 required 约束而没有任何类型/属性定义（Gemini 400 不接受这种分支）。"""
+    if not isinstance(sub, dict):
+        return False
+    structural_keys = (
+        "type",
+        "properties",
+        "items",
+        "prefixItems",
+        "prefix_items",
+        "enum",
+        "const",
+        "anyOf",
+        "any_of",
+        "oneOf",
+        "one_of",
+        "allOf",
+        "all_of",
+        "not",
+        "not_",
+        "$ref",
+    )
+    return "required" in sub and not any(k in sub for k in structural_keys)
+
+
 def _encode_schema_combiners(
     schema: dict[str, object], wire: JspbArray, include_required: bool
 ) -> None:
     one_of = schema.get("oneOf") or schema.get("one_of")
     if isinstance(one_of, list) and one_of:
-        wire[SchemaIndex.ONE_OF] = [
+        encoded_one = [
             encode_schema_to_wire(
                 sub if isinstance(sub, dict) else {},
                 include_required=include_required,
                 _refs_expanded=True,
             )
             for sub in one_of
-            if isinstance(sub, dict) or sub is True
+            if (isinstance(sub, dict) and not _is_required_only_schema_branch(sub))
+            or sub is True
         ]
+        if encoded_one:
+            wire[SchemaIndex.ONE_OF] = encoded_one
 
     any_of = schema.get("anyOf") or schema.get("any_of")
     if isinstance(any_of, list) and any_of:
-        wire[SchemaIndex.ANY_OF] = [
+        encoded_any = [
             encode_schema_to_wire(
                 sub if isinstance(sub, dict) else {},
                 include_required=include_required,
                 _refs_expanded=True,
             )
             for sub in any_of
-            if isinstance(sub, dict) or sub is True
+            if (isinstance(sub, dict) and not _is_required_only_schema_branch(sub))
+            or sub is True
         ]
+        if encoded_any:
+            wire[SchemaIndex.ANY_OF] = encoded_any
 
     all_of = schema.get("allOf") or schema.get("all_of")
     if isinstance(all_of, list) and all_of:
-        wire[SchemaIndex.ALL_OF] = [
+        encoded_all = [
             encode_schema_to_wire(
                 sub if isinstance(sub, dict) else {},
                 include_required=include_required,
                 _refs_expanded=True,
             )
             for sub in all_of
-            if isinstance(sub, dict) or sub is True
+            if (isinstance(sub, dict) and not _is_required_only_schema_branch(sub))
+            or sub is True
         ]
+        if encoded_all:
+            wire[SchemaIndex.ALL_OF] = encoded_all
 
     not_schema = schema.get("not") or schema.get("not_")
     if isinstance(not_schema, dict):
@@ -382,7 +416,20 @@ def encode_schema_to_wire(
 
     required = schema.get("required")
     if include_required and isinstance(required, (list, tuple, set)):
-        wire[SchemaIndex.REQUIRED] = [str(x) for x in required]
+        # Gemini 强制要求 required 中的每个字段都必须存在于 properties 中，否则报 400
+        if isinstance(properties, dict):
+            valid_prop_names = {
+                str(name)
+                for name, prop in properties.items()
+                if isinstance(prop, dict) or prop is True
+            }
+            filtered_req = [
+                str(x) for x in required if str(x) in valid_prop_names
+            ]
+        else:
+            filtered_req = []
+        if filtered_req:
+            wire[SchemaIndex.REQUIRED] = filtered_req
 
     min_props = schema.get("minProperties", schema.get("min_properties"))
     if isinstance(min_props, int):
@@ -982,9 +1029,17 @@ def normalize_gemini_request(
                 }
             if part.text is not None:
                 is_thought = bool(part.thought)
+                clean_text = part.text
+                try:
+                    clean_text.encode("utf-8")
+                except UnicodeEncodeError:
+                    clean_text = "".join(
+                        "\ufffd" if 0xD800 <= ord(ch) <= 0xDFFF else ch
+                        for ch in clean_text
+                    )
                 parts.append(
                     AistudioPart(
-                        text=part.text,
+                        text=clean_text,
                         thought=is_thought,
                         thought_signature=part.thoughtSignature,
                         speech_metadata=sm_dict,

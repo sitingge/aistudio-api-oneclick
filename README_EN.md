@@ -14,16 +14,17 @@
 </p>
 
 <p align="center">
-  <a href="./README.md">中文文档</a>
+  <a href="./README.md">中文文档</a> ·
+  <a href="./CHANGELOG.md">Changelog &amp; Fix History (更新与修复日志)</a>
 </p>
 
-> **Recent Updates (2026-12-22 · `v2026.12.22.2`)**
+> **Recent Updates (2026-12-23 · `v2026.12.23.7`)** · [View Full Changelog (CHANGELOG.md)](./CHANGELOG.md)
 >
-> - **Dual-Channel Releases & In-Place Switching (Stable ↔ Beta)**: Both the Web Console ("Check for Updates") and launcher now pull from GitHub Releases, supporting one-click in-place switching between **Stable (SpiderMonkey 152)** and **Beta (Firefox 159 / SpiderMonkey 159 uTLS `rpc.send`)** while preserving all accounts and configs, with same-tag refresh detection and automatic service restart.
-> - **Beta FF159 Architecture & Concurrency Fix**: Beta upgrades `waa-signer` to Firefox 159 / SpiderMonkey 159 with uTLS-backed `rpc.send` (unifying WAA proof, headers, UA, and TLS fingerprint) and digest-only IPC (`pagePrompt + SHA-256`) for long contexts; fixes same-account `rpc.send` concurrency serialization and parallelizes cold-start RPCs.
-> - **Granular API Key Policies, Templates & Batch Creation**: Configure per-key allowed models, per-model/daily/total/RPM limits, and automatic expiry cleanup; save reusable policy templates and batch-create up to 200 keys. Key-level `429` rate limits no longer trigger upstream Google account cooldowns.
-> - **SWR Background Model Discovery & Exact Latency Breakdown**: Upstream model catalog warms up in the background on startup and refreshes asynchronously via Stale-While-Revalidate (0 ms latency for active chats when expired). Real-time activity records now display **cache-hit tokens / percentage** and an exact **latency breakdown** (pre-sign prep, hot/cold WAA signing, upstream wait, and generation time).
-> - **Windows Hang Fixes & Risk Hardening**: Disables Windows console QuickEdit mode (preventing full event-loop freezes), cleans zombie listeners before restart (`WinError 10048`), adds HTTP/2 PING (25s) + TCP `SO_KEEPALIVE` for long-thinking streams, handles overload `503` without burning quota, isolates `RegionNotSupportedError`, parses Google `429` JSPB details into UI badges, supports dynamic thinking & `xhigh`, and updates Chrome/Edge & Firefox sync extensions to **v2.3.3** (owner-browser silent refresh & ghost-profile cleanup).
+> - **32 Stability, Protocol & Fault-Tolerance Fixes (`v2026.12.23.7`)**: Prevents false 401 when model replies mention Google login URLs, avoids false captcha locks on HTTP 400 tool errors, preserves daily 429 quota cooldowns during cookie sync/keepalive/refresh, auto-recovers corrupted `registry.json` from `meta.json`, preserves cached exclusive models on partial tier discovery failures, adds 15s SSE keepalive & cached-token tracking to native Gemini fake-streams, splits tool-returned images into real `inlineData`, enforces `text -> image -> tool` streaming order, opens a new message for post-tool text in `/v1/responses`, blocks alias bypass of per-model API key limits, preflights updates before stopping `waa-signer`, supports Netscape `#HttpOnly_` & comment headers, and switches all `config.yaml` writes to atomic replacement.
+> - **Security & Multi-Round Hardening (`v2026.12.23.1 ~ .6`)**: Keeps expired keys disabled instead of reverting to open access; upgrades sync extensions to **v2.3.4** (email verification on account switch, UTF-8 Chinese web-password headers, consent-gated version mismatch alerts on startup/update only); caps `$defs` schema expansion, eliminates experimental-routing switch deadlocks, and fixes multi-tool streaming indices.
+> - **Dual-Channel Releases & In-Place Switching (Stable ↔ Beta)**: Both the Web Console and launcher pull from GitHub Releases, supporting one-click in-place switching between **Stable (SpiderMonkey 152)** and **Beta (Firefox 159 / SpiderMonkey 159 uTLS `rpc.send` + digest-only IPC)** while preserving all accounts and configs.
+> - **Granular API Key Policies, Templates & Batch Creation**: Per-key allowed models, per-model/daily/total/RPM limits, expiry auto-disable with preserved usage, reusable templates, and batch generation up to 200 keys.
+> - **High-Performance & Anti-Freeze Foundation**: SWR background model refresh with startup warmup & shared `SSLContext`, real-time cache-hit & latency breakdown, Windows QuickEdit disable + zombie port cleanup, HTTP/2 PING (25s) + TCP `SO_KEEPALIVE`, overload `503` quota guard, and `RegionNotSupportedError` isolation.
 
 ---
 
@@ -104,6 +105,7 @@
 
 Project documentation:
 
+- [Full Changelog & Fix History (CHANGELOG.md)](./CHANGELOG.md)
 - [Network Access Guide (LAN / Public IP / Domain HTTPS)](./docs/NETWORK_ACCESS_GUIDE.md)
 - [Pool & OpenAI Dual-Protocol Notes](./docs/POOL_AND_OPENAI.md)
 - [System Architecture](./docs/ARCHITECTURE.md)

@@ -937,9 +937,11 @@ def update_configured_logging_settings(
         logging_dict["dump_dir"] = dump_dir
 
     parsed["logging"] = logging_dict
-    resolved_path.write_text(
+    from aistudio_api.infrastructure.utils.common import atomic_write_text
+
+    atomic_write_text(
+        resolved_path,
         yaml.dump(parsed, allow_unicode=True, sort_keys=False),
-        encoding="utf-8",
     )
     invalidate_config_cache()
     return logging_dict
@@ -1453,16 +1455,23 @@ def get_configured_presets(
 def get_configured_rotator_settings(
     config_path: str | os.PathLike[str] | None = None,
 ) -> dict[str, object]:
-    """获取 config.yaml 中配置的 rotator 调度策略、打分权重与冷却时间，若缺失安全回退至系统默认配置。"""
+    """获取 config.yaml 中配置的 rotator 调度策略、打分权重与冷却时间，缺失子项自动用系统默认配置补齐。"""
     resolved_path = _resolve_config_path(config_path)
     config = _load_yaml_config(resolved_path)
+    def_rotator = _default_config().get("rotator")
+    merged: dict[str, object] = (
+        dict(def_rotator) if isinstance(def_rotator, dict) else {}
+    )
     raw_rotator = config.get("rotator")
     if isinstance(raw_rotator, dict):
-        return raw_rotator
-    def_rotator = _default_config().get("rotator")
-    if isinstance(def_rotator, dict):
-        return def_rotator
-    return {}
+        for key, val in raw_rotator.items():
+            if isinstance(val, dict) and isinstance(merged.get(key), dict):
+                sub = dict(merged[key])  # type: ignore[arg-type]
+                sub.update(val)
+                merged[key] = sub
+            elif val is not None:
+                merged[key] = val
+    return merged
 
 
 def get_configured_quota_reset(
@@ -2049,8 +2058,10 @@ def update_configured_model_catalog(
     parsed["enhancements"] = enh_dict
     validate_config_sections(parsed)
 
-    target.write_text(
-        yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    from aistudio_api.infrastructure.utils.common import atomic_write_text
+
+    atomic_write_text(
+        target, yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False)
     )
     invalidate_config_cache()
     return normalized
@@ -2117,8 +2128,10 @@ def update_configured_network_access(
             merged[key] = payload[key]
     normalized = normalize_network_access_settings(merged)
     parsed["network_access"] = normalized
-    target.write_text(
-        yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    from aistudio_api.infrastructure.utils.common import atomic_write_text
+
+    atomic_write_text(
+        target, yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False)
     )
     invalidate_config_cache()
     return normalized

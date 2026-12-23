@@ -23,6 +23,7 @@ import subprocess
 import sys
 import time
 import uuid
+from collections import deque
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -177,6 +178,7 @@ def _ensure_instance(
             "browser_hint": None,
             "browser_label": None,
             "pending_command": None,
+            "pending_commands": deque(maxlen=32),
             "config_updated": False,
             "wait_event": asyncio.Event(),
         }
@@ -415,9 +417,15 @@ async def wait_for_command(
 
     def _pop_payload() -> dict[str, Any] | None:
         cfg_flag = bool(inst.get("config_updated"))
-        pending = inst.get("pending_command")
-        if isinstance(pending, dict):
+        queue = inst.get("pending_commands")
+        pending: dict[str, Any] | None = None
+        if isinstance(queue, deque) and queue:
+            pending = queue.popleft()
+            inst["pending_command"] = queue[0] if queue else None
+        elif isinstance(inst.get("pending_command"), dict):
+            pending = inst["pending_command"]
             inst["pending_command"] = None
+        if isinstance(pending, dict):
             inst["config_updated"] = False
             return {"refresh_requested": True, "config_updated": cfg_flag, **pending}
         if cfg_flag:
@@ -768,14 +776,12 @@ async def sync_pool_cookies_only(
                     client.session.active_context.auth_user = updated_auth_users[aid]
                 break
 
-    # 仅在账号当前确实处于失效或冷却态时才清除冷却，避免 Cookie 微调时刷屏
+    # 同步 Cookie 仅解除「登录态失效」隔离，严格保留当日 429 额度冷却与滴流态，防止已耗尽额度的账号被重复撞 429
     if runtime_state.rotator is not None:
         for aid in all_synced_ids:
             st = runtime_state.rotator.get_account_stats(aid)
-            if st is not None and (
-                st.session_expired or st.get_cooldown_remaining() > 0
-            ):
-                runtime_state.rotator.clear_cooldown(aid)
+            if st is not None and st.session_expired:
+                runtime_state.rotator.clear_cooldown(aid, preserve_drip=True)
 
     for aid in all_synced_ids:
         cookie_keepalive.record_account(
@@ -1011,7 +1017,11 @@ async def import_all_from_extension(
                     ):
                         service.update_account_tier(matched.id, tier)
                     if runtime_state.rotator is not None:
-                        runtime_state.rotator.clear_cooldown(matched.id)
+                        st = runtime_state.rotator.get_account_stats(matched.id)
+                        if st is not None and st.session_expired:
+                            runtime_state.rotator.clear_cooldown(
+                                matched.id, preserve_drip=True
+                            )
                     cookie_keepalive.record_account(
                         matched.id,
                         ok=True,
@@ -1067,7 +1077,11 @@ async def import_all_from_extension(
                 for aid in {target_acc.id, *synced}:
                     updated_ids.add(aid)
                     if runtime_state.rotator is not None:
-                        runtime_state.rotator.clear_cooldown(aid)
+                        st = runtime_state.rotator.get_account_stats(aid)
+                        if st is not None and st.session_expired:
+                            runtime_state.rotator.clear_cooldown(
+                                aid, preserve_drip=True
+                            )
                     cookie_keepalive.record_account(
                         aid, ok=True, changed=True, status=200, note="一键导入同步"
                     )
@@ -1288,12 +1302,14 @@ async def request_refresh(
 
     loop = asyncio.get_running_loop()
     futs: list[asyncio.Future[dict[str, Any]]] = []
+    fut_rids: list[str] = []
     for inst in target_instances:
         rid = f"ext_{uuid.uuid4().hex[:10]}"
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
         _pending_futures[rid] = fut
         futs.append(fut)
-        inst["pending_command"] = {
+        fut_rids.append(rid)
+        cmd = {
             "request_id": rid,
             "account_id": account_id,
             "force_tab": force_tab,
@@ -1303,22 +1319,33 @@ async def request_refresh(
             "reason": reason,
             "created_at": time.time(),
         }
+        queue = inst.get("pending_commands")
+        if not isinstance(queue, deque):
+            queue = deque(maxlen=32)
+            inst["pending_commands"] = queue
+        queue.append(cmd)
+        inst["pending_command"] = queue[0]
         ev = inst.get("wait_event")
         if isinstance(ev, asyncio.Event):
             ev.set()
 
-    try:
-        results = await asyncio.wait_for(
-            asyncio.gather(*futs, return_exceptions=True),
-            timeout=timeout,
-        )
-    except TimeoutError:
-        for fut in futs:
-            if not fut.done():
-                fut.cancel()
-        # 清理超时的 future
-        for rid in [k for k, v in _pending_futures.items() if v in futs]:
+    done, pending = await asyncio.wait(futs, timeout=timeout)
+    timed_out_count = len(pending)
+    for fut in pending:
+        if not fut.done():
+            fut.cancel()
+    for rid, fut in zip(fut_rids, futs):
+        if fut in pending:
             _pending_futures.pop(rid, None)
+
+    results: list[object] = []
+    for fut in done:
+        try:
+            results.append(fut.result())
+        except BaseException:
+            pass
+
+    if not results and timed_out_count > 0:
         return {
             "ok": False,
             "via": "extension_timeout",

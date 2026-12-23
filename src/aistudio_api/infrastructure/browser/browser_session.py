@@ -306,12 +306,55 @@ async def _drive_browser(
     if needs_login:
         logged_in = False
     if needs_login and wait_for_login:
-        # 人工登录也没成功时，尝试兜底：本机其它浏览器 profile 里若有登录态直接借用
+        # 人工登录也没成功时，尝试兜底借用本机其它浏览器登录态：
+        # 若目标账号已有登记邮箱，必须核对借用 Cookie 对应邮箱一致才允许写回，严禁串号！
         external, prof = pick_profile_with_login()
         if external:
-            jar = external
-            needs_login = False
-            logger.info("登录窗口未完成，改用本机 %s 的登录态", prof)
+            expected_email = ""
+            acc_auth_user = "0"
+            try:
+                from aistudio_api.api.state import runtime_state
+
+                svc = runtime_state.account_service
+                meta = svc.get_account(account_id) if svc is not None else None
+                if meta is not None:
+                    expected_email = (meta.email or "").strip().lower()
+                    acc_auth_user = str(meta.auth_user or "0")
+            except Exception:
+                expected_email = ""
+            can_borrow = True
+            if expected_email:
+                can_borrow = False
+                try:
+                    from aistudio_api.infrastructure.account.cookie_parser import (
+                        probe_account_emails_map,
+                    )
+
+                    emails_map = await probe_account_emails_map(
+                        external, auth_user=acc_auth_user
+                    )
+                    probed_emails = {
+                        str(em).strip().lower()
+                        for em in (emails_map or {}).values()
+                        if em and "@" in str(em)
+                    }
+                    if expected_email in probed_emails:
+                        can_borrow = True
+                    else:
+                        logger.warning(
+                            "拒绝借用本机 %s 的登录态：目标账号邮箱与该浏览器登录账号不一致，避免串号",
+                            prof,
+                        )
+                except Exception as exc:
+                    logger.warning(
+                        "拒绝借用本机 %s 的登录态：无法核对邮箱一致性 (%s)",
+                        prof,
+                        exc,
+                    )
+            if can_borrow:
+                jar = external
+                needs_login = False
+                logger.info("登录窗口未完成，核对一致后改用本机 %s 的登录态", prof)
     return {
         "ok": not needs_login,
         "needs_login": needs_login,
@@ -423,7 +466,9 @@ async def refresh_via_browser(
 
             if runtime_state.rotator is not None:
                 for aid in {account_id, *updated}:
-                    runtime_state.rotator.clear_cooldown(aid)
+                    st = runtime_state.rotator.get_account_stats(aid)
+                    if st is not None and st.session_expired:
+                        runtime_state.rotator.clear_cooldown(aid, preserve_drip=True)
         changed = {k: v for k, v in new_cookies.items() if before.get(k) != v}
         result.update(
             {
@@ -464,7 +509,9 @@ async def open_login_window(
 
             if runtime_state.rotator is not None:
                 for aid in {account_id, *updated}:
-                    runtime_state.rotator.clear_cooldown(aid)
+                    st = runtime_state.rotator.get_account_stats(aid)
+                    if st is not None and st.session_expired:
+                        runtime_state.rotator.clear_cooldown(aid, preserve_drip=True)
             logger.info("浏览器登录完成并回写: account=%s, 同步=%d", account_id, len(updated))
         return result
 

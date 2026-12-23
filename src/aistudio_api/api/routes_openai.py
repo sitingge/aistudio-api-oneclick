@@ -1184,26 +1184,33 @@ def _build_responses_stream_response(
             ]
 
         def _close_message() -> list[str]:
-            nonlocal msg_closed
+            nonlocal msg_opened, msg_closed, msg_output_index, msg_item_id, text_chunks
             if not msg_opened or msg_closed:
                 return []
-            msg_closed = True
+            closed_id = msg_item_id
+            closed_idx = msg_output_index
             full_t = "".join(text_chunks)
             part = {"type": "output_text", "text": full_t, "annotations": []}
             item = {
-                "id": msg_item_id,
+                "id": closed_id,
                 "type": "message",
                 "status": "completed",
                 "role": "assistant",
                 "content": [part],
             }
-            output_items[msg_output_index] = item
+            output_items[closed_idx] = item
+            # 关闭当前消息后重置状态：若工具调用之后又有新文字，将自动新开一条 message 而不是写入已关闭消息
+            msg_opened = False
+            msg_closed = False
+            msg_output_index = -1
+            text_chunks = []
+            msg_item_id = f"msg_{uuid.uuid4().hex[:24]}"
             return [
                 _emit(
                     "response.output_text.done",
                     {
-                        "item_id": msg_item_id,
-                        "output_index": msg_output_index,
+                        "item_id": closed_id,
+                        "output_index": closed_idx,
                         "content_index": 0,
                         "text": full_t,
                     },
@@ -1211,15 +1218,15 @@ def _build_responses_stream_response(
                 _emit(
                     "response.content_part.done",
                     {
-                        "item_id": msg_item_id,
-                        "output_index": msg_output_index,
+                        "item_id": closed_id,
+                        "output_index": closed_idx,
                         "content_index": 0,
                         "part": part,
                     },
                 ),
                 _emit(
                     "response.output_item.done",
-                    {"output_index": msg_output_index, "item": item},
+                    {"output_index": closed_idx, "item": item},
                 ),
             ]
 

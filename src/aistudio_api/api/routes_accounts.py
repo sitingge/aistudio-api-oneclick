@@ -155,7 +155,7 @@ class BundleAccountItem(BaseModel):
     id: str | None = None
     name: str | None = None
     email: str | None = None
-    cookies: str
+    cookies: str | list[object] | dict[str, object]
     auth_user: str = "0"
     tier: str | None = None
 
@@ -1011,7 +1011,7 @@ async def import_bundle(
                     "email": a.email,
                     "cookies": a.cookies,
                     "auth_user": a.auth_user or "0",
-                    "tier": a.tier or "Free",
+                    "tier": a.tier or "",
                 }
             )
     elif req.content:
@@ -1064,8 +1064,12 @@ async def import_bundle(
     had_active_account = account_service.get_active_account() is not None
     imported_accounts: list[AccountResponse] = []
     for idx, item in enumerate(items_to_import):
-        raw_cookie_str = str(item.get("cookies") or "")
-        if not raw_cookie_str:
+        raw_cookies_val = item.get("cookies")
+        if isinstance(raw_cookies_val, (list, dict)):
+            raw_cookie_str = json.dumps(raw_cookies_val, ensure_ascii=False)
+        else:
+            raw_cookie_str = str(raw_cookies_val or "")
+        if not raw_cookie_str.strip():
             continue
         storage_state = parse_cookie_string(raw_cookie_str)
         if not storage_state.get("cookies"):

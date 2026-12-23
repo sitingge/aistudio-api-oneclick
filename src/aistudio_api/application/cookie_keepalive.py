@@ -241,8 +241,10 @@ async def refresh_account(
                 note = "会话已失效且未检测到扩展在线，请在您的浏览器打开 Google PG 同步或手动导入 Cookie"
 
     if ok and runtime_state.rotator is not None:
-        # 续期成功说明凭据可用，解除「登录态失效」隔离，让账号重新参与调度
-        runtime_state.rotator.clear_cooldown(account_id)
+        # 续期成功仅解除「登录态失效」隔离，严格保留当日 429 额度冷却与滴流态
+        st = runtime_state.rotator.get_account_stats(account_id)
+        if st is not None and st.session_expired:
+            runtime_state.rotator.clear_cooldown(account_id, preserve_drip=True)
     if ok:
         # 刷新账号的 last_rotated_at，避免 Age 显示一直变老
         account_service.update_account_cookies(

@@ -2042,10 +2042,37 @@ def _build_gemini_fake_stream(
             auth_user=_fake_acc.get("auth_user"),
         )
         activity_finished = False
+        gen_task: asyncio.Task[GeminiGenerateContentResponse] | None = None
         try:
-            resp = await generate_complete(
-                model_path, req, client, flags, track_activity=False
+            gen_task = asyncio.create_task(
+                generate_complete(
+                    model_path, req, client, flags, track_activity=False
+                )
             )
+            keepalive_chunk = (
+                "data: "
+                + json.dumps(
+                    {
+                        "candidates": [
+                            {
+                                "content": {
+                                    "role": "model",
+                                    "parts": [{"text": ""}],
+                                },
+                                "index": 0,
+                            }
+                        ],
+                        "modelVersion": model_path,
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n\n"
+            )
+            while not gen_task.done():
+                done, _ = await asyncio.wait({gen_task}, timeout=15.0)
+                if not done:
+                    yield keepalive_chunk
+            resp = await gen_task
             target_model = resp.modelVersion or model_path
             response_id = resp.responseId
             delay = sleep_seconds_for_chunk(flags)
@@ -2184,6 +2211,9 @@ def _build_gemini_fake_stream(
                 reasoning_tokens=getattr(resp.usageMetadata, "thoughtsTokenCount", 0)
                 if resp.usageMetadata
                 else 0,
+                cached_tokens=getattr(resp.usageMetadata, "cachedContentTokenCount", 0)
+                if resp.usageMetadata
+                else 0,
                 total_tokens=resp.usageMetadata.totalTokenCount
                 if resp.usageMetadata
                 else 0,
@@ -2214,6 +2244,10 @@ def _build_gemini_fake_stream(
             record_error(path=f"/v1beta/models/{model_path}:streamGenerateContent", method="POST", status=502, message=str(exc), code="fake_stream_error", model=model_path, exc=exc, source="gemini_fake_stream")
             yield format_sse_error(exc)
         finally:
+            if gen_task is not None and not gen_task.done():
+                gen_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await gen_task
             if not activity_finished:
                 end_acc = current_attempt_account() or _fake_acc
                 activity_log.finish(

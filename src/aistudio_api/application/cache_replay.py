@@ -77,7 +77,7 @@ def build_replay_key(
         separators=(",", ":"),
         default=str,
     )
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    return hashlib.sha256(raw.encode("utf-8", errors="surrogatepass")).hexdigest()
 
 
 def _chunk_looks_like_sse_error(chunk: bytes) -> bool:

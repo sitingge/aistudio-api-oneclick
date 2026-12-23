@@ -490,13 +490,20 @@ def finish(
         _current_entry_id.set(None)
     with _lock:
         entry = _by_id.get(entry_id)
-        if entry is None or entry["status"] != "active":
+        if entry is None:
+            return
+        was_stale_aborted = bool(entry.get("_stale_aborted"))
+        if entry["status"] != "active" and not was_stale_aborted:
             return
         now = time.time()
         base_ts = float(entry.get("received_at") or entry.get("ts") or now)
         duration_ms = round(max(0.0, (now - base_ts) * 1000.0), 1)
 
         entry["status"] = status
+        if was_stale_aborted:
+            entry.pop("_stale_aborted", None)
+            if status == "ok" and not error:
+                entry["error"] = None
         entry["finished_at"] = now
         entry["finished_time"] = _fmt_hms_ms(now)
         entry["finished_full_time"] = _fmt_full_ms(now)
@@ -593,7 +600,8 @@ def finish(
                 ts=now,
             )
 
-        _active_count = max(0, _active_count - 1)
+        if not was_stale_aborted:
+            _active_count = max(0, _active_count - 1)
 
 
 def _sweep_stale() -> None:
@@ -608,6 +616,7 @@ def _sweep_stale() -> None:
             if now - base_ts < _STALE_SECONDS:
                 continue
             entry["status"] = "aborted"
+            entry["_stale_aborted"] = True
             entry["error"] = "客户端断开或超时未完成"
             entry["finished_at"] = now
             entry["finished_time"] = _fmt_hms_ms(now)

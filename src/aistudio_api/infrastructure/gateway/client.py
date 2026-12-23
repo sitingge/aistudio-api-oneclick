@@ -241,11 +241,28 @@ class AIStudioClient:
             raise classify_error(status, raw_text)
         if not raw_text.strip():
             raise TransportError("empty 200 body (connection truncated)")
-        if is_login_redirect_payload(raw_text):
-            raise SessionExpiredError("登录态已失效: 被重定向至 Google 登录页")
-        if is_html_payload(raw_text):
-            raise TransportError("upstream returned HTML error page on HTTP 200")
+        from aistudio_api.infrastructure.utils.common import extract_outer_json
+
+        has_valid_json = bool(extract_outer_json(raw_text))
+        if not has_valid_json:
+            if is_login_redirect_payload(raw_text):
+                raise SessionExpiredError("登录态已失效: 被重定向至 Google 登录页")
+            if is_html_payload(raw_text):
+                raise TransportError("upstream returned HTML error page on HTTP 200")
+            raise TransportError(
+                "upstream returned truncated or unparseable 200 payload"
+            )
         output = parse_text_output(raw_text)
+        if (
+            not output.candidates
+            and not output.text
+            and not output.thinking
+            and not output.images
+            and not output.function_calls
+            and not output.usage
+            and not output.response_id
+        ):
+            raise TransportError("upstream returned unparseable empty 200 JSON payload")
         output.model = model
         return output
 
@@ -340,10 +357,14 @@ class AIStudioClient:
             raise classify_error(status, raw_text)
         if not raw_text.strip():
             raise TransportError("empty 200 body (connection truncated)")
-        if is_login_redirect_payload(raw_text):
-            raise SessionExpiredError("登录态已失效: 被重定向至 Google 登录页")
-        if is_html_payload(raw_text):
-            raise TransportError("upstream returned HTML error page on HTTP 200")
+        from aistudio_api.infrastructure.utils.common import extract_outer_json
+
+        if not extract_outer_json(raw_text):
+            if is_login_redirect_payload(raw_text):
+                raise SessionExpiredError("登录态已失效: 被重定向至 Google 登录页")
+            if is_html_payload(raw_text):
+                raise TransportError("upstream returned HTML error page on HTTP 200")
+            raise TransportError("upstream returned unparseable 200 decision payload")
         return parse_decision_response(raw_text)
 
     async def count_tokens(
@@ -371,10 +392,14 @@ class AIStudioClient:
             raise classify_error(status, raw_text)
         if not raw_text.strip():
             raise TransportError("empty 200 body (connection truncated)")
-        if is_login_redirect_payload(raw_text):
-            raise SessionExpiredError("登录态已失效: 被重定向至 Google 登录页")
-        if is_html_payload(raw_text):
-            raise TransportError("upstream returned HTML error page on HTTP 200")
+        from aistudio_api.infrastructure.utils.common import extract_outer_json
+
+        if not extract_outer_json(raw_text):
+            if is_login_redirect_payload(raw_text):
+                raise SessionExpiredError("登录态已失效: 被重定向至 Google 登录页")
+            if is_html_payload(raw_text):
+                raise TransportError("upstream returned HTML error page on HTTP 200")
+            raise TransportError("upstream returned unparseable 200 countTokens payload")
         return parse_count_tokens_response(raw_text)
 
 

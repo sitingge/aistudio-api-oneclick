@@ -21,6 +21,7 @@ from aistudio_api.infrastructure.gateway.model_defaults import (
     _resolve_config_path,
     invalidate_config_cache,
 )
+from aistudio_api.infrastructure.utils.common import atomic_write_text
 from aistudio_api.infrastructure.utils.logger import get_logger
 
 logger = get_logger("routes.system")
@@ -384,7 +385,7 @@ async def update_config_yaml(req: ConfigYamlUpdateRequest) -> dict[str, object]:
             raise HTTPException(400, detail=f"配置校验失败: {e}") from e
     config_yaml_path = _resolve_config_path(None)
     try:
-        config_yaml_path.write_text(req.yaml_content, encoding="utf-8")
+        atomic_write_text(config_yaml_path, req.yaml_content)
         invalidate_config_cache()
 
         if isinstance(parsed, dict):
@@ -413,9 +414,13 @@ async def update_config_yaml(req: ConfigYamlUpdateRequest) -> dict[str, object]:
                 if "dump_to_file" in raw_logging
                 else None
             )
-            set_dump_dir(
-                str(raw_logging["dump_dir"]) if "dump_dir" in raw_logging else None
+            raw_dump_dir = raw_logging.get("dump_dir")
+            clean_dump_dir = (
+                str(raw_dump_dir).strip() or None
+                if raw_dump_dir is not None
+                else None
             )
+            set_dump_dir(clean_dump_dir)
         logger.info("已更新并重载 config.yaml")
         return {"ok": True, "message": "配置已保存并重载"}
     except Exception as e:
@@ -454,7 +459,7 @@ async def update_logging_config(req: LoggingConfigRequest) -> dict[str, object]:
     if req.dump_to_file is not None:
         set_dump_to_file(req.dump_to_file)
     if req.dump_dir is not None:
-        set_dump_dir(req.dump_dir)
+        set_dump_dir(req.dump_dir.strip() or None)
 
     update_configured_logging_settings(
         level=req.level,
@@ -850,8 +855,8 @@ async def create_api_key_template(
     parsed["api_key_templates"] = [
         serialize_api_key_template_for_yaml(t) for t in templates
     ]
-    config_path.write_text(
-        yaml.dump(parsed, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    atomic_write_text(
+        config_path, yaml.dump(parsed, allow_unicode=True, sort_keys=False)
     )
     invalidate_config_cache()
     logger.info("创建 API Key 配置模板: id=%s, name=%s", norm_tpl["id"], norm_tpl["name"])
@@ -930,8 +935,8 @@ async def update_api_key_template(
     parsed["api_key_templates"] = [
         serialize_api_key_template_for_yaml(t) for t in new_templates
     ]
-    config_path.write_text(
-        yaml.dump(parsed, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    atomic_write_text(
+        config_path, yaml.dump(parsed, allow_unicode=True, sort_keys=False)
     )
     invalidate_config_cache()
     logger.info("更新 API Key 配置模板: id=%s, name=%s", template_id, updated_tpl["name"])
@@ -959,8 +964,8 @@ async def delete_api_key_template(template_id: str) -> dict[str, bool]:
     parsed["api_key_templates"] = [
         serialize_api_key_template_for_yaml(t) for t in remaining
     ]
-    config_path.write_text(
-        yaml.dump(parsed, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    atomic_write_text(
+        config_path, yaml.dump(parsed, allow_unicode=True, sort_keys=False)
     )
     invalidate_config_cache()
     logger.info("删除 API Key 配置模板: id=%s", template_id)
@@ -1080,8 +1085,8 @@ async def batch_create_api_keys(
             created_records.append(norm)
 
     parsed["api_keys"] = [serialize_api_key_record_for_yaml(r) for r in records]
-    config_path.write_text(
-        yaml.dump(parsed, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    atomic_write_text(
+        config_path, yaml.dump(parsed, allow_unicode=True, sort_keys=False)
     )
     invalidate_config_cache()
     logger.info(
@@ -1121,8 +1126,8 @@ async def batch_delete_api_keys(req: BatchDeleteApiKeysRequest) -> dict[str, obj
     deleted_keys = [r["key"] for r in records if r["key"] in target_set]
     if deleted_keys:
         parsed["api_keys"] = [serialize_api_key_record_for_yaml(r) for r in remaining]
-        config_path.write_text(
-            yaml.dump(parsed, allow_unicode=True, sort_keys=False), encoding="utf-8"
+        atomic_write_text(
+            config_path, yaml.dump(parsed, allow_unicode=True, sort_keys=False)
         )
         invalidate_config_cache()
         for k_val in deleted_keys:
@@ -1237,8 +1242,8 @@ async def create_api_key(req: CreateApiKeyRequest) -> ApiKeyItemModel:
     records.append(norm_new)
 
     parsed["api_keys"] = [serialize_api_key_record_for_yaml(r) for r in records]
-    config_path.write_text(
-        yaml.dump(parsed, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    atomic_write_text(
+        config_path, yaml.dump(parsed, allow_unicode=True, sort_keys=False)
     )
     invalidate_config_cache()
 
@@ -1253,14 +1258,21 @@ async def create_api_key(req: CreateApiKeyRequest) -> ApiKeyItemModel:
 
 @protected_router.post("/api-keys/reset-usage")
 async def reset_api_key_usage(req: ResetApiKeyUsageRequest) -> dict[str, object]:
-    """重置指定 API Key 的调用次数与每分钟计数（可选仅重置单个模型）。"""
+    """重置指定 API Key 的调用次数与每分钟计数（可选仅重置单个模型，支持停用或过期 Key）。"""
     from aistudio_api.application.api_key_policy import api_key_usage_store
+    from aistudio_api.config import settings
     from aistudio_api.infrastructure.gateway.model_defaults import (
-        get_configured_api_keys,
+        get_configured_api_key_items,
     )
 
     key_val = req.key.strip()
-    if not key_val or key_val not in get_configured_api_keys():
+    all_keys = {
+        str(item.get("key") or "").strip()
+        for item in get_configured_api_key_items()
+        if isinstance(item, dict)
+    } | {str(k).strip() for k in (settings.api_keys or []) if str(k).strip()}
+    all_keys.discard("")
+    if not key_val or key_val not in all_keys:
         raise HTTPException(404, detail="未找到该 API Key")
     usage = api_key_usage_store.reset_usage(key_val, model_id=req.model_id)
     logger.info(
@@ -1291,8 +1303,8 @@ async def delete_api_key(key_value: str) -> dict[str, bool]:
         raise HTTPException(404, detail="未找到该 API Key")
 
     parsed["api_keys"] = [serialize_api_key_record_for_yaml(r) for r in remaining]
-    config_path.write_text(
-        yaml.dump(parsed, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    atomic_write_text(
+        config_path, yaml.dump(parsed, allow_unicode=True, sort_keys=False)
     )
     invalidate_config_cache()
     api_key_usage_store.reset_usage(key_value)
@@ -1390,8 +1402,8 @@ async def update_api_key_name(
         raise HTTPException(404, detail="未找到该 API Key")
 
     parsed["api_keys"] = [serialize_api_key_record_for_yaml(r) for r in new_records]
-    config_path.write_text(
-        yaml.dump(parsed, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    atomic_write_text(
+        config_path, yaml.dump(parsed, allow_unicode=True, sort_keys=False)
     )
     invalidate_config_cache()
     logger.info(
@@ -1472,6 +1484,17 @@ def _extract_json_blocks(text: str) -> list[str]:
     return blocks
 
 
+def _is_comment_only_cookie_block(block: str) -> bool:
+    """判断分段是否仅含 Netscape/普通注释行（不含 #HttpOnly_ 有效 Cookie 行）。"""
+    non_empty = [ln.strip() for ln in block.splitlines() if ln.strip()]
+    if not non_empty:
+        return True
+    return all(
+        ln.startswith("#") and not ln.lower().startswith("#httponly_")
+        for ln in non_empty
+    )
+
+
 def split_cookie_blocks(text: str) -> list[str]:
     """把用户粘贴的文本拆成若干个独立 Cookie 块。
 
@@ -1523,8 +1546,12 @@ def split_cookie_blocks(text: str) -> list[str]:
             return [raw]
 
     separated = re.split(r"\n\s*(?:#{3,}|={3,}|[-*]{3,})\s*\n", raw)
-    chunks = [c.strip() for c in separated if c.strip()]
-    if len(chunks) > 1:
+    chunks = [
+        c.strip()
+        for c in separated
+        if c.strip() and not _is_comment_only_cookie_block(c)
+    ]
+    if len(separated) > 1 and chunks:
         return chunks
 
     json_blocks = _extract_json_blocks(raw)
@@ -1551,10 +1578,14 @@ def split_cookie_blocks(text: str) -> list[str]:
                 expanded.append(block)
         return expanded
 
-    by_blank = [c.strip() for c in re.split(r"\n\s*\n", raw) if c.strip()]
-    if len(by_blank) > 1:
+    by_blank = [
+        c.strip()
+        for c in re.split(r"\n\s*\n", raw)
+        if c.strip() and not _is_comment_only_cookie_block(c)
+    ]
+    if by_blank:
         return by_blank
-    return [raw]
+    return [] if _is_comment_only_cookie_block(raw) else [raw]
 
 
 @protected_router.get("/pool/overview")
@@ -2396,8 +2427,8 @@ async def update_pool_enhancements(
     except ValueError as e:
         raise HTTPException(400, detail=f"配置校验失败: {e}") from e
 
-    config_path.write_text(
-        yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    atomic_write_text(
+        config_path, yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False)
     )
     invalidate_config_cache()
     at_cfg = enh.get("anti_truncation")
@@ -2592,8 +2623,8 @@ async def update_pool_experimental_routing(
     except ValueError as e:
         raise HTTPException(400, detail=f"配置校验失败: {e}") from e
 
-    config_path.write_text(
-        yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    atomic_write_text(
+        config_path, yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False)
     )
     invalidate_config_cache()
     saved = get_configured_experimental_routing()
@@ -2652,8 +2683,8 @@ async def update_pool_quota_reset(req: QuotaResetUpdateRequest) -> dict[str, obj
     except ValueError as e:
         raise HTTPException(400, detail=f"配置校验失败: {e}") from e
 
-    config_path.write_text(
-        yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    atomic_write_text(
+        config_path, yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False)
     )
     invalidate_config_cache()
     logger.info("已更新每日额度刷新时刻: timezone=%s, %02d:%02d", tz_name, hour, minute)
@@ -3516,19 +3547,70 @@ async def apply_system_update(
 
     proxy_url = settings.proxy_url or ""
     async with lock:
-        logger.info("收到 Web 控制台在线更新请求（通道=%s），开始拉取上游更新包...", channel or "默认")
-        # 先优雅释放托管的 waa-signer 子进程文件锁，确保大规模重建更新可平滑替换 waa-signer.exe
+        logger.info("收到 Web 控制台在线更新请求（通道=%s），先执行更新前置检查...", channel or "默认")
+        # 1) 前置检查：Docker 容器或上游元数据不可达时直接报错，不中断当前运行中的 waa-signer 与请求
+        in_docker_fn = getattr(updater, "_is_running_in_docker", None) or getattr(
+            updater, "is_running_in_docker", None
+        )
+        if callable(in_docker_fn) and in_docker_fn():
+            raise HTTPException(
+                400,
+                detail=(
+                    "检测到当前运行在 Docker 容器内：运行时镜像不含 Go/Zig 编译工具链，"
+                    "且容器内在线覆盖文件在重建后会丢失，PID 1 退出也可能导致容器停机。"
+                    "请在宿主机更新代码或切换分支后执行 `docker compose build --no-cache && docker compose up -d` 完成升级。"
+                ),
+            )
+
+        preflight_remote: dict[str, Any] | None = None
+        check_fn = getattr(updater, "check_upstream_update", None)
+        if callable(check_fn):
+            try:
+                check_res = await asyncio.to_thread(
+                    _call_updater_fn,
+                    check_fn,
+                    project_root,
+                    channel=channel or None,
+                    timeout=10.0,
+                    include_files=False,
+                    proxy_url=proxy_url,
+                )
+            except Exception as exc:
+                logger.warning("Web 控制台在线更新预检失败: %s", exc)
+                raise HTTPException(502, detail=f"检查上游更新失败: {exc}") from exc
+            if not isinstance(check_res, dict):
+                raise HTTPException(502, detail="检查上游更新返回格式异常")
+            if check_res.get("in_docker"):
+                raise HTTPException(
+                    400,
+                    detail=str(check_res.get("error") or "Docker 容器内不支持在线更新"),
+                )
+            if not check_res.get("ok"):
+                raise HTTPException(
+                    502,
+                    detail=str(check_res.get("error") or "检查上游更新失败"),
+                )
+            raw_remote = check_res.get("remote")
+            if isinstance(raw_remote, dict) and raw_remote:
+                preflight_remote = raw_remote
+
+        # 2) 前置检查通过后再优雅释放托管的 waa-signer 子进程文件锁，确保可平滑替换 waa-signer.exe
         with contextlib.suppress(Exception):
             from aistudio_api.infrastructure.waa.daemon import stop_signer_daemon
 
             await stop_signer_daemon()
         try:
+            apply_kwargs: dict[str, Any] = {
+                "channel": channel or None,
+                "proxy_url": proxy_url,
+            }
+            if preflight_remote is not None:
+                apply_kwargs["remote_override"] = preflight_remote
             result = await asyncio.to_thread(
                 _call_updater_fn,
                 updater.apply_upstream_update,
                 project_root,
-                channel=channel or None,
-                proxy_url=proxy_url,
+                **apply_kwargs,
             )
         except Exception as exc:
             logger.warning("Web 控制台执行更新失败: %s", exc)

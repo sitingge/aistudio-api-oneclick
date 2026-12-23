@@ -725,6 +725,42 @@ class ModelDiscoveryService:
 
                 models = self._merge_discovered_models(batches) if batches else []
                 if models:
+                    # 若部分订阅档位（如 Pro/Ultra）本次拉取临时失败，保留上次真实缓存中缺失的模型，
+                    # 防止专属模型瞬间消失并被悄悄回退替换成 flash。
+                    if (
+                        failed_tiers
+                        and cookies is None
+                        and self._cached_models
+                        and not self._is_fallback
+                    ):
+                        seen_names = {
+                            str(m.get("id") or m.get("name") or "")
+                            .removeprefix("models/")
+                            .strip()
+                            .lower()
+                            for m in models
+                            if isinstance(m, dict) and (m.get("id") or m.get("name"))
+                        }
+                        preserved_count = 0
+                        for prev in self._cached_models:
+                            if not isinstance(prev, dict):
+                                continue
+                            pname = (
+                                str(prev.get("id") or prev.get("name") or "")
+                                .removeprefix("models/")
+                                .strip()
+                                .lower()
+                            )
+                            if pname and pname not in seen_names:
+                                models.append(dict(prev))
+                                seen_names.add(pname)
+                                preserved_count += 1
+                        if preserved_count:
+                            logger.warning(
+                                "部分订阅档位拉取失败(%s)，已从上次缓存保留 %d 个模型防止误回退",
+                                failed_tiers,
+                                preserved_count,
+                            )
                     self._cached_models = models
                     now_done = time.time()
                     self._last_fetched_at = now_done

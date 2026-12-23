@@ -151,10 +151,6 @@ class StreamingGateway:
                 events.append(("thinking", candidate.thinking))
             if candidate.reasoning_images:
                 events.append(("reasoning_images", candidate.reasoning_images))
-            if candidate.function_calls:
-                events.append(("tool_calls", candidate.function_calls))
-            if candidate.images:
-                events.append(("images", candidate.images))
             if candidate.text:
                 events.extend(
                     _flush_inline_thought_prefix(
@@ -163,6 +159,10 @@ class StreamingGateway:
                 )
             elif candidate.text_signature:
                 events.append(("thought_signature", candidate.text_signature))
+            if candidate.images:
+                events.append(("images", candidate.images))
+            if candidate.function_calls:
+                events.append(("tool_calls", candidate.function_calls))
             if candidate.standalone_signature:
                 events.append(("thought_signature", candidate.standalone_signature))
             return events

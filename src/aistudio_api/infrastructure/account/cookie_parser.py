@@ -371,6 +371,11 @@ def parse_raw_cookies(raw: object) -> dict[str, str]:
 
     for line in lines:
         trimmed = line.strip()
+        if not trimmed:
+            continue
+        # Netscape Cookie 格式中 HttpOnly Cookie 行以 "#HttpOnly_" 开头，不能当作注释跳过
+        if trimmed.lower().startswith("#httponly_"):
+            trimmed = trimmed[len("#httponly_") :].strip()
         if not trimmed or trimmed.startswith("#"):
             continue
 
@@ -1013,6 +1018,7 @@ async def probe_google_accounts_infinite(
     raw_or_dict: object,
     *,
     max_fails_in_a_row: int = 1,
+    max_accounts: int = 20,
 ) -> list[dict[str, object]]:
     """一路向下探测多账号登录索引（u/0, u/1, u/2...），直到探测失败为止。
 
@@ -1062,7 +1068,8 @@ async def probe_google_accounts_infinite(
                     proxy_label,
                     e,
                 )
-            while True:
+            limit_accounts = max(1, min(50, int(max_accounts)))
+            while auth_user_idx < limit_accounts:
                 u_index = str(auth_user_idx)
                 headers = build_makersuite_headers(
                     cookie_dict,
@@ -1072,9 +1079,9 @@ async def probe_google_accounts_infinite(
                 url = "https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/ListModels"
                 try:
                     resp = await client.post(url, headers=headers, content="[]")
-                    # 200 (OK), 400 (Bad Request on param but authed), 403 (Forbidden/Permission/Quota) 均表示此账号 Session 存在
-                    # 401 表示该 auth_user 未登录或 Session 无效
-                    if resp.status_code in (200, 400, 403):
+                    # 200 (OK) 与 400 (Bad Request on param but authed) 表示此账号 Session 存在；
+                    # 401/403 不再视为有效登录账号，防止全员返回 403 时无限探测并误入大量无效槽位。
+                    if resp.status_code in (200, 400):
                         consecutive_failures = 0
                         detected_tier = "Free"
                         tier_url = "https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/GetAiStudioBenefitTier"

@@ -683,16 +683,58 @@ def openai_request_to_gemini(
             call_id = str(msg.get("tool_call_id") or msg.get("id") or "")
             name = str(msg.get("name") or call_names.get(call_id) or "tool")
             raw_content = msg.get("content")
-            if isinstance(raw_content, str):
-                text = raw_content
+            media_parts: list[GeminiPart] = []
+            text_chunks: list[str] = []
+
+            def _split_tool_items(items: list[Any]) -> tuple[list[str], list[GeminiPart]]:
+                t_list: list[str] = []
+                m_list: list[GeminiPart] = []
+                for it in items:
+                    if isinstance(it, str):
+                        if it:
+                            t_list.append(it)
+                        continue
+                    if not isinstance(it, dict):
+                        t_list.append(json.dumps(it, ensure_ascii=False))
+                        continue
+                    itype = str(it.get("type") or "").strip().lower()
+                    if itype in ("image_url", "input_image", "image", "input_audio", "file", "input_file"):
+                        converted = _content_parts_from_openai([it])
+                        m_list.extend(converted)
+                    elif itype in ("text", "input_text", "output_text"):
+                        tv = it.get("text")
+                        if isinstance(tv, str) and tv:
+                            t_list.append(tv)
+                    else:
+                        t_list.append(json.dumps(it, ensure_ascii=False))
+                return t_list, m_list
+
+            parsed: Any
+            if isinstance(raw_content, list):
+                text_chunks, media_parts = _split_tool_items(raw_content)
+                if media_parts:
+                    joined = "\n".join(text_chunks).strip()
+                    parsed = {"result": joined or "(image attached)"}
+                else:
+                    text = json.dumps(raw_content, ensure_ascii=False)
+                    parsed = raw_content
             else:
-                text = json.dumps(raw_content, ensure_ascii=False)
-            try:
-                parsed: Any = (
-                    json.loads(text) if text.strip().startswith(("{", "[")) else text
-                )
-            except Exception:
-                parsed = text
+                if isinstance(raw_content, str):
+                    text = raw_content
+                else:
+                    text = json.dumps(raw_content, ensure_ascii=False)
+                try:
+                    parsed = (
+                        json.loads(text) if text.strip().startswith(("{", "[")) else text
+                    )
+                except Exception:
+                    parsed = text
+                if isinstance(parsed, list):
+                    t_c, m_c = _split_tool_items(parsed)
+                    if m_c:
+                        media_parts.extend(m_c)
+                        joined = "\n".join(t_c).strip()
+                        parsed = {"result": joined or "(image attached)"}
             from aistudio_api.api.schemas import GeminiFunctionResponse
 
             fr = GeminiFunctionResponse(
@@ -700,8 +742,11 @@ def openai_request_to_gemini(
                 response=parsed if isinstance(parsed, dict) else {"result": parsed},
                 id=call_id or None,
             )
+            tool_turn_parts: list[GeminiPart] = [GeminiPart(functionResponse=fr)]
+            if media_parts:
+                tool_turn_parts.extend(media_parts)
             contents.append(
-                GeminiContent(role="user", parts=[GeminiPart(functionResponse=fr)])
+                GeminiContent(role="user", parts=tool_turn_parts)
             )
             continue
 
@@ -1301,16 +1346,18 @@ def responses_request_to_chat_payload(payload: dict[str, Any]) -> dict[str, Any]
             ):
                 call_id = str(item.get("call_id") or item.get("id") or "")
                 raw_out = item.get("output")
-                out_str = (
-                    raw_out
-                    if isinstance(raw_out, str)
-                    else json.dumps(raw_out, ensure_ascii=False)
-                )
+                if isinstance(raw_out, list):
+                    # 保留结构化多模态内容块（如 Codex 看图工具返回的 input_image），由下游拆分为图片 Part
+                    tool_content: Any = _convert_responses_content_parts(raw_out)
+                elif isinstance(raw_out, str):
+                    tool_content = raw_out
+                else:
+                    tool_content = json.dumps(raw_out, ensure_ascii=False)
                 messages.append(
                     {
                         "role": "tool",
                         "tool_call_id": call_id,
-                        "content": out_str,
+                        "content": tool_content,
                     }
                 )
                 continue

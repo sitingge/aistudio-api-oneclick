@@ -241,16 +241,21 @@ def is_quota_counting_503_error(exc: Exception) -> bool:
 def classify_error(
     status: int, body: str, content_type: str = ""
 ) -> AistudioError | TransportError:
-    if is_login_redirect_payload(body):
+    grpc_code, msg = parse_upstream_grpc_error(body)
+    clean_msg = msg or body[:200]
+    effective_status = GRPC_CODE_TO_HTTP.get(grpc_code, status) if grpc_code else status
+    is_html = is_html_payload(body, content_type)
+    # 参数类 400 错误（如工具名含 solve_captcha 或提示词引用登录网址）绝不能误判为登录失效或人机验证停号
+    is_param_error = (not is_html) and (grpc_code == 3 or effective_status == 400)
+
+    if not is_param_error and is_login_redirect_payload(body):
         return SessionExpiredError("登录态已失效: 被重定向至 Google 登录页")
-    # reCAPTCHA / 人机验证优先判定：这种挑战页有时是 HTML，有时藏在 403/400 的正文里
-    if is_captcha_challenge_payload(body):
+    # reCAPTCHA / 人机验证判定：跳过 400 参数类报错，避免工具名/字段名含 captcha 误停正常账号
+    if not is_param_error and is_captcha_challenge_payload(body):
         return AccountVerificationRequiredError(
             "账号触发 Google reCAPTCHA 人机验证（需手机扫码确认）"
             f" (HTTP {status})"
         )
-    grpc_code, msg = parse_upstream_grpc_error(body)
-    clean_msg = msg or body[:200]
     if is_region_restricted_payload(clean_msg) or is_region_restricted_payload(body):
         return RegionNotSupportedError(
             f"当前出口节点地区不受 AI Studio 支持，请切换代理节点后重试: {clean_msg}"
@@ -276,9 +281,8 @@ def classify_error(
         ):
             return AccountRestrictedError(f"账号服务受限 (HTTP 403): {clean_msg}")
         return AuthError(f"权限被拒绝 (HTTP 403): {clean_msg}")
-    if is_html_payload(body, content_type):
+    if is_html:
         return TransportError(f"上游返回 HTML 错误页 (HTTP {status})")
-    effective_status = GRPC_CODE_TO_HTTP.get(grpc_code, status) if grpc_code else status
     return RequestError(effective_status, clean_msg)
 
 

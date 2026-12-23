@@ -315,8 +315,53 @@ class AccountStore:
                     reconciled = True
                 if reconciled:
                     _atomic_write_json(self._registry_path, self._registry.to_dict())
-            except Exception:
-                self._registry = Registry(accounts={})
+            except Exception as exc:
+                import logging
+                import time
+
+                _log = logging.getLogger("aistudio.account_store")
+                backup_path = self._registry_path.with_name(
+                    f"registry.json.corrupt.{int(time.time())}"
+                )
+                try:
+                    shutil.copy2(self._registry_path, backup_path)
+                    _log.error(
+                        "registry.json 损坏，已备份至 %s 并尝试从各账号目录 meta.json 自动重建: %s",
+                        backup_path.name,
+                        exc,
+                    )
+                except Exception:
+                    _log.error(
+                        "registry.json 损坏且备份失败，尝试从各账号目录 meta.json 自动重建: %s",
+                        exc,
+                    )
+                rebuilt_accounts: dict[str, AccountMeta] = {}
+                if self._accounts_dir.is_dir():
+                    for child in sorted(self._accounts_dir.iterdir()):
+                        if not child.is_dir():
+                            continue
+                        meta_path = child / "meta.json"
+                        if not meta_path.is_file():
+                            continue
+                        try:
+                            mdata = json.loads(meta_path.read_text(encoding="utf-8"))
+                            if isinstance(mdata, dict):
+                                meta = AccountMeta.from_dict(mdata)
+                                acc_id = meta.id or child.name
+                                meta.id = acc_id
+                                rebuilt_accounts[acc_id] = meta
+                        except Exception:
+                            continue
+                self._registry = Registry(
+                    accounts=rebuilt_accounts,
+                    active_account_id=next(iter(rebuilt_accounts), None),
+                )
+                if rebuilt_accounts:
+                    _atomic_write_json(self._registry_path, self._registry.to_dict())
+                    _log.warning(
+                        "已从 meta.json 自动重建号池注册表: 恢复账号数=%d",
+                        len(rebuilt_accounts),
+                    )
             return self._registry
 
     def _save_registry(self, registry: Registry) -> None:

@@ -10,6 +10,29 @@ import time
 from pathlib import Path
 
 
+def atomic_write_text(
+    path: Path | str, content: str, *, encoding: str = "utf-8"
+) -> None:
+    """原子写入文本/YAML 文件（先写唯一临时文件并刷盘，再原子替换，防止断电或满盘留下残缺文件）。"""
+    target_path = Path(path).resolve()
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target_path.with_suffix(
+        f"{target_path.suffix}.tmp.{os.getpid()}_{time.time_ns()}"
+    )
+    try:
+        with tmp_path.open("w", encoding=encoding) as fh:
+            fh.write(content)
+            fh.flush()
+            with contextlib.suppress(OSError):
+                os.fsync(fh.fileno())
+        tmp_path.replace(target_path)
+    except Exception:
+        if tmp_path.exists():
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+        raise
+
+
 def atomic_write_json(path: Path | str, data: object, *, compact: bool = False) -> None:
     """原子写入 JSON 文件（写唯一临时文件后原子替换，防止写穿或损坏）。"""
     target_path = Path(path).resolve()

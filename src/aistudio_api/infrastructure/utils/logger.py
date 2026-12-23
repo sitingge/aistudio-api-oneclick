@@ -76,7 +76,7 @@ class _RingLogHandler(logging.Handler):
         try:
             msg = record.getMessage()
             if record.exc_info:
-                msg = f"{msg}\n{self.formatException(record.exc_info)}"
+                msg = f"{msg}\n{logging.Formatter().formatException(record.exc_info)}"
             ts = record.created or time.time()
             entry = {
                 "ts": ts,
