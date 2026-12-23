@@ -513,6 +513,12 @@ class AccountStore:
                 enabled=resolved_enabled,
                 group=resolved_group,
                 notes=resolved_notes,
+                needs_verification=(
+                    existing_meta.needs_verification if existing_meta else False
+                ),
+                verification_reason=(
+                    existing_meta.verification_reason if existing_meta else None
+                ),
             )
             account_dir.mkdir(parents=True, exist_ok=True)
             _atomic_write_json(account_dir / "auth.json", storage_state)

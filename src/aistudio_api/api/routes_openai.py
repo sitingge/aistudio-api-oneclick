@@ -643,8 +643,12 @@ async def _fake_stream_response(
                     resp, requested_model=requested_model
                 )
             except Exception as exc:
+                from aistudio_api.infrastructure.utils.attempt_context import (
+                    sync_attempt_account_from_task,
+                )
                 from aistudio_api.infrastructure.utils.error_log import record_error
 
+                sync_attempt_account_from_task(gen_task)
                 status, body = openai_error_payload(exc)
                 err = body.get("error") if isinstance(body, dict) else {}
                 err_dict = err if isinstance(err, dict) else {}
@@ -876,9 +880,11 @@ async def chat_completions(
         return _error_from_exc(exc, request)
 
     from aistudio_api.application.api_key_policy import enforce_api_key_policy
+    from aistudio_api.application.api_service_gemini import resolve_model_path
 
     try:
-        enforce_api_key_policy(request, model_id)
+        policy_model_id = await resolve_model_path(model_id, client)
+        enforce_api_key_policy(request, policy_model_id)
     except HTTPException as exc:
         resp_err = _error_from_exc(exc, request)
         if exc.headers:
@@ -980,7 +986,12 @@ async def chat_completions(
                     key=replay_key,
                     model_id=model_id,
                     upstream_factory=lambda: handle_gemini_generate_content(
-                        model_id, gemini_req, client, stream=True, flags=flags
+                        model_id,
+                        gemini_req,
+                        client,
+                        stream=True,
+                        flags=flags,
+                        record_error_log=False,
                     ),
                     ttl_seconds=int(replay_cfg["ttl_seconds"]),
                     max_entries=int(replay_cfg["max_entries"]),
@@ -988,7 +999,12 @@ async def chat_completions(
                 replay_headers = {"X-Cache-Replay": "hit" if replay_hit else "miss"}
             else:
                 gemini_response = await handle_gemini_generate_content(
-                    model_id, gemini_req, client, stream=True, flags=flags
+                    model_id,
+                    gemini_req,
+                    client,
+                    stream=True,
+                    flags=flags,
+                    record_error_log=False,
                 )
         except Exception as exc:
             return _error_from_exc(exc, request)
@@ -1445,6 +1461,18 @@ def _build_responses_stream_response(
         for ev in _close_message():
             yield ev
 
+        def _collect_all_output_text() -> str:
+            parts: list[str] = []
+            for it in output_items:
+                if not isinstance(it, dict) or it.get("type") != "message":
+                    continue
+                for cpart in it.get("content") or []:
+                    if isinstance(cpart, dict) and isinstance(cpart.get("text"), str):
+                        parts.append(cpart["text"])
+            if msg_opened and text_chunks:
+                parts.append("".join(text_chunks))
+            return "".join(parts)
+
         if stream_failure is not None:
             from aistudio_api.infrastructure.utils.error_log import record_error
 
@@ -1473,7 +1501,7 @@ def _build_responses_stream_response(
                 model=requested_model,
                 status="failed",
                 output_items=output_items,
-                output_text="".join(text_chunks),
+                output_text=_collect_all_output_text(),
                 usage=last_usage,
                 instructions=instructions,
                 error=err_payload,
@@ -1490,7 +1518,7 @@ def _build_responses_stream_response(
             status="incomplete" if is_truncated else "completed",
             incomplete_details={"reason": "max_output_tokens"} if is_truncated else None,
             output_items=output_items,
-            output_text="".join(text_chunks),
+            output_text=_collect_all_output_text(),
             usage=last_usage or {},
             instructions=instructions,
         )
@@ -1744,13 +1772,31 @@ async def _fake_responses_stream_response(
                 {"response": final_obj},
             )
         except Exception as exc:
+            from aistudio_api.infrastructure.utils.attempt_context import (
+                sync_attempt_account_from_task,
+            )
+            from aistudio_api.infrastructure.utils.error_log import record_error
+
+            sync_attempt_account_from_task(gen_task)
             status, body = openai_error_payload(exc)
             err_dict = body.get("error") if isinstance(body, dict) else {}
             if not isinstance(err_dict, dict):
                 err_dict = {"message": str(exc), "code": str(status)}
+            _err = record_error(
+                path=request.url.path if request is not None else "/v1/responses",
+                method=request.method if request is not None else "POST",
+                status=status,
+                message=str(err_dict.get("message") or exc),
+                code=str(err_dict.get("type") or "fake_stream_error"),
+                model=requested_model,
+                exc=exc,
+                upstream_body=str(exc),
+                source="openai_responses_fake_stream",
+            )
             err_payload = {
                 "code": str(err_dict.get("code") or status),
                 "message": str(err_dict.get("message") or exc),
+                "error_id": _err["id"],
             }
             failed_resp = build_openai_response_object(
                 response_id=response_id,
@@ -1849,7 +1895,10 @@ async def openai_responses(
         return _error_from_exc(exc, request)
 
     try:
-        enforce_api_key_policy(request, model_id)
+        from aistudio_api.application.api_service_gemini import resolve_model_path
+
+        policy_model_id = await resolve_model_path(model_id, client)
+        enforce_api_key_policy(request, policy_model_id)
     except HTTPException as exc:
         resp_err = _error_from_exc(exc, request)
         if exc.headers:
@@ -1884,7 +1933,12 @@ async def openai_responses(
     if stream:
         try:
             gemini_response = await handle_gemini_generate_content(
-                model_id, gemini_req, client, stream=True, flags=flags
+                model_id,
+                gemini_req,
+                client,
+                stream=True,
+                flags=flags,
+                record_error_log=False,
             )
         except Exception as exc:
             return _error_from_exc(exc, request)
@@ -1976,13 +2030,20 @@ async def legacy_completions(
         from aistudio_api.application.api_service_gemini import (
             generate_complete,
             handle_gemini_generate_content,
+            resolve_model_path,
         )
 
-        enforce_api_key_policy(request, model_id)
+        policy_model_id = await resolve_model_path(model_id, client)
+        enforce_api_key_policy(request, policy_model_id)
         gemini_req = openai_request_to_gemini(chat_payload, model_id)
         if stream:
             gemini_response = await handle_gemini_generate_content(
-                model_id, gemini_req, client, stream=True, flags=flags
+                model_id,
+                gemini_req,
+                client,
+                stream=True,
+                flags=flags,
+                record_error_log=False,
             )
         else:
             resp = await generate_complete(model_id, gemini_req, client, flags)
@@ -2044,6 +2105,10 @@ async def legacy_completions(
                     except StopAsyncIteration:
                         break
                     if "error" in event:
+                        from aistudio_api.infrastructure.utils.error_log import (
+                            record_error,
+                        )
+
                         err = (
                             event.get("error")
                             if isinstance(event.get("error"), dict)
@@ -2055,15 +2120,26 @@ async def legacy_completions(
                             if isinstance(raw_code, int) and 400 <= raw_code <= 599
                             else 500
                         )
-                        _, body = openai_error_payload(
-                            HTTPException(
-                                status_code=code_val,
-                                detail={
-                                    "message": str(err.get("message") or "upstream error"),
-                                    "type": str(err.get("status") or "upstream_error"),
-                                },
-                            )
+                        err_exc = HTTPException(
+                            status_code=code_val,
+                            detail={
+                                "message": str(err.get("message") or "upstream error"),
+                                "type": str(err.get("status") or "upstream_error"),
+                            },
                         )
+                        err_status, body = openai_error_payload(err_exc)
+                        _err = record_error(
+                            path=request.url.path,
+                            method=request.method,
+                            status=err_status,
+                            message=str(err.get("message") or "upstream error"),
+                            code=str(err.get("status") or "stream_error"),
+                            model=requested_model,
+                            exc=err_exc,
+                            source="openai_completions_stream",
+                        )
+                        if isinstance(body, dict) and isinstance(body.get("error"), dict):
+                            body["error"]["error_id"] = _err["id"]
                         yield _sse(body)
                         yield "data: [DONE]\n\n"
                         return
@@ -2159,7 +2235,13 @@ async def images_generations(
     client: AIStudioClient = Depends(get_client),
 ):
     """OpenAI 图片生成：复用 Gemini 原生图片模型，返回 b64_json。"""
-    from aistudio_api.application.api_service_gemini import _do_generate_content
+    from aistudio_api.application.api_service_gemini import (
+        generate_complete,
+        resolve_model_path,
+    )
+    from aistudio_api.infrastructure.utils import activity_log
+
+    activity_log.set_protocol("openai")
 
     try:
         payload: Any = await request.json()
@@ -2172,6 +2254,16 @@ async def images_generations(
     if not isinstance(prompt, str) or not prompt.strip():
         return _error_response(400, "prompt 不能为空", request=request)
     requested_model = str(payload.get("model") or DEFAULT_IMAGE_MODEL)
+    activity_log.set_request_context(
+        protocol="openai",
+        path=request.url.path,
+        method=request.method,
+        client_ip=getattr(request.state, "activity_client_ip", None)
+        or activity_log.extract_client_ip(request),
+        api_key_label=getattr(request.state, "api_key_label", None),
+        requested_model=requested_model,
+        received_at=getattr(request.state, "activity_received_at", None),
+    )
     flags = resolve_flags(model_id=requested_model, payload=payload)
     base_hint = flags.model_hint or requested_model
     lower_req_model = base_hint.lower()
@@ -2210,8 +2302,9 @@ async def images_generations(
     try:
         from aistudio_api.application.api_key_policy import enforce_api_key_policy
 
-        enforce_api_key_policy(request, model_id)
-        resp = await _do_generate_content(model_id, gemini_req, client)
+        policy_model_id = await resolve_model_path(model_id, client)
+        enforce_api_key_policy(request, policy_model_id)
+        resp = await generate_complete(model_id, gemini_req, client, flags)
     except HTTPException as exc:
         resp_err = _error_from_exc(exc, request)
         if exc.headers:

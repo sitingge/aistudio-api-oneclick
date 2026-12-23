@@ -281,6 +281,8 @@ async def force_next_account(
 
 class ConfigYamlUpdateRequest(BaseModel):
     yaml_content: str
+    expected_hash: str | None = None
+    base_yaml: str | None = None
 
 
 @protected_router.get("/config")
@@ -295,11 +297,14 @@ async def get_system_config() -> dict[str, object]:
         is_dump_to_file_enabled,
     )
 
+    import hashlib
+
     config_yaml_path = _resolve_config_path(None)
     yaml_content = ""
     if config_yaml_path.exists():
         with contextlib.suppress(Exception):
             yaml_content = config_yaml_path.read_text(encoding="utf-8")
+    yaml_hash = hashlib.sha256(yaml_content.encode("utf-8")).hexdigest()
     from aistudio_api.infrastructure.waa.daemon import (
         get_signer_process,
         is_signer_binary_ready,
@@ -319,6 +324,7 @@ async def get_system_config() -> dict[str, object]:
         "proxy": proxy,
         "auth_enabled": settings.auth_enabled,
         "yaml_content": yaml_content,
+        "yaml_hash": yaml_hash,
         "log_level": get_log_level(),
         "dump_requests": is_dump_requests_enabled(),
         "debug_env_active": is_debug_env_active(),
@@ -384,6 +390,31 @@ async def update_config_yaml(req: ConfigYamlUpdateRequest) -> dict[str, object]:
         except ValueError as e:
             raise HTTPException(400, detail=f"配置校验失败: {e}") from e
     config_yaml_path = _resolve_config_path(None)
+    # 乐观锁防并发覆盖：若调用方传入 expected_hash 或 base_yaml，校验磁盘文件是否已被其他操作（如新建 API Key）更新
+    if req.expected_hash is not None or req.base_yaml is not None:
+        import hashlib
+
+        current_disk_text = ""
+        if config_yaml_path.exists():
+            with contextlib.suppress(Exception):
+                current_disk_text = config_yaml_path.read_text(encoding="utf-8")
+        current_disk_hash = hashlib.sha256(
+            current_disk_text.encode("utf-8")
+        ).hexdigest()
+        expected_hash = (
+            req.expected_hash.strip()
+            if isinstance(req.expected_hash, str) and req.expected_hash.strip()
+            else (
+                hashlib.sha256(req.base_yaml.encode("utf-8")).hexdigest()
+                if req.base_yaml is not None
+                else None
+            )
+        )
+        if expected_hash and expected_hash != current_disk_hash:
+            raise HTTPException(
+                409,
+                detail="配置文件在您打开后已被其他操作更新（例如新建/修改了 API Key 或开关），请先刷新最新配置再保存。",
+            )
     try:
         atomic_write_text(config_yaml_path, req.yaml_content)
         invalidate_config_cache()
@@ -422,7 +453,13 @@ async def update_config_yaml(req: ConfigYamlUpdateRequest) -> dict[str, object]:
             )
             set_dump_dir(clean_dump_dir)
         logger.info("已更新并重载 config.yaml")
-        return {"ok": True, "message": "配置已保存并重载"}
+        import hashlib
+
+        return {
+            "ok": True,
+            "message": "配置已保存并重载",
+            "yaml_hash": hashlib.sha256(req.yaml_content.encode("utf-8")).hexdigest(),
+        }
     except Exception as e:
         raise HTTPException(500, detail=f"写入配置文件失败: {e}") from e
 
@@ -2715,7 +2752,7 @@ async def pool_bulk_action(
             if updated is not None:
                 affected.append(acc_id)
                 if enabled:
-                    rotator.clear_cooldown(acc_id)
+                    rotator.clear_cooldown(acc_id, preserve_drip=True)
     elif action == "delete":
         for acc_id in ids:
             if service.delete_account(acc_id):
@@ -2811,10 +2848,12 @@ async def pool_import(
                         new_cookies=cookie_dict,
                         rotated_at=time.time(),
                     )
-                    # 同步解除登录态失效锁定并记录保活成功
+                    # 同步解除登录态失效锁定并保留已有 429 额度冷却
                     if runtime_state.rotator is not None:
                         for sid in {target_acc.id, *synced_ids}:
-                            runtime_state.rotator.clear_cooldown(sid)
+                            runtime_state.rotator.clear_cooldown(
+                                sid, preserve_drip=True
+                            )
                     created.append(
                         {
                             "id": target_acc.id,
@@ -2847,7 +2886,9 @@ async def pool_import(
                         service.update_account_group(meta.id, group)
                     if runtime_state.rotator is not None:
                         runtime_state.rotator.add_account(meta.id)
-                        runtime_state.rotator.clear_cooldown(meta.id)
+                        runtime_state.rotator.clear_cooldown(
+                            meta.id, preserve_drip=True
+                        )
                     created.append(
                         {
                             "id": meta.id,

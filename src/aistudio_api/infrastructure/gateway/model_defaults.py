@@ -722,6 +722,7 @@ def _default_config() -> dict[str, object]:
 
 
 _CONFIG_CACHE: dict[str, tuple[float, dict[str, object]]] = {}
+_LAST_GOOD_CONFIG: dict[str, dict[str, object]] = {}
 _API_KEYS_CACHE: dict[str, tuple[float, frozenset[str], list[dict[str, Any]]]] = {}
 
 
@@ -747,9 +748,37 @@ def _load_yaml_config(config_path: Path) -> dict[str, object]:
     if cached is not None and cached[0] == mtime:
         return cached[1]
 
-    loaded = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
-    if not isinstance(loaded, dict):
+    try:
+        raw_text = config_path.read_text(encoding="utf-8")
+        loaded = yaml.safe_load(raw_text)
+    except Exception as exc:
+        import logging
+
+        logging.getLogger("aistudio.model_defaults").error(
+            "读取或解析 config.yaml 失败 (%s): %s，已回退使用上一份有效配置",
+            config_path,
+            exc,
+        )
+        fallback = _LAST_GOOD_CONFIG.get(path_key)
+        if fallback is not None:
+            return dict(fallback)
+        return _default_config()
+
+    if loaded is None:
         loaded = {}
+    elif not isinstance(loaded, dict):
+        import logging
+
+        logging.getLogger("aistudio.model_defaults").error(
+            "config.yaml 顶层结构非法 (%s: %s)，已回退使用上一份有效配置",
+            config_path,
+            type(loaded).__name__,
+        )
+        fallback = _LAST_GOOD_CONFIG.get(path_key)
+        if fallback is not None:
+            return dict(fallback)
+        return _default_config()
+
     merged: dict[str, object] = _default_config()
     merged.update(loaded)
     raw_merged_defaults = merged.get("model_defaults")
@@ -761,6 +790,7 @@ def _load_yaml_config(config_path: Path) -> dict[str, object]:
         merged_model_defaults.update(raw_loaded_defaults)
         merged["model_defaults"] = merged_model_defaults
     _CONFIG_CACHE[path_key] = (mtime, merged)
+    _LAST_GOOD_CONFIG[path_key] = merged
     return merged
 
 

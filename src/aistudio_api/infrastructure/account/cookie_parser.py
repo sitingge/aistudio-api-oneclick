@@ -1124,6 +1124,14 @@ async def probe_google_accounts_infinite(
                     elif resp.status_code == 401:
                         consecutive_failures += 1
                         logger.debug("子账号 u/%s 未授权 (HTTP 401)", u_index)
+                    elif resp.status_code == 403:
+                        # 单个子账号可能是未开通 AI Studio 的组织/企业号：跳过该序号继续探测后续 u/N，
+                        # 不增加 consecutive_failures，仅靠 limit_accounts 上限防止死循环。
+                        last_unexpected_status = 403
+                        logger.warning(
+                            "子账号 u/%s 返回 HTTP 403（可能未开通 AI Studio 或无权限），已跳过继续探测后续序号",
+                            u_index,
+                        )
                     else:
                         consecutive_failures += 1
                         last_unexpected_status = resp.status_code

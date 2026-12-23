@@ -73,10 +73,17 @@ export const systemApi = {
     })
   },
 
-  updateConfigYaml(yamlContent: string): Promise<{ ok: boolean; message: string }> {
+  updateConfigYaml(
+    yamlContent: string,
+    expectedHash?: string,
+  ): Promise<{ ok: boolean; message: string; yaml_hash?: string }> {
+    const payload: Record<string, string> = { yaml_content: yamlContent }
+    if (expectedHash) {
+      payload.expected_hash = expectedHash
+    }
     return request('/config/yaml', {
       method: 'PUT',
-      body: JSON.stringify({ yaml_content: yamlContent }),
+      body: JSON.stringify(payload),
     })
   },
 

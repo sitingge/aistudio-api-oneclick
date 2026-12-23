@@ -38,10 +38,12 @@ import {
 
 const props = defineProps<{
   initialYaml?: string
+  initialHash?: string
 }>()
 
 const emit = defineEmits<{
   saved: []
+  reload: []
 }>()
 
 const toast = useToastStore()
@@ -291,12 +293,17 @@ async function handleSave() {
   }
 
   try {
-    await systemApi.updateConfigYaml(contentToSave)
+    await systemApi.updateConfigYaml(contentToSave, props.initialHash)
     toast.success('配置已成功保存并完成热重载！')
     emit('saved')
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : '保存配置失败'
-    toast.error(msg)
+    if (msg.includes('已被其他操作更新') || msg.includes('409')) {
+      toast.error(msg)
+      emit('reload')
+    } else {
+      toast.error(msg)
+    }
   } finally {
     saving.value = false
   }

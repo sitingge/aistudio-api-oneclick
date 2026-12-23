@@ -131,7 +131,14 @@ def is_html_payload(text: str, content_type: str = "") -> bool:
 
 
 def is_login_redirect_payload(text: str) -> bool:
-    """检测响应文本是否包含 Google 登录页或欢迎页重定向特征。"""
+    """检测响应文本是否包含 Google 登录页或欢迎页重定向特征。
+
+    以 ``)]}'`` 或 ``[`` 开头的 JSPB/JSON 响应体属于数据流（含截断数据），
+    绝不可能是 Google 登录跳转 HTML 页面，避免回复提到登录网址时被误判 401。
+    """
+    stripped = text.lstrip()
+    if stripped.startswith((")]}'", "[")):
+        return False
     lower = text[:2000].lower()
     return (
         "servicelogin" in lower

@@ -13,6 +13,7 @@ from aistudio_api.application.api_service_gemini import (
     handle_gemini_count_tokens,
     handle_gemini_decisions,
     handle_gemini_generate_content,
+    resolve_model_path,
 )
 from aistudio_api.infrastructure.gateway.client import AIStudioClient
 from aistudio_api.infrastructure.utils.logger import get_logger
@@ -61,7 +62,13 @@ async def generate_content(
         requested_model=model_path,
         received_at=getattr(request.state, "activity_received_at", None),
     )
-    enforce_api_key_policy(request, model_path)
+    from aistudio_api.application.enhancements import resolve_flags
+
+    effective_flags = resolve_flags(model_id=model_path)
+    resolved_policy_model = await resolve_model_path(
+        effective_flags.model_hint or model_path, client
+    )
+    enforce_api_key_policy(request, resolved_policy_model)
     replay_cfg = get_configured_cache_replay_settings()
     if replay_cfg["enabled"]:
         import asyncio
@@ -175,7 +182,13 @@ async def stream_generate_content(
         requested_model=model_path,
         received_at=getattr(request.state, "activity_received_at", None),
     )
-    enforce_api_key_policy(request, model_path)
+    from aistudio_api.application.enhancements import resolve_flags
+
+    effective_flags = resolve_flags(model_id=model_path)
+    resolved_policy_model = await resolve_model_path(
+        effective_flags.model_hint or model_path, client
+    )
+    enforce_api_key_policy(request, resolved_policy_model)
     replay_cfg = get_configured_cache_replay_settings()
     if replay_cfg["enabled"]:
         replay_key = build_replay_key(
@@ -222,5 +235,5 @@ async def create_decision(
     logger.debug("收到 decisions 请求: model=%s", req.model)
     from aistudio_api.application.api_key_policy import enforce_api_key_policy
 
-    enforce_api_key_policy(request, req.model)
+    enforce_api_key_policy(request, req.model or "gemini-decision-1")
     return await handle_gemini_decisions(req, client)

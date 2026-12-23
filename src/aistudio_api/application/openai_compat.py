@@ -1346,8 +1346,30 @@ def responses_request_to_chat_payload(payload: dict[str, Any]) -> dict[str, Any]
             ):
                 call_id = str(item.get("call_id") or item.get("id") or "")
                 raw_out = item.get("output")
-                if isinstance(raw_out, list):
-                    # 保留结构化多模态内容块（如 Codex 看图工具返回的 input_image），由下游拆分为图片 Part
+                _RESPONSES_OUTPUT_BLOCK_TYPES = frozenset(
+                    {
+                        "input_text",
+                        "output_text",
+                        "text",
+                        "input_image",
+                        "image_url",
+                        "input_file",
+                        "file",
+                        "input_audio",
+                        "audio",
+                    }
+                )
+                is_content_block_list = (
+                    isinstance(raw_out, list)
+                    and bool(raw_out)
+                    and all(isinstance(el, dict) and isinstance(el.get("type"), str) for el in raw_out)
+                    and any(
+                        str(el.get("type") or "").strip().lower() in _RESPONSES_OUTPUT_BLOCK_TYPES
+                        for el in raw_out
+                    )
+                )
+                if is_content_block_list:
+                    # 仅对标准 Responses 多模态内容块列表拆分文本/图片/文件；普通 JSON 数组原样序列化保留
                     tool_content: Any = _convert_responses_content_parts(raw_out)
                 elif isinstance(raw_out, str):
                     tool_content = raw_out

@@ -21,6 +21,7 @@ export interface SystemConfig {
   proxy?: ProxyStatus
   auth_enabled: boolean
   yaml_content: string
+  yaml_hash?: string
   log_level?: string
   dump_requests?: boolean
   debug_env_active?: boolean

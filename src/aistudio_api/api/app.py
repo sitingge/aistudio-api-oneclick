@@ -13,7 +13,7 @@ from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from aistudio_api.application.api_service_gemini import classify_gemini_error_payload
@@ -476,16 +476,27 @@ async def _extension_cors(request: Request, call_next):
     is_ext = origin.startswith(("chrome-extension://", "moz-extension://"))
     is_public_api = path == "/health" or path.startswith(("/v1/", "/v1beta/"))
 
+    default_public_headers = (
+        "Content-Type, Authorization, x-goog-api-key, x-api-key, "
+        "x-goog-api-client, x-stainless-os, x-stainless-lang, x-stainless-package-version, "
+        "x-stainless-runtime, x-stainless-runtime-version, x-stainless-arch, x-stainless-retry-count"
+    )
     if request.method == "OPTIONS" and origin and (is_ext or is_public_api):
         allow_origin = origin if is_ext else "*"
-        return JSONResponse(
+        req_headers = (request.headers.get("access-control-request-headers") or "").strip()
+        allow_headers = (
+            "Content-Type, Authorization, x-goog-api-key, x-api-key"
+            if is_ext and not is_public_api
+            else (req_headers or default_public_headers)
+        )
+        return Response(
             status_code=204,
-            content=None,
             headers={
                 "Access-Control-Allow-Origin": allow_origin,
                 "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-                "Access-Control-Allow-Headers": "Content-Type, Authorization, x-goog-api-key, x-api-key",
+                "Access-Control-Allow-Headers": allow_headers,
                 "Access-Control-Max-Age": "600",
+                "Vary": "Origin, Access-Control-Request-Headers",
             },
         )
     response = await call_next(request)
@@ -496,7 +507,7 @@ async def _extension_cors(request: Request, call_next):
         response.headers.setdefault("Access-Control-Allow-Origin", "*")
         response.headers.setdefault(
             "Access-Control-Allow-Headers",
-            "Content-Type, Authorization, x-goog-api-key, x-api-key",
+            default_public_headers,
         )
     return response
 

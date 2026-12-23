@@ -419,12 +419,34 @@ async def wait_for_command(
         cfg_flag = bool(inst.get("config_updated"))
         queue = inst.get("pending_commands")
         pending: dict[str, Any] | None = None
+        now_ts = time.time()
         if isinstance(queue, deque) and queue:
-            pending = queue.popleft()
+            while queue:
+                cand = queue.popleft()
+                if not isinstance(cand, dict):
+                    continue
+                exp = cand.get("expires_at")
+                if isinstance(exp, (int, float)) and now_ts > float(exp):
+                    continue
+                rid = cand.get("request_id")
+                if cand.get("_tracked_future") and (
+                    not isinstance(rid, str) or rid not in _pending_futures
+                ):
+                    # 发起方已超时或取消，跳过作废指令，避免浏览器重连后白开标签页
+                    continue
+                pending = {k: v for k, v in cand.items() if not k.startswith("_")}
+                break
             inst["pending_command"] = queue[0] if queue else None
         elif isinstance(inst.get("pending_command"), dict):
-            pending = inst["pending_command"]
+            cand = inst["pending_command"]
             inst["pending_command"] = None
+            exp = cand.get("expires_at")
+            rid = cand.get("request_id")
+            if not (isinstance(exp, (int, float)) and now_ts > float(exp)) and not (
+                cand.get("_tracked_future")
+                and (not isinstance(rid, str) or rid not in _pending_futures)
+            ):
+                pending = {k: v for k, v in cand.items() if not k.startswith("_")}
         if isinstance(pending, dict):
             inst["config_updated"] = False
             return {"refresh_requested": True, "config_updated": cfg_flag, **pending}
@@ -1051,7 +1073,7 @@ async def import_all_from_extension(
                     )
                     if runtime_state.rotator is not None:
                         runtime_state.rotator.add_account(meta.id)
-                        runtime_state.rotator.clear_cooldown(meta.id)
+                        runtime_state.rotator.clear_cooldown(meta.id, preserve_drip=True)
                     cookie_keepalive.record_account(
                         meta.id, ok=True, changed=True, status=200, note="一键导入新增"
                     )
@@ -1105,7 +1127,7 @@ async def import_all_from_extension(
                 )
                 if runtime_state.rotator is not None:
                     runtime_state.rotator.add_account(meta.id)
-                    runtime_state.rotator.clear_cooldown(meta.id)
+                    runtime_state.rotator.clear_cooldown(meta.id, preserve_drip=True)
                 imported_ids.add(meta.id)
                 imported_rows.append(
                     {
@@ -1309,6 +1331,7 @@ async def request_refresh(
         _pending_futures[rid] = fut
         futs.append(fut)
         fut_rids.append(rid)
+        now_cmd = time.time()
         cmd = {
             "request_id": rid,
             "account_id": account_id,
@@ -1317,7 +1340,9 @@ async def request_refresh(
             "name_prefix": name_prefix,
             "group": group,
             "reason": reason,
-            "created_at": time.time(),
+            "created_at": now_cmd,
+            "expires_at": now_cmd + max(1.0, float(timeout)),
+            "_tracked_future": True,
         }
         queue = inst.get("pending_commands")
         if not isinstance(queue, deque):
@@ -1334,9 +1359,28 @@ async def request_refresh(
     for fut in pending:
         if not fut.done():
             fut.cancel()
+    timed_out_rids: set[str] = set()
     for rid, fut in zip(fut_rids, futs):
         if fut in pending:
             _pending_futures.pop(rid, None)
+            timed_out_rids.add(rid)
+    if timed_out_rids:
+        for inst in target_instances:
+            queue = inst.get("pending_commands")
+            if isinstance(queue, deque) and queue:
+                filtered = deque(
+                    (
+                        item
+                        for item in queue
+                        if not (
+                            isinstance(item, dict)
+                            and item.get("request_id") in timed_out_rids
+                        )
+                    ),
+                    maxlen=queue.maxlen or 32,
+                )
+                inst["pending_commands"] = filtered
+                inst["pending_command"] = filtered[0] if filtered else None
 
     results: list[object] = []
     for fut in done:

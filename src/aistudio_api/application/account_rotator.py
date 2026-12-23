@@ -509,17 +509,16 @@ class AccountStats:
         quota_info: QuotaErrorInfo | None = None,
     ) -> None:
         now = time.time()
-        self.total_requests += 1
-        self.total_rate_limited += 1
-        self.last_rate_limited = now
         cooldown_seconds = get_seconds_until_pacific_midnight()
 
         target_key = (
             "general" if (quota_info is not None and quota_info.is_global) else model
         )
         m_stats = self.get_model_daily(target_key)
+        already_cooling = m_stats.cooldown_until > now
+        self.total_requests += 1
+        self.last_rate_limited = now
         m_stats.requests += 1
-        m_stats.rate_limited += 1
         m_stats.last_used = now
         if quota_info is not None:
             if quota_info.metric:
@@ -540,6 +539,32 @@ class AccountStats:
                 and quota_info.retry_after_seconds > 0
             ):
                 m_stats.last_limit_retry_after = quota_info.retry_after_seconds
+
+        if already_cooling:
+            # 该模型当前已在冷却窗口内（多笔并发请求同时撞 429）：不重复累加限流阶梯，
+            # 避免 5 个并发请求瞬间把 60s 冷却直接拉成 1 小时；仅当新回报更长的明确冷却时顺延。
+            explicit_retry = (
+                quota_info.retry_after_seconds
+                if quota_info is not None
+                and quota_info.retry_after_seconds is not None
+                and quota_info.retry_after_seconds > 0
+                else None
+            )
+            effective_daily = daily or (quota_info is not None and quota_info.is_daily)
+            if effective_daily:
+                m_stats.drip_mode = True
+                m_stats.cooldown_until = max(
+                    m_stats.cooldown_until,
+                    now + max(1.0, explicit_retry or cooldown_seconds),
+                )
+            elif explicit_retry is not None:
+                m_stats.cooldown_until = max(
+                    m_stats.cooldown_until, now + max(1.0, explicit_retry)
+                )
+            return
+
+        self.total_rate_limited += 1
+        m_stats.rate_limited += 1
 
         from aistudio_api.infrastructure.gateway.model_defaults import (
             get_configured_rotator_settings,
@@ -659,6 +684,12 @@ class AccountStats:
 
     def record_session_expired(self, model: str | None = None) -> None:
         now = time.time()
+        self.last_auth_error = now
+        self.last_used = now
+        if self.is_session_expired_active(now):
+            # 账号当前已处于有效隔离窗口内（多笔并发请求同时回 401）：不重复累加计次或翻倍隔离时长
+            self.last_session_expired = now
+            return
         self.total_errors += 1
         self.auth_errors += 1
         self.session_expired = True
@@ -667,8 +698,6 @@ class AccountStats:
         ttl = min(21600.0, 1800.0 * (2 ** min(self.session_expired_count - 1, 3)))
         self.last_session_expired = now
         self.session_expired_until = now + ttl
-        self.last_auth_error = now
-        self.last_used = now
         # 401 登录态失效未消耗上游模型配额，只记错误计数，不累加 requests
         m_stats = self.get_model_daily(model)
         m_stats.errors += 1

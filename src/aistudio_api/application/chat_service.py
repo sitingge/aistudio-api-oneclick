@@ -109,11 +109,14 @@ def _resolve_schema_type_code(schema: dict[str, object]) -> tuple[int, str, bool
                 or schema.get("all_of")
             )
             if isinstance(combiner, list) and combiner:
-                branch_types = [
+                raw_branch_types = [
                     str(b.get("type") or "").split(".")[-1].strip().lower()
                     for b in combiner
                     if isinstance(b, dict) and b.get("type")
                 ]
+                if "null" in raw_branch_types:
+                    is_nullable = True
+                branch_types = [t for t in raw_branch_types if t and t != "null"]
                 if "object" in branch_types:
                     schema_type = "object"
                 elif branch_types:
@@ -340,6 +343,53 @@ def _expand_schema_refs(
     return out
 
 
+def _is_null_schema_branch(sub: object) -> bool:
+    """判断 anyOf/oneOf 分支是否仅为 JSON Schema 的 null 类型分支。"""
+    if not isinstance(sub, dict):
+        return False
+    raw_type = sub.get("type")
+    if isinstance(raw_type, list):
+        non_empty = [str(t).split(".")[-1].strip().lower() for t in raw_type if t is not None]
+        is_null_type = bool(non_empty) and all(t == "null" for t in non_empty)
+    else:
+        is_null_type = str(raw_type or "").split(".")[-1].strip().lower() == "null"
+    if not is_null_type:
+        return False
+    return not any(
+        k in sub
+        for k in ("properties", "items", "prefixItems", "prefix_items", "anyOf", "any_of", "oneOf", "one_of", "allOf", "all_of")
+    )
+
+
+def _normalize_nullable_combiners(schema: dict[str, object]) -> dict[str, object]:
+    """将 anyOf/oneOf 中含 {"type": "null"} 的可选参数转为 nullable=True，避免 null 分支被编码为 object。"""
+    result = schema
+    for ck in ("anyOf", "any_of", "oneOf", "one_of"):
+        branches = result.get(ck)
+        if not isinstance(branches, list) or not branches:
+            continue
+        if not any(_is_null_schema_branch(b) for b in branches):
+            continue
+        non_null = [b for b in branches if not _is_null_schema_branch(b)]
+        updated = dict(result)
+        updated["nullable"] = True
+        if len(non_null) == 1 and isinstance(non_null[0], dict):
+            updated.pop(ck, None)
+            inner = dict(non_null[0])
+            # 外层元数据（如 description）若内层未指定则保留，合并后的 nullable 始终为 True
+            for k, v in inner.items():
+                if k == "nullable":
+                    continue
+                updated[k] = v
+            updated["nullable"] = True
+        elif len(non_null) >= 2:
+            updated[ck] = non_null
+        else:
+            updated.pop(ck, None)
+        result = updated
+    return result
+
+
 def encode_schema_to_wire(
     schema: dict[str, object], *, include_required: bool = True, _refs_expanded: bool = False
 ) -> list[object]:
@@ -347,6 +397,8 @@ def encode_schema_to_wire(
         expanded = _expand_schema_refs(schema, schema)
         if isinstance(expanded, dict):
             schema = expanded
+    if isinstance(schema, dict):
+        schema = _normalize_nullable_combiners(schema)
     type_code, schema_type, is_nullable = _resolve_schema_type_code(schema)
     wire = JspbArray([type_code])
 

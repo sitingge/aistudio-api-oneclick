@@ -9,6 +9,7 @@
 
 | 日期 | 版本标签 / 提交 | 适用通道 | 重点更新与修复摘要 |
 |---|---|---|---|
+| **2026-12-23** | `v2026.12.23.8` | 稳定版 / 测试版 | **19 项核心修复 + 7 处全仓同类补漏 + CORS 204 协议修正**（全链路续期/导入/启用/激活彻底保留 429 额度冷却；OpenAI/Gemini 全入口按真实解析模型执行单 Key 限额防伪造模型名绕过；截断 JSPB 正文不再误判登录页 401；`/v1/responses` 真流式 `output_text` 与工具普通 JSON 数组修复；多账号探测遇 403 跳过不漏后续槽位；过期刷新指令出队不重发；假流式子任务账号回传；Docker 单文件挂载原子写降级；并发 401/429 不叠加升级；设置页 `yaml_hash` 乐观锁防覆盖新 Key；损坏 `config.yaml` 回退上次有效配置；重导保留人工验证标记；工具 `anyOf:[T,null]` 转 `nullable`；`/v1`/`/v1beta` CORS 放行 SDK 头且 204 空响应体；流式报错记真实状态码不重复记录；`/v1/images/generations` 接入调用记录） |
 | **2026-12-23** | `v2026.12.23.7` | 稳定版 / 测试版 | **32 项深度稳定性、协议兼容与容错修复**（回复含登录网址防误 401、400 工具名 captcha 防误封、同步保活保留 429 额度冷却、`registry.json` 损坏自动重建、部分档位拉模型失败保留旧缓存、原生假流式 15s 保活与缓存命中统计、工具图片拆 `inlineData`、真流式文图工具排序、`Responses` 工具后新开消息、别名防绕过单 Key 限额、Docker 更新前置检查、Netscape `#HttpOnly_` 与注释头处理、`config.yaml` 全量原子写入等） |
 | **2026-12-23** | `v2026.12.23.6` (`3ef3118`) | 稳定版 / 测试版 | 浏览器扩展版本不一致提醒改为仅在同意安装扩展后于初次安装/启动项目/更新完成时检测一次，移除 60 秒轮询 |
 | **2026-12-23** | `v2026.12.23.5` (`6dddfea`) | 稳定版 / 测试版 | 工作台新增浏览器扩展版本与随包版本不一致时的自动弹窗与顶部横幅提醒 |
@@ -34,6 +35,37 @@
 ---
 
 ## 详细更新与修复记录
+
+### 2026-12-23 · `v2026.12.23.8`（稳定版 / 测试版）
+
+本次针对上一轮遗留缺口、回归边界与全仓同类调用点进行系统性排查与根治，共完成 **19 项核心问题修复 + 7 处全仓同类补漏 + 实机发现的 CORS 204 响应体修正**，并通过双通道 8 套自动化回归及隔离端口多模型实网验证。
+
+#### 一、全链路闭环补全（根治上次未覆盖分支）
+1. **所有续期 / 导入 / 启用 / 激活路径彻底保留 429 额度冷却**（`routes_accounts.py`、`routes_system.py`、`extension_bridge.py`）：除自动同步与保活外，手动续期、单个/批量/粘贴导入、账号启用、激活及多浏览器合并同步等全部 10 处续期入口均统一传入 `preserve_drip=True`，仅在明确点击「清冷却」时清空 429 额度冷却。
+2. **全入口按真实解析模型执行单 Key 限额，禁止伪造模型名绕过**（`routes_gemini.py`、`routes_openai.py`）：Gemini 原生 3 处路由与 OpenAI 4 处路由（`/v1/chat/completions`、`/v1/responses`、`/v1/completions`、`/v1/images/generations`）统一先通过 `resolve_model_path()` 解析真实目标模型（如伪造的 `claude-xyz` 回落至 `gemini-flash-latest`），再执行单 Key 权限检查与用量扣减。
+3. **截断的 JSPB 正文含登录网址不再误判为 401 掉登**（`domain/errors.py`、`client.py`、`streaming.py`）：`is_login_redirect_payload()` 从源头排除以 `)]}'` 或 `[` 开头的 JSPB 响应体，即使回复中途截断仍按可重试 `TransportError` 处理，不再误隔离正常账号。
+
+#### 二、`.7` 回归修复与边界加固
+4. **`/v1/responses` 真流式收尾正确填充 `output_text`**（`routes_openai.py`）：收尾聚合全部 `message` 条目的输出文本，不再因消息关闭清空临时缓冲而返回空 `output_text`。
+5. **`/v1/responses` 的 `function_call_output` 保留普通 JSON 数组**（`openai_compat.py`）：仅当数组元素全为标准 Responses 内容块（含 `input_text`/`input_image`/`input_file` 等已知 `type`）时拆分为多模态分片；普通 JSON 数组（如 `[{"city":"北京"}]`、`[1,2,3]`）原样序列化传递。
+6. **多账号探测跳过 403 子账号，不漏识后续槽位**（`cookie_parser.py`）：探测到未开通 AI Studio 的 403 槽位时记录日志并跳过，不计入连续失败且继续探测后续序号（仍受最大槽位上限保护，防死循环）。
+7. **超时作废的刷新指令自动出队且绝不补发给浏览器**（`extension_bridge.py`）：队列指令绑定过期时间与等待句柄，发起方超时立即清理并在扩展重连取指令时跳过已过期/无人等待的作废任务。
+8. **假流式子任务报错与正常结束均回传真实 `account_id`**（`attempt_context.py`、`api_service_gemini.py`、`routes_openai.py`）：从子协程上下文同步账号元数据回父协程，确保 Gemini 原生假流式与 OpenAI 假流式的活动日志与报错日志都能定位到具体账号。
+9. **Docker 单文件挂载 `config.yaml` 写回兼容**（`infrastructure/utils/common.py`）：`atomic_write_text` / `atomic_write_json` 在 `os.replace()` 遇到单文件绑定挂载的 `EBUSY`/`EXDEV`/`EPERM`/`EACCES` 时自动清理临时文件并退回原地截断写入 + `fsync`（`ENOSPC` 磁盘满仍严格报错）。
+
+#### 三、并发防护、配置安全、Schema 与可观测性修复
+10. **并发 401 不再重复累加隔离阶梯**（`account_rotator.py`）：账号已处于登录失效隔离期时，并发到达的后续 401 不重复增加失败次数。
+11. **并发 429 不再重复推高冷却时长**（`account_rotator.py`）：模型已处于 429 冷却期时，并发限流不再叠加计次（仅在明确收到更长/每日冷却时顺延截止时间）。
+12. **设置页新增 `yaml_hash` 乐观锁，防止旧内容覆盖新建 API Key**（`routes_system.py` + Vue 前端 `SettingsView.vue` / `VisualConfigEditor.vue`）：`GET /config` 返回 `yaml_hash`，保存 `PUT /config/yaml` 时携带 `expected_hash` 校验，检测到外部变更返回 `409 Conflict` 并提示刷新最新配置；切换到「高级设置」标签时自动刷新。
+13. **运行中 `config.yaml` 损坏时回退上次有效配置**（`model_defaults.py`）：维护跨缓存失效持久的 `_LAST_GOOD_CONFIG`，文件损坏或解析失败时记录错误日志并回退上次正常配置，避免全部请求报 500。
+14. **重导账号保留「需要人工验证」标记**（`account_store.py`）：`save_account` 保留既有 `needs_verification` 与 `verification_reason`，避免账号重新导入后仍停用却失去恢复入口。
+15. **工具可选参数 `anyOf: [T, null]` 正确标记 `nullable` 并支持传 `null`**（`chat_service.py`）：剥离 `{"type": "null"}` 分支并设置 `nullable=True`，单剩余分支直接展开到外层类型，不再误转为 `object` 导致模型无法传 `null`（已通过真实上游工具调用实测验证）。
+16. **开放 `/v1/*`、`/v1beta/*`、`/health` CORS 预检 SDK 请求头并修正 204 响应体**（`api/app.py`）：动态放行浏览器预检请求的 `Access-Control-Request-Headers`（默认覆盖 OpenAI `x-stainless-*` 与 Google `x-goog-api-client`），并将预检返回由 `JSONResponse(204, None)` 修正为标准空体 `Response(204)`，消除 `h11` 协议报错；`/pool/*` 维持仅允许浏览器扩展访问。
+17. **补齐 `/v1/responses` 假流式与 `/v1/completions` 流式失败的 `error_log` 落盘**（`routes_openai.py`）：失败时统一调用 `record_error` 并附带 `error_id`。
+18. **流式报错记录真实 HTTP 状态码且不再重复记录**（`api_service_gemini.py`、`routes_openai.py`）：改用 `classify_gemini_error_payload` 真实状态码替代硬编码 `502`，并通过 `record_error_log` 参数消除 OpenAI 真流式单错双记。
+19. **`/v1/images/generations` 接入实时调用记录**（`routes_openai.py`）：切换为统一登记活动日志的 `generate_complete`，生图请求在工作台「实时调用记录」完整可见。
+
+---
 
 ### 2026-12-23 · `v2026.12.23.7`（稳定版 / 测试版）
 

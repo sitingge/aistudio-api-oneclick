@@ -1780,6 +1780,7 @@ async def handle_gemini_generate_content(
     stream: bool,
     flags: EnhancementFlags | None = None,
     allow_keepalive: bool = True,
+    record_error_log: bool = True,
 ):
     effective_flags = flags if flags is not None else resolve_flags(model_id=model_path)
     # 兜底：请求一进来就把「当前活跃账号」写入报错上下文，流式首轮失败也能归因到号
@@ -1815,12 +1816,14 @@ async def handle_gemini_generate_content(
                 req=req,
                 model_path=resolved_path,
                 flags=effective_flags,
+                record_error_log=record_error_log,
             )
         return _build_gemini_streaming_response(
             client=client,
             req=req,
             model_path=resolved_path,
             flags=effective_flags,
+            record_error_log=record_error_log,
         )
     if not allow_keepalive:
         return await generate_complete(resolved_path, req, client, effective_flags)
@@ -1998,6 +2001,7 @@ def _build_gemini_fake_stream(
     req: GeminiGenerateContentRequest,
     model_path: str,
     flags: EnhancementFlags,
+    record_error_log: bool = True,
 ) -> StreamingResponse:
     """Gemini 原生协议的「假流式」：非流式取全量，再切块按 SSE 推出去。"""
     from aistudio_api.application.enhancements import (
@@ -2014,6 +2018,7 @@ def _build_gemini_fake_stream(
         from aistudio_api.infrastructure.utils import activity_log
         from aistudio_api.infrastructure.utils.attempt_context import (
             current_attempt_account,
+            sync_attempt_account_from_task,
         )
 
         _fake_acc = current_attempt_account() or {}
@@ -2193,7 +2198,11 @@ def _build_gemini_fake_stream(
                 final_payload["modelVersion"] = target_model
             if response_id:
                 final_payload["responseId"] = response_id
-            end_fake_acc = current_attempt_account() or _fake_acc
+            end_fake_acc = (
+                sync_attempt_account_from_task(gen_task)
+                or current_attempt_account()
+                or _fake_acc
+            )
             fake_finish_reason = (
                 resp.candidates[0].finishReason if resp.candidates else "STOP"
             )
@@ -2228,20 +2237,35 @@ def _build_gemini_fake_stream(
             from aistudio_api.infrastructure.utils.error_log import record_error
 
             logger.warning("假流式(Gemini)生成失败: %s", exc)
-            end_fake_acc = current_attempt_account() or _fake_acc
+            # 从独立生成子任务上下文回传实际使用的账号，确保 activity_log 与 record_error 均带真实账号归因
+            end_fake_acc = (
+                sync_attempt_account_from_task(gen_task)
+                or current_attempt_account()
+                or _fake_acc
+            )
+            err_status, err_msg, _ = classify_gemini_error_payload(exc)
             activity_finished = True
             activity_log.finish(
                 _fake_id,
                 status="error",
-                http_status=getattr(exc, "status", None)
-                or getattr(exc, "status_code", None),
+                http_status=err_status,
                 error=f"{type(exc).__name__}: {exc}",
                 model=model_path,
                 account_id=end_fake_acc.get("account_id"),
                 account_email=end_fake_acc.get("account_email"),
                 auth_user=end_fake_acc.get("auth_user"),
             )
-            record_error(path=f"/v1beta/models/{model_path}:streamGenerateContent", method="POST", status=502, message=str(exc), code="fake_stream_error", model=model_path, exc=exc, source="gemini_fake_stream")
+            if record_error_log:
+                record_error(
+                    path=f"/v1beta/models/{model_path}:streamGenerateContent",
+                    method="POST",
+                    status=err_status,
+                    message=err_msg or str(exc),
+                    code="fake_stream_error",
+                    model=model_path,
+                    exc=exc,
+                    source="gemini_fake_stream",
+                )
             yield format_sse_error(exc)
         finally:
             if gen_task is not None and not gen_task.done():
@@ -2249,7 +2273,11 @@ def _build_gemini_fake_stream(
                 with contextlib.suppress(BaseException):
                     await gen_task
             if not activity_finished:
-                end_acc = current_attempt_account() or _fake_acc
+                end_acc = (
+                    sync_attempt_account_from_task(gen_task)
+                    or current_attempt_account()
+                    or _fake_acc
+                )
                 activity_log.finish(
                     _fake_id,
                     status="aborted",
@@ -2272,6 +2300,7 @@ def _build_gemini_streaming_response(
     req: GeminiGenerateContentRequest,
     model_path: str,
     flags: EnhancementFlags | None = None,
+    record_error_log: bool = True,
 ) -> StreamingResponse:
     from aistudio_api.infrastructure.utils import activity_log as _act_log_mod
 
@@ -2768,12 +2797,12 @@ def _build_gemini_streaming_response(
             logger.warning("流式生成异常: model=%s, error=%s", model_path, exc)
             end_acc_meta, end_acc_id = _request_account(request_ctx)
             end_ctx = current_attempt_account() or _act_acc
+            err_status, err_msg, _ = classify_gemini_error_payload(exc)
             activity_finished = True
             activity_log.finish(
                 _act_id,
                 status="error",
-                http_status=getattr(exc, "status", None)
-                or getattr(exc, "status_code", None),
+                http_status=err_status,
                 error=f"{type(exc).__name__}: {exc}",
                 model=normalized.model if normalized else model_path,
                 account_id=end_acc_id or end_ctx.get("account_id"),
@@ -2782,7 +2811,17 @@ def _build_gemini_streaming_response(
                 auth_user=getattr(end_acc_meta, "auth_user", None)
                 or end_ctx.get("auth_user"),
             )
-            record_error(path=f"/v1beta/models/{model_path}:streamGenerateContent", method="POST", status=502, message=str(exc), code="stream_error", model=model_path, exc=exc, source="gemini_stream")
+            if record_error_log:
+                record_error(
+                    path=f"/v1beta/models/{model_path}:streamGenerateContent",
+                    method="POST",
+                    status=err_status,
+                    message=err_msg or str(exc),
+                    code="stream_error",
+                    model=model_path,
+                    exc=exc,
+                    source="gemini_stream",
+                )
             yield format_sse_error(exc)
         finally:
             if not activity_finished:

@@ -4,16 +4,35 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import errno
 import json
 import os
 import time
 from pathlib import Path
 
+_ATOMIC_REPLACE_FALLBACK_ERRNOS = frozenset(
+    {
+        errno.EBUSY,
+        errno.EXDEV,
+        errno.EPERM,
+        errno.EACCES,
+    }
+)
+
+
+def _write_file_in_place(path: Path, content: str, *, encoding: str = "utf-8") -> None:
+    """容器单文件 bind mount（EBUSY/EXDEV）无法 rename 替换时的原位覆写兜底。"""
+    with path.open("w", encoding=encoding) as fh:
+        fh.write(content)
+        fh.flush()
+        with contextlib.suppress(OSError):
+            os.fsync(fh.fileno())
+
 
 def atomic_write_text(
     path: Path | str, content: str, *, encoding: str = "utf-8"
 ) -> None:
-    """原子写入文本/YAML 文件（先写唯一临时文件并刷盘，再原子替换，防止断电或满盘留下残缺文件）。"""
+    """原子写入文本/YAML 文件（先写唯一临时文件并刷盘，再原子替换；Docker 单文件挂载遇 EBUSY 自动回退原位写入）。"""
     target_path = Path(path).resolve()
     target_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = target_path.with_suffix(
@@ -25,7 +44,15 @@ def atomic_write_text(
             fh.flush()
             with contextlib.suppress(OSError):
                 os.fsync(fh.fileno())
-        tmp_path.replace(target_path)
+        try:
+            tmp_path.replace(target_path)
+        except OSError as exc:
+            if exc.errno in _ATOMIC_REPLACE_FALLBACK_ERRNOS:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink()
+                _write_file_in_place(target_path, content, encoding=encoding)
+                return
+            raise
     except Exception:
         if tmp_path.exists():
             with contextlib.suppress(OSError):
@@ -34,7 +61,7 @@ def atomic_write_text(
 
 
 def atomic_write_json(path: Path | str, data: object, *, compact: bool = False) -> None:
-    """原子写入 JSON 文件（写唯一临时文件后原子替换，防止写穿或损坏）。"""
+    """原子写入 JSON 文件（写唯一临时文件后原子替换；遇单文件挂载 EBUSY 自动回退原位写入）。"""
     target_path = Path(path).resolve()
     target_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = target_path.with_suffix(f".tmp.{os.getpid()}_{time.time_ns()}")
@@ -45,7 +72,15 @@ def atomic_write_json(path: Path | str, data: object, *, compact: bool = False) 
             else json.dumps(data, ensure_ascii=False, indent=2)
         )
         tmp_path.write_text(serialized, encoding="utf-8")
-        tmp_path.replace(target_path)
+        try:
+            tmp_path.replace(target_path)
+        except OSError as exc:
+            if exc.errno in _ATOMIC_REPLACE_FALLBACK_ERRNOS:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink()
+                _write_file_in_place(target_path, serialized, encoding="utf-8")
+                return
+            raise
     except Exception:
         if tmp_path.exists():
             with contextlib.suppress(OSError):

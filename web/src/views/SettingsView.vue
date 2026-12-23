@@ -186,7 +186,7 @@ onMounted(() => {
           type="button"
           class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer"
           :class="activeTab === 'advanced' ? 'bg-brand-600 text-white shadow-2xs' : 'bg-slate-100 text-slate-600 hover:bg-slate-200/70'"
-          @click="activeTab = 'advanced'"
+          @click="activeTab = 'advanced'; loadConfig()"
         >
           <Sliders class="w-3.5 h-3.5" />
           <span>运行状态与规则配置</span>
@@ -469,7 +469,13 @@ onMounted(() => {
       </div>
 
       <LogConfigCard v-if="config" :initial-config="config" @saved="loadConfig" />
-      <VisualConfigEditor v-if="config" :initial-yaml="config.yaml_content" @saved="loadConfig" />
+      <VisualConfigEditor
+        v-if="config"
+        :initial-yaml="config.yaml_content"
+        :initial-hash="config.yaml_hash"
+        @saved="loadConfig"
+        @reload="loadConfig"
+      />
     </div>
   </div>
 </template>

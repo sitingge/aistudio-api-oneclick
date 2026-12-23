@@ -45,8 +45,26 @@ def clear_attempt_account() -> None:
     _current.set(None)
 
 
+def sync_attempt_account_from_task(task: Any) -> dict[str, Any] | None:
+    """将独立 asyncio.Task 内部记录的尝试账号同步回当前协程上下文。"""
+    if task is not None:
+        get_ctx = getattr(task, "get_context", None)
+        if callable(get_ctx):
+            try:
+                ctx = get_ctx()
+                val = ctx.get(_current)
+                if isinstance(val, dict) and val.get("account_id"):
+                    copied = dict(val)
+                    _current.set(copied)
+                    return copied
+            except Exception:
+                pass
+    return current_attempt_account()
+
+
 __all__ = [
     "clear_attempt_account",
     "current_attempt_account",
     "set_attempt_account",
+    "sync_attempt_account_from_task",
 ]
