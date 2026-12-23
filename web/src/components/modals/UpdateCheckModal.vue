@@ -26,6 +26,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   'update:modelValue': [value: boolean]
   checked: [data: SystemUpdateCheckResponse]
+  updated: []
 }>()
 
 const toast = useToastStore()
@@ -222,11 +223,18 @@ async function handleApplyUpdate() {
   try {
     const res = await systemApi.applyUpdate(selectedChannel.value)
     applyResult.value = res
+    // 标记更新已完成：重启刷新或就地完成后触发一次扩展版本核验
+    try {
+      localStorage.setItem('asp_post_update_ext_check', '1')
+    } catch {
+      // 忽略存储异常
+    }
     if (res.restarting) {
       toast.success(`本次实际更新 ${res.updated_count} 个文件，服务正在自动重启...`)
       void waitForGatewayRestart()
     } else {
       toast.success(`本次实际更新 ${res.updated_count} 个文件，请重启服务后生效`)
+      emit('updated')
       await runCheck(selectedChannel.value)
     }
   } catch (err: unknown) {

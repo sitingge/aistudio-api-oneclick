@@ -19,7 +19,8 @@ import type {
   SystemUpdateCheckResponse,
 } from '@/types'
 
-const EXT_MISMATCH_DISMISS_KEY = 'asp_ext_version_mismatch_dismissed'
+const EXT_CHECKED_BOOT_KEY = 'asp_ext_ver_checked_boot_id'
+const POST_UPDATE_EXT_CHECK_KEY = 'asp_post_update_ext_check'
 
 const route = useRoute()
 const accountsStore = useAccountsStore()
@@ -35,20 +36,14 @@ const refreshing = ref(false)
 const checkingUpdate = ref(false)
 const updateInfo = ref<SystemUpdateCheckResponse | null>(null)
 const extStatus = ref<ExtensionSyncStatus | null>(null)
-let extPollTimer: ReturnType<typeof setInterval> | null = null
+let startupRetryTimer: ReturnType<typeof setTimeout> | null = null
 
 const hasUpdate = computed(() => Boolean(updateInfo.value?.ok && updateInfo.value?.has_update))
 const mismatchedExtItems = computed<ExtensionVersionMismatchItem[]>(() => {
-  if (!extStatus.value?.version_mismatch) return []
+  if (extStatus.value?.consent !== 'accepted' || !extStatus.value?.version_mismatch) return []
   return extStatus.value.mismatched_instances ?? []
 })
 const hasExtMismatch = computed(() => mismatchedExtItems.value.length > 0)
-const extMismatchFingerprint = computed(() =>
-  mismatchedExtItems.value
-    .map((item) => `${item.instance_id}:${item.installed_version || 'unknown'}->${item.expected_version}`)
-    .sort()
-    .join('|')
-)
 const versionLabel = computed(() => {
   const info = updateInfo.value
   if (!info) return '检查版本更新'
@@ -69,21 +64,65 @@ async function silentCheckUpdate() {
   }
 }
 
-async function checkExtensionVersion(manual = false) {
+/**
+ * 扩展版本一致性检查（仅限同意安装专用扩展的用户）：
+ * - 'startup'：初次安装或本次项目启动时仅检查一次（若刚启动扩展尚未连上，仅 3.5s 后补查一次即止，绝不轮询）
+ * - 'post-update'：在线更新完成后检查一次
+ * - 'manual'：用户在弹窗/横幅中主动点击「重新检测」时检查
+ */
+async function checkExtensionVersion(
+  trigger: 'startup' | 'post-update' | 'manual',
+  allowOneStartupRetry = false,
+) {
+  const manual = trigger === 'manual'
   if (manual) recheckingExt.value = true
   try {
     const status = await poolApi.extensionStatus()
     extStatus.value = status
+
+    // 未同意安装专用扩展（选了 [2] 不同意进入手动模式，或尚未确认）：完全静默，不弹窗也不显示横幅
+    if (status.consent !== 'accepted') {
+      extMismatchModalOpen.value = false
+      localStorage.removeItem(POST_UPDATE_EXT_CHECK_KEY)
+      return
+    }
+
+    const bootId = status.server_boot_id || ''
+    const hasPostUpdateFlag = localStorage.getItem(POST_UPDATE_EXT_CHECK_KEY) === '1'
+    const lastCheckedBootId = localStorage.getItem(EXT_CHECKED_BOOT_KEY) || ''
+    const isFreshBootOrUpdate =
+      trigger === 'post-update' ||
+      hasPostUpdateFlag ||
+      (Boolean(bootId) && lastCheckedBootId !== bootId)
+
+    // 非手动且本次启动/更新已经检查过：不再重复检测弹窗
+    if (!manual && !isFreshBootOrUpdate) {
+      return
+    }
+
+    // 刚启动时如果扩展还在重连网关（1~3 秒），仅补查一次即止，不开启定时轮询
+    if (!manual && !status.connected && allowOneStartupRetry) {
+      if (startupRetryTimer) clearTimeout(startupRetryTimer)
+      startupRetryTimer = setTimeout(() => {
+        startupRetryTimer = null
+        void checkExtensionVersion(trigger, false)
+      }, 3500)
+      return
+    }
+
+    // 记录本次启动/更新已完成检测
+    if (bootId) {
+      localStorage.setItem(EXT_CHECKED_BOOT_KEY, bootId)
+    }
+    localStorage.removeItem(POST_UPDATE_EXT_CHECK_KEY)
+
     if (status.version_mismatch && (status.mismatched_instances?.length ?? 0) > 0) {
-      const fp = extMismatchFingerprint.value
-      const dismissedFp = sessionStorage.getItem(EXT_MISMATCH_DISMISS_KEY) || ''
       if (manual) {
         toast.warning('仍有浏览器扩展未更新到最新版本，请点扩展页的「重新加载」后再试')
-      } else if (fp && dismissedFp !== fp) {
+      } else {
         extMismatchModalOpen.value = true
       }
     } else {
-      sessionStorage.removeItem(EXT_MISMATCH_DISMISS_KEY)
       if (extMismatchModalOpen.value) {
         extMismatchModalOpen.value = false
       }
@@ -101,23 +140,22 @@ async function checkExtensionVersion(manual = false) {
 }
 
 function handleDismissExtMismatch() {
-  if (extMismatchFingerprint.value) {
-    sessionStorage.setItem(EXT_MISMATCH_DISMISS_KEY, extMismatchFingerprint.value)
+  const bootId = extStatus.value?.server_boot_id || ''
+  if (bootId) {
+    localStorage.setItem(EXT_CHECKED_BOOT_KEY, bootId)
   }
+  localStorage.removeItem(POST_UPDATE_EXT_CHECK_KEY)
 }
 
 onMounted(() => {
   void silentCheckUpdate()
-  void checkExtensionVersion(false)
-  extPollTimer = setInterval(() => {
-    void checkExtensionVersion(false)
-  }, 60_000)
+  void checkExtensionVersion('startup', true)
 })
 
 onUnmounted(() => {
-  if (extPollTimer) {
-    clearInterval(extPollTimer)
-    extPollTimer = null
+  if (startupRetryTimer) {
+    clearTimeout(startupRetryTimer)
+    startupRetryTimer = null
   }
 })
 
@@ -135,7 +173,6 @@ async function handleRefresh() {
       systemStore.fetchStats(),
       systemStore.fetchRotation(),
       systemStore.checkHealth(),
-      checkExtensionVersion(false),
     ])
     toast.success('数据已刷新')
   } finally {
@@ -171,7 +208,7 @@ async function handleRefresh() {
         @refresh="handleRefresh"
       />
 
-      <!-- 扩展版本不一致轻提醒横幅（即使点过稍后提醒也保留入口，对齐后自动消失） -->
+      <!-- 扩展版本不一致轻提醒横幅（仅同意安装扩展且版本不一致时显示，对齐后自动消失） -->
       <div
         v-if="hasExtMismatch"
         class="px-4 sm:px-6 lg:px-8 pt-3 max-w-[1440px] w-full mx-auto"
@@ -195,7 +232,7 @@ async function handleRefresh() {
               type="button"
               class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-amber-400/70 dark:border-amber-500/50 hover:bg-amber-100 dark:hover:bg-amber-500/20 font-medium transition-colors cursor-pointer"
               :disabled="recheckingExt"
-              @click="checkExtensionVersion(true)"
+              @click="checkExtensionVersion('manual')"
             >
               <RefreshCw class="w-3 h-3" :class="{ 'animate-spin': recheckingExt }" />
               <span>重新检测</span>
@@ -217,6 +254,7 @@ async function handleRefresh() {
       v-model="updateModalOpen"
       :initial-data="updateInfo"
       @checked="updateInfo = $event"
+      @updated="checkExtensionVersion('post-update')"
     />
 
     <!-- Global Extension Version Mismatch Modal -->
@@ -225,7 +263,7 @@ async function handleRefresh() {
       :items="mismatchedExtItems"
       :rechecking="recheckingExt"
       @dismiss="handleDismissExtMismatch"
-      @recheck="checkExtensionVersion(true)"
+      @recheck="checkExtensionVersion('manual')"
     />
   </div>
 </template>

@@ -38,6 +38,7 @@ FIREFOX_EXTENSION_ID = "aistudio-pg-cookie-sync@aistudio-api.local"
 PG_URL = "https://aistudio.google.com/prompts/new_chat"
 _PREFS_FILENAME = "launcher_prefs.json"
 _INSTANCES_FILENAME = "browser_instances.json"
+_SERVER_BOOT_ID = f"boot_{uuid.uuid4().hex[:10]}"
 
 _state: dict[str, Any] = {
     "last_seen_at": None,
@@ -310,6 +311,8 @@ def _extensions_manage_url(browser_hint: str | None) -> str:
 
 def get_status() -> dict[str, Any]:
     prefs = load_launcher_prefs()
+    consent = str(prefs.get("consent") or "").strip().lower() or None
+    extension_enabled_by_consent = consent == "accepted"
     last_seen = _state.get("last_seen_at")
     connected_list = get_connected_instances()
     bundled = get_bundled_extension_versions()
@@ -321,7 +324,9 @@ def get_status() -> dict[str, Any]:
         hint = str(item.get("browser_hint") or "").strip().lower()
         expected_ver = bundled["firefox"] if hint == "firefox" else bundled["chromium"]
         installed_ver = str(item.get("extension_version") or "").strip() or None
-        is_mismatch = bool(expected_ver and installed_ver != expected_ver)
+        is_mismatch = bool(
+            extension_enabled_by_consent and expected_ver and installed_ver != expected_ver
+        )
         enriched = {
             **item,
             "expected_version": expected_ver,
@@ -342,7 +347,7 @@ def get_status() -> dict[str, Any]:
                 }
             )
 
-    if not enriched_connected and connected_flag:
+    if extension_enabled_by_consent and not enriched_connected and connected_flag:
         hint = str(_state.get("browser_hint") or "").strip().lower()
         expected_ver = bundled["firefox"] if hint == "firefox" else bundled["chromium"]
         installed_ver = str(_state.get("extension_version") or "").strip() or None
@@ -376,6 +381,7 @@ def get_status() -> dict[str, Any]:
         "bundled_firefox_extension_version": bundled["firefox"],
         "version_mismatch": bool(mismatched_instances),
         "mismatched_instances": mismatched_instances,
+        "server_boot_id": _SERVER_BOOT_ID,
         "browser_hint": _state.get("browser_hint"),
         "last_sync_at": _state.get("last_sync_at"),
         "last_sync_result": _state.get("last_sync_result"),

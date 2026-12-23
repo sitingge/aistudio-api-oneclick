@@ -265,6 +265,7 @@ export interface ExtensionSyncStatus {
   bundled_firefox_extension_version?: string | null
   version_mismatch?: boolean
   mismatched_instances?: ExtensionVersionMismatchItem[]
+  server_boot_id?: string | null
   browser_hint: string | null
   last_sync_at: number | null
   last_sync_result: {
