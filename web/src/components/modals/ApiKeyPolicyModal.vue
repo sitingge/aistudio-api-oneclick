@@ -338,12 +338,12 @@ async function handleSave() {
         </label>
       </div>
 
-      <!-- 过期时间设置（到期自动删除） -->
+      <!-- 过期时间设置（到期自动停用） -->
       <div class="rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-50/70 dark:bg-slate-800/50 p-4 space-y-2.5">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-1.5 font-semibold text-slate-800 dark:text-slate-100">
             <Clock class="w-4 h-4 text-amber-600 dark:text-amber-400" />
-            <span>过期时间设置（到期后自动失效并删除）</span>
+            <span>过期时间设置（到期后自动停用并保留记录）</span>
           </div>
           <div class="flex flex-wrap gap-1.5">
             <button

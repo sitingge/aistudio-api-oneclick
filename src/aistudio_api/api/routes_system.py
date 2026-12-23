@@ -111,7 +111,7 @@ def stats_response() -> StatsResponse:
                                 token_quota_used_percent=tok_pct,
                                 is_available=acc.enabled
                                 and cd_rem == 0
-                                and not st.session_expired,
+                                and not st.is_session_expired_active(),
                                 cooldown_remaining=cd_rem,
                             )
                         )
@@ -1325,6 +1325,7 @@ async def update_api_key_name(
 
     for rec in records:
         if rec["key"] == key_value:
+            was_expired = bool(rec.get("expired")) or is_api_key_expired(rec)
             merged = dict(rec)
             if req.name is not None:
                 merged["name"] = req.name.strip() or "API Key"
@@ -1342,10 +1343,12 @@ async def update_api_key_name(
                 merged["model_limits"] = {
                     k: v.model_dump() for k, v in req.model_limits.items()
                 }
+            renewed_expiry = False
             if req.clear_expires_at or (
                 req.expires_at is not None and not req.expires_at.strip()
             ):
                 merged["expires_at"] = None
+                renewed_expiry = True
             elif (
                 (req.expires_at is not None and req.expires_at.strip())
                 or any(
@@ -1368,6 +1371,12 @@ async def update_api_key_name(
                 if is_api_key_expired({"expires_at": resolved_exp}):
                     raise HTTPException(400, detail="过期时间不能早于当前时间")
                 merged["expires_at"] = resolved_exp
+                renewed_expiry = True
+
+            if renewed_expiry:
+                merged["expired"] = False
+                if was_expired and req.enabled is None:
+                    merged["enabled"] = True
 
             norm = normalize_api_key_record(merged)
             if norm is None:
@@ -2960,6 +2969,7 @@ class ExtensionSyncRequest(BaseModel):
     browser_hint: str | None = None
     instance_id: str | None = None
     browser_label: str | None = None
+    emails_map: dict[str, str] | None = None
 
 
 class ExtensionReportRequest(BaseModel):
@@ -3026,6 +3036,7 @@ async def pool_extension_sync(
         browser_hint=req.browser_hint,
         instance_id=req.instance_id,
         browser_label=req.browser_label,
+        emails_map=req.emails_map,
     )
 
 

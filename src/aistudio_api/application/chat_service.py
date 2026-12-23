@@ -191,23 +191,76 @@ def _lookup_json_pointer(root: dict[str, object], ref: str) -> dict[str, object]
     return cur if isinstance(cur, dict) else None
 
 
+_SCHEMA_REF_MAX_NODES = 5000
+_SCHEMA_REF_MAX_DEPTH = 32
+
+
 def _expand_schema_refs(
     node: object,
     root: dict[str, object],
     seen_refs: frozenset[str] = frozenset(),
+    *,
+    _budget: list[int] | None = None,
+    _depth: int = 0,
+    _in_properties_map: bool = False,
 ) -> object:
-    """递归展开 JSON Schema 中的 $ref / $defs / definitions（含循环引用保护）。"""
+    """递归展开 JSON Schema 中的 $ref / $defs / definitions（含循环引用、深度与节点上限保护）。"""
+    if _budget is None:
+        _budget = [_SCHEMA_REF_MAX_NODES]
+    if _budget[0] <= 0 or _depth > _SCHEMA_REF_MAX_DEPTH:
+        if isinstance(node, dict):
+            fallback: dict[str, object] = {"type": "object"}
+            if not _in_properties_map and isinstance(node.get("description"), str) and node["description"]:
+                fallback["description"] = node["description"]
+            return fallback
+        if isinstance(node, list):
+            return []
+        return node
+
+    _budget[0] -= 1
+
     if isinstance(node, list):
-        return [_expand_schema_refs(item, root, seen_refs) for item in node]
+        expanded_list: list[object] = []
+        for item in node:
+            if _budget[0] <= 0:
+                break
+            expanded_list.append(
+                _expand_schema_refs(
+                    item,
+                    root,
+                    seen_refs,
+                    _budget=_budget,
+                    _depth=_depth + 1,
+                    _in_properties_map=False,
+                )
+            )
+        return expanded_list
     if not isinstance(node, dict):
         return node
+
+    if _in_properties_map:
+        # properties 字典中的键是工具参数名（如名为 "definitions" / "$defs" / "$ref" 的参数），
+        # 绝不能当成 JSON Schema 关键字过滤掉。
+        props_out: dict[str, object] = {}
+        for prop_name, prop_schema in node.items():
+            if _budget[0] <= 0:
+                break
+            props_out[prop_name] = _expand_schema_refs(
+                prop_schema,
+                root,
+                seen_refs,
+                _budget=_budget,
+                _depth=_depth + 1,
+                _in_properties_map=False,
+            )
+        return props_out
 
     raw_ref = node.get("$ref")
     if isinstance(raw_ref, str) and raw_ref.strip():
         ref_key = raw_ref.strip()
         if ref_key in seen_refs:
             # 循环引用兜底，避免无限递归
-            fallback: dict[str, object] = {"type": "object"}
+            fallback = {"type": "object"}
             if isinstance(node.get("description"), str) and node["description"]:
                 fallback["description"] = node["description"]
             return fallback
@@ -217,13 +270,39 @@ def _expand_schema_refs(
             for k, v in node.items():
                 if k not in ("$ref", "$defs", "definitions"):
                     merged[k] = v
-            return _expand_schema_refs(merged, root, seen_refs | {ref_key})
+            return _expand_schema_refs(
+                merged,
+                root,
+                seen_refs | {ref_key},
+                _budget=_budget,
+                _depth=_depth + 1,
+                _in_properties_map=False,
+            )
 
     out: dict[str, object] = {}
     for k, v in node.items():
         if k in ("$defs", "definitions", "$ref"):
             continue
-        out[k] = _expand_schema_refs(v, root, seen_refs)
+        if _budget[0] <= 0:
+            break
+        if k == "properties" and isinstance(v, dict):
+            out[k] = _expand_schema_refs(
+                v,
+                root,
+                seen_refs,
+                _budget=_budget,
+                _depth=_depth + 1,
+                _in_properties_map=True,
+            )
+        else:
+            out[k] = _expand_schema_refs(
+                v,
+                root,
+                seen_refs,
+                _budget=_budget,
+                _depth=_depth + 1,
+                _in_properties_map=False,
+            )
     return out
 
 

@@ -13,7 +13,7 @@ const DEFAULT_BASE_URL = 'http://127.0.0.1:8080'
 const ALARM_SYNC = 'aistudio-pg-periodic-sync'
 const ALARM_KEEPALIVE = 'aistudio-pg-bridge-keepalive'
 const DEFAULT_INTERVAL_MINUTES = 30
-const EXTENSION_VERSION = '2.3.3'
+const EXTENSION_VERSION = '2.3.4'
 const PASSIVE_MIN_COOLDOWN_MS = 60_000
 
 let pollLoopRunning = false
@@ -21,6 +21,7 @@ let passiveSyncTimer = null
 let passiveSyncReason = ''
 let lastPassivePushAt = 0
 let lastPushedFingerprint = ''
+let lastKnownAnchor = ''
 let skippedUnmatchedAnchor = ''
 let refreshingNow = false
 const silentTempTabIds = new Set()
@@ -79,12 +80,71 @@ async function getSettings() {
   }
 }
 
+function encodeHeaderToken(token) {
+  if (!token) return ''
+  // 浏览器 fetch Headers 仅接受 ISO-8859-1 字节串；对含中文/Unicode 密码按 UTF-8 字节编码，
+  // 后端按 latin-1 还原即可无损校验中文管理密码。
+  let asciiOnly = true
+  for (let i = 0; i < token.length; i += 1) {
+    if (token.charCodeAt(i) > 0x7f) {
+      asciiOnly = false
+      break
+    }
+  }
+  if (asciiOnly) return token
+  const bytes = new TextEncoder().encode(token)
+  let out = ''
+  for (let i = 0; i < bytes.length; i += 1) {
+    out += String.fromCharCode(bytes[i])
+  }
+  return out
+}
+
 function buildAuthHeaders(webPassword, extra = {}) {
   const headers = { ...extra }
   if (webPassword) {
-    headers.Authorization = `Bearer ${webPassword}`
+    headers.Authorization = `Bearer ${encodeHeaderToken(webPassword)}`
   }
   return headers
+}
+
+function parseEmailsFromOgsHtml(htmlText, defaultAuthUser = '0') {
+  const mapping = {}
+  if (!htmlText) return mapping
+  const primary = /"oPEP7c"\s*:\s*"([^"@\s]+@[^"\s]+)"/.exec(htmlText)
+  if (primary && primary[1]) {
+    mapping[String(defaultAuthUser)] = primary[1].trim().toLowerCase()
+  }
+  const re1 = /data-au="(\d+)"\s+data-email="([^"@\s]+@[^"\s]+)"/g
+  let m
+  while ((m = re1.exec(htmlText)) !== null) {
+    mapping[m[1]] = m[2].trim().toLowerCase()
+  }
+  const re2 = /data-email="([^"@\s]+@[^"\s]+)"\s+data-au="(\d+)"/g
+  while ((m = re2.exec(htmlText)) !== null) {
+    mapping[m[2]] = m[1].trim().toLowerCase()
+  }
+  return mapping
+}
+
+async function fetchBrowserEmailsMap() {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 4000)
+  try {
+    const resp = await fetch('https://ogs.google.com/u/0/widget/account', {
+      method: 'GET',
+      credentials: 'include',
+      cache: 'no-store',
+      signal: controller.signal,
+    })
+    if (!resp.ok) return {}
+    const html = await resp.text()
+    return parseEmailsFromOgsHtml(html, '0')
+  } catch {
+    return {}
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 function serializeCookieEditorItem(c) {
@@ -326,6 +386,16 @@ async function pushCookiesToGateway(reason = 'manual', requestId = null) {
     return { ok: false, loggedIn: false, skipped: true }
   }
 
+  // 当检测到会话锚点变化（换登/重登）或非被动同步时，由扩展在浏览器内直接读取当前已登录邮箱列表并上报，
+  // 避免后端 Python 进程跨指纹探测 Google。
+  let emailsMap = null
+  if (coreAnchor && (coreAnchor !== lastKnownAnchor || !passive)) {
+    const map = await fetchBrowserEmailsMap()
+    if (map && Object.keys(map).length > 0) {
+      emailsMap = map
+    }
+  }
+
   try {
     const resp = await fetch(`${baseUrl}/pool/extension/sync`, {
       method: 'POST',
@@ -339,6 +409,7 @@ async function pushCookiesToGateway(reason = 'manual', requestId = null) {
         browser_hint: identity.browserHint,
         instance_id: identity.instanceId,
         browser_label: identity.browserLabel,
+        ...(emailsMap ? { emails_map: emailsMap } : {}),
       }),
     })
     if (!resp.ok) {
@@ -360,6 +431,9 @@ async function pushCookiesToGateway(reason = 'manual', requestId = null) {
     lastPassivePushAt = Date.now()
     if (coreFingerprint) {
       lastPushedFingerprint = coreFingerprint
+    }
+    if (coreAnchor && updatedCount > 0) {
+      lastKnownAnchor = coreAnchor
     }
     if (data.skipped_unmatched && coreAnchor) {
       skippedUnmatchedAnchor = coreAnchor

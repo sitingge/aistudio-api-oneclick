@@ -319,7 +319,7 @@ async function handleSave() {
       <div class="rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-50/70 dark:bg-slate-800/50 p-4 space-y-3">
         <div class="flex items-center gap-1.5 font-semibold text-slate-800 dark:text-slate-100">
           <Clock class="w-4 h-4 text-amber-600 dark:text-amber-400" />
-          <span>默认过期时间（到期自动删除）</span>
+          <span>默认过期时间（到期自动停用）</span>
         </div>
         <div class="flex flex-wrap gap-1.5">
           <button
@@ -355,7 +355,7 @@ async function handleSave() {
             <option value="days">天后过期</option>
           </select>
           <span class="text-[11px] text-slate-400">
-            批量创建时按该时长计算截止时间，过期后后端自动删除。
+            批量创建时按该时长计算截止时间，过期后后端自动停用（保留记录以防回退免密）。
           </span>
         </div>
       </div>

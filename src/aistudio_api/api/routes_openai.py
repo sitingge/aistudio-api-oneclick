@@ -1995,9 +1995,47 @@ async def legacy_completions(
         async def _legacy_stream() -> AsyncGenerator[str, None]:
             finish_reason: str | None = None
             last_usage: dict[str, Any] | None = None
+            client_disconnected = False
             sse_iter = _sse_json(gemini_response)
+            pending_next: asyncio.Task[dict[str, Any]] | None = None
+
+            def _legacy_keepalive_sse() -> str:
+                return _sse(
+                    {
+                        "id": cmpl_id,
+                        "object": "text_completion",
+                        "created": created,
+                        "model": requested_model,
+                        "choices": [
+                            {
+                                "text": "",
+                                "index": 0,
+                                "logprobs": None,
+                                "finish_reason": None,
+                            }
+                        ],
+                    }
+                )
+
             try:
-                async for event in sse_iter:
+                while True:
+                    if pending_next is None:
+                        pending_next = asyncio.create_task(sse_iter.__anext__())
+                    done, _ = await asyncio.wait(
+                        {pending_next}, timeout=_SSE_KEEPALIVE_INTERVAL_SECONDS
+                    )
+                    if not done:
+                        if await request.is_disconnected():
+                            client_disconnected = True
+                            break
+                        yield _legacy_keepalive_sse()
+                        continue
+                    task = pending_next
+                    pending_next = None
+                    try:
+                        event = task.result()
+                    except StopAsyncIteration:
+                        break
                     if "error" in event:
                         err = (
                             event.get("error")
@@ -2046,6 +2084,8 @@ async def legacy_completions(
                                 ],
                             }
                         )
+                if client_disconnected:
+                    return
                 final_payload: dict[str, Any] = {
                     "id": cmpl_id,
                     "object": "text_completion",
@@ -2068,6 +2108,10 @@ async def legacy_completions(
                 yield "data: [DONE]\n\n"
             finally:
                 with CancelScope(shield=True):
+                    if pending_next is not None:
+                        if not pending_next.done():
+                            pending_next.cancel()
+                        await asyncio.gather(pending_next, return_exceptions=True)
                     await sse_iter.aclose()
                     body_iter = getattr(gemini_response, "body_iterator", None)
                     if body_iter is not None and hasattr(body_iter, "aclose"):

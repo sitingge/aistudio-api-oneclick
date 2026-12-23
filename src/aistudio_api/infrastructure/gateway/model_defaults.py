@@ -863,7 +863,6 @@ def get_configured_api_key_items(
         for item in items
         if item.get("key")
         and item.get("enabled", True) is not False
-        and not item.get("expired")
         and not is_api_key_expired(item)
     )
     _API_KEYS_CACHE[path_key] = (mtime, keys_set, items)
@@ -882,7 +881,6 @@ def get_configured_api_keys(
         for item in items
         if item.get("key")
         and item.get("enabled", True) is not False
-        and not item.get("expired")
         and not is_api_key_expired(item)
     )
 

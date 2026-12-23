@@ -1524,7 +1524,7 @@ async def _do_generate_content(
                 continue
             raise
         if auth_manager.pinned_ctx is not None and not _is_pinned_ctx_usable(
-            auth_manager.pinned_ctx, norm_model
+            auth_manager.pinned_ctx, model_path
         ):
             auth_manager.pinned_ctx = None
             auth_manager.current_prepared = None

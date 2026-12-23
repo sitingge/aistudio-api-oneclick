@@ -288,6 +288,8 @@ class AccountStats:
     last_auth_error: float = 0.0
     session_expired: bool = False
     last_session_expired: float = 0.0
+    session_expired_until: float = 0.0
+    session_expired_count: int = 0
     # 网络类故障（403/5xx/传输中断）计数：仅影响调度打分与短时规避，绝不消耗模型额度
     network_faults: int = 0
     last_network_fault: float = 0.0
@@ -386,10 +388,23 @@ class AccountStats:
             pass
         return (norm_m,)
 
+    def is_session_expired_active(self, now: float | None = None) -> bool:
+        """判断 401 登录失效隔离是否仍在有效期内；到期后自动放行重试，防止无扩展服务器永久停用。"""
+        if not self.session_expired:
+            return False
+        cur = time.time() if now is None else float(now)
+        deadline = self.session_expired_until
+        if deadline <= 0.0 and self.last_session_expired > 0.0:
+            # 兼容旧版持久化数据：默认按 30 分钟时限处理
+            deadline = self.last_session_expired + 1800.0
+        if deadline > 0.0 and cur >= deadline:
+            return False
+        return True
+
     def is_available(self, model: str | None = None) -> bool:
-        """检查账号在指定模型下是否可用（软限额超标不禁用，仅上游真 429 冷却与登录态失效不可用）。"""
+        """检查账号在指定模型下是否可用（软限额超标不禁用，仅上游真 429 冷却与有效期内登录态失效不可用）。"""
         now = time.time()
-        if self.session_expired:
+        if self.is_session_expired_active(now):
             return False
         current_la = get_pacific_date_key(now)
         self._check_date_reset(current_la)
@@ -410,7 +425,7 @@ class AccountStats:
         now = time.time()
         current_la = get_pacific_date_key(now)
         self._check_date_reset(current_la)
-        if self.session_expired:
+        if self.is_session_expired_active(now):
             return 0.0
         global_cd = 0.0
         global_stats = self.daily_models.get("general")
@@ -442,25 +457,34 @@ class AccountStats:
         self.auth_errors = 0
         self.network_faults = 0
         self.network_avoid_until = 0.0
+        self.session_expired = False
+        self.session_expired_until = 0.0
+        self.session_expired_count = 0
+
+        def _reset_transient_rate_limit(st: AccountModelDailyStats) -> None:
+            st.cooldown_until = 0.0
+            st.last_limit_reason = ""
+            st.last_limit_retry_after = None
+            # 明确日限（day/zero）保留滴流态；原因不明或分钟级 429 一旦调用成功就清掉滴流态和次数，
+            # 防止后面偶尔限流一次就直接飙到 1800s/3600s 冷却。
+            if not st.drip_mode or (st.last_limit_unit or "").strip().lower() in (
+                "",
+                "unknown",
+                "minute",
+            ):
+                st.drip_mode = False
+                st.rate_limited = 0
 
         m_stats = self.get_model_daily(model)
         m_stats.requests += 1
         m_stats.success += 1
         m_stats.last_used = now
-        m_stats.cooldown_until = 0.0
-        m_stats.last_limit_reason = ""
-        m_stats.last_limit_retry_after = None
-        if not m_stats.drip_mode:
-            m_stats.rate_limited = 0
+        _reset_transient_rate_limit(m_stats)
         if model:
             for key in self._quota_siblings(model):
                 sib_stats = self.daily_models.get(key)
                 if sib_stats is not None:
-                    sib_stats.cooldown_until = 0.0
-                    sib_stats.last_limit_reason = ""
-                    sib_stats.last_limit_retry_after = None
-                    if not sib_stats.drip_mode:
-                        sib_stats.rate_limited = 0
+                    _reset_transient_rate_limit(sib_stats)
 
         if usage:
             pt = int(str(usage.get("prompt_tokens") or 0))
@@ -615,8 +639,8 @@ class AccountStats:
             self.network_avoid_until = now + max(0.0, avoid_seconds)
         if model:
             m_stats = self.get_model_daily(model)
-            # 只记错误计数，不计入 requests，避免污染额度消耗百分比
-            m_stats.errors += 1
+            # 网络波动只记录在 network_faults / network_avoid_until 中，
+            # 不累加当日 m_stats.errors，也不计入 requests，避免网络抖动把可用账号打分拖死。
             m_stats.last_used = now
 
     def is_network_avoided(self, ts: float | None = None) -> bool:
@@ -638,7 +662,11 @@ class AccountStats:
         self.total_errors += 1
         self.auth_errors += 1
         self.session_expired = True
+        self.session_expired_count += 1
+        # 带上限的渐进退避隔离：30m -> 1h -> 2h -> 4h（封顶 6h），到期自动放行重试，再失败再延长
+        ttl = min(21600.0, 1800.0 * (2 ** min(self.session_expired_count - 1, 3)))
         self.last_session_expired = now
+        self.session_expired_until = now + ttl
         self.last_auth_error = now
         self.last_used = now
         # 401 登录态失效未消耗上游模型配额，只记错误计数，不累加 requests
@@ -665,6 +693,8 @@ class AccountStats:
             self.network_faults = 0
         self.session_expired = False
         self.last_session_expired = 0.0
+        self.session_expired_until = 0.0
+        self.session_expired_count = 0
         if model:
             for key in self._quota_siblings(model):
                 if key in self.daily_models:
@@ -699,6 +729,8 @@ class AccountStats:
             "last_auth_error": self.last_auth_error,
             "session_expired": self.session_expired,
             "last_session_expired": self.last_session_expired,
+            "session_expired_until": self.session_expired_until,
+            "session_expired_count": self.session_expired_count,
             "network_faults": self.network_faults,
             "last_network_fault": self.last_network_fault,
             "network_avoid_until": self.network_avoid_until,
@@ -781,6 +813,8 @@ class AccountStats:
             last_auth_error=_as_float(data.get("last_auth_error")),
             session_expired=bool(data.get("session_expired")),
             last_session_expired=_as_float(data.get("last_session_expired")),
+            session_expired_until=_as_float(data.get("session_expired_until")),
+            session_expired_count=_as_int(data.get("session_expired_count")),
             network_faults=_as_int(data.get("network_faults")),
             last_network_fault=_as_float(data.get("last_network_fault")),
             network_avoid_until=_as_float(data.get("network_avoid_until")),
@@ -987,7 +1021,22 @@ class AccountRotator:
                     getattr(account, "needs_verification", False)
                 ),
                 "verification_reason": getattr(account, "verification_reason", None),
-                "session_expired": stats.session_expired,
+                "session_expired": stats.is_session_expired_active(),
+                "session_expired_remaining": (
+                    max(
+                        0,
+                        int(
+                            (
+                                stats.session_expired_until
+                                if stats.session_expired_until > 0
+                                else (stats.last_session_expired + 1800.0)
+                            )
+                            - time.time()
+                        ),
+                    )
+                    if stats.is_session_expired_active()
+                    else 0
+                ),
                 "auth_errors": stats.auth_errors,
                 "network_faults": stats.network_faults,
                 "network_avoid_remaining": (
@@ -1137,14 +1186,15 @@ class AccountRotator:
         stickiness_bonus = -bonus_val if keep_sticky else 0.0
         drip_penalty = drip_val if m_stats.drip_mode else 0.0
 
-        # 4. 网络类故障惩罚：刚出过 403/5xx 的账号在规避窗口内让位，但不锁死额度
-        network_penalty = (stats.network_faults * 60.0) + (
+        # 4. 网络类故障惩罚：刚出过 403/5xx 的账号在规避窗口内让位，但不锁死额度（封顶 300 分）
+        network_penalty = min(300.0, stats.network_faults * 60.0) + (
             250.0 if stats.is_network_avoided() else 0.0
         )
 
-        # 5. 错误与空闲时间
+        # 5. 错误与空闲时间（当日错误扣分封顶 200 分，避免偶发异常让健康号输给已满额度的号）
         now = time.time()
         idle_minutes = max(0.0, (now - stats.last_used) / 60.0)
+        daily_error_penalty = min(200.0, m_stats.errors * 20.0)
 
         # 综合成本分：得分越低越优先选派
         return (
@@ -1152,7 +1202,7 @@ class AccountRotator:
             + (tier_weight * 150.0)
             + (req_today * 5.0)
             + (stats.auth_errors * 200.0)
-            + (m_stats.errors * 20.0)
+            + daily_error_penalty
             + drip_penalty
             + network_penalty
             + stickiness_bonus
@@ -1551,15 +1601,19 @@ class AccountRotator:
             sibling_ids = self._find_same_session_siblings(account_id)
             marked_siblings: list[str] = []
             now = time.time()
+            primary_until = self._stats[account_id].session_expired_until
+            sibling_until = max(now + 1800.0, primary_until)
             for sid in sibling_ids:
                 st = self._stats.setdefault(sid, AccountStats(account_id=sid))
-                if not st.session_expired:
+                if not st.is_session_expired_active(now):
                     st.session_expired = True
                     st.last_session_expired = now
+                    st.session_expired_count = max(1, st.session_expired_count)
+                    st.session_expired_until = max(st.session_expired_until, sibling_until)
                     marked_siblings.append(sid)
             if marked_siblings:
                 logger.warning(
-                    "同浏览器会话兄弟账号一并隔离，避免连环 401 重定向: primary=%s, siblings=%s",
+                    "同浏览器会话兄弟账号一并限时隔离（到期自动重试），避免连环 401 重定向: primary=%s, siblings=%s",
                     account_id,
                     marked_siblings,
                 )

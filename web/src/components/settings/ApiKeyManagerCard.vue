@@ -139,7 +139,7 @@ function expiryBadgeInfo(expiresAt?: string | null): {
   const diffMs = dt.getTime() - Date.now()
   const exact = dt.toLocaleString('zh-CN', { hour12: false })
   if (diffMs <= 0) {
-    return { label: '即将自动删除', title: `已到期: ${exact}`, urgent: true }
+    return { label: '已到期停用', title: `已到期并自动停用: ${exact}`, urgent: true }
   }
   const mins = Math.floor(diffMs / 60000)
   const hours = Math.floor(mins / 60)
@@ -154,7 +154,7 @@ function expiryBadgeInfo(expiresAt?: string | null): {
   }
   return {
     label: remain,
-    title: `过期时间：${exact}（到期自动删除）`,
+    title: `过期时间：${exact}（到期自动停用）`,
     urgent: diffMs < 24 * 3600 * 1000,
   }
 }
@@ -376,7 +376,7 @@ async function handleDeleteKey(item: ApiKeyItem) {
             客户端 API 密钥 (API Keys)
           </h3>
           <p class="text-[11px] text-gray-500 dark:text-slate-400 mt-0.5">
-            支持配置模板复用、一键批量创建同配置密钥，以及设置过期时间（到期自动删除）
+            支持配置模板复用、一键批量创建同配置密钥，以及设置过期时间（到期自动停用）
           </p>
         </div>
       </div>
@@ -827,7 +827,7 @@ async function handleDeleteKey(item: ApiKeyItem) {
         <div class="space-y-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/50 p-3.5">
           <div class="flex items-center gap-1.5 font-semibold text-slate-700 dark:text-slate-200">
             <Clock class="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
-            <span>过期时间（到期后自动删除）</span>
+            <span>过期时间（到期后自动停用）</span>
           </div>
           <div class="flex flex-wrap gap-1.5">
             <button

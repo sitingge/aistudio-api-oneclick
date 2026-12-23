@@ -649,6 +649,38 @@ class AccountStore:
                     meta_changed = True
         return meta_changed
 
+    def update_account_identity(
+        self,
+        account_id: str,
+        *,
+        auth_user: str | None = None,
+        cookie_id: str | None = None,
+    ) -> AccountMeta | None:
+        """原子更新账号的 auth_user 槽位与/或 cookie_id 凭据组（用于换登/部分重登拆组防串号）。"""
+        with self._lock:
+            registry = self._load_registry()
+            acc = self._find_registered_account(registry, account_id)
+            if acc is None:
+                return None
+            changed = False
+            if auth_user is not None:
+                clean_u = str(auth_user).strip() or "0"
+                if acc.auth_user != clean_u:
+                    acc.auth_user = clean_u
+                    changed = True
+            if cookie_id is not None:
+                clean_cid = str(cookie_id).strip() or None
+                if acc.cookie_id != clean_cid:
+                    acc.cookie_id = clean_cid
+                    changed = True
+            if changed:
+                account_dir = _safe_account_dir(self._accounts_dir, acc.id)
+                meta_path = account_dir / "meta.json"
+                if meta_path.exists():
+                    _atomic_write_json(meta_path, acc.to_dict())
+                self._save_registry(registry)
+            return acc
+
     def update_account_cookies(
         self,
         account_id: str | None = None,
@@ -657,6 +689,7 @@ class AccountStore:
         new_cookies: dict[str, str],
         rotated_at: float | None = None,
         expected_cookie_id: str | None = None,
+        sync_siblings: bool = True,
     ) -> list[str]:
         """将更新后的 Cookie 写回目标账号及其同源多登兄弟账号 (u/0..u/N) 的 auth.json。"""
         from aistudio_api.infrastructure.account.cookie_parser import (
@@ -727,10 +760,14 @@ class AccountStore:
                 cur_anchor = compute_session_anchor(cur_cookies)
 
                 is_target = bool(target_id and acc_id == target_id)
-                is_same_cid = bool(target_cid and acc.cookie_id == target_cid)
-                is_same_anchor = bool(anchor and cur_anchor == anchor)
-                if not (is_target or is_same_cid or is_same_anchor):
-                    continue
+                if not sync_siblings and target_id:
+                    if not is_target:
+                        continue
+                else:
+                    is_same_cid = bool(target_cid and acc.cookie_id == target_cid)
+                    is_same_anchor = bool(anchor and cur_anchor == anchor)
+                    if not (is_target or is_same_cid or is_same_anchor):
+                        continue
                 # 带代际的异步回写仅同步同一导入批次，不能覆盖单独重导的兄弟账号。
                 if (
                     expected_cookie_id is not None

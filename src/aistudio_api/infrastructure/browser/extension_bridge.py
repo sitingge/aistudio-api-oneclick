@@ -17,6 +17,7 @@ import contextlib
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -380,6 +381,7 @@ async def sync_pool_cookies_only(
     browser_hint: str | None = None,
     instance_id: str | None = None,
     browser_label: str | None = None,
+    emails_map: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """将浏览器扩展推来的 Cookie 仅用于更新账号池中已有的账号（绝不自动新建账号）。"""
     from aistudio_api.application import cookie_keepalive
@@ -462,6 +464,39 @@ async def sync_pool_cookies_only(
             ):
                 matched_accounts.append(acc)
 
+    # 严格触发隔离：所有被动/自动同步（cookie-changed / pg-tab-loaded / alarm / startup / keepalive 等）
+    # 严禁由后端 Python httpx 主动探测 Google（防止跨 TLS/UA 探测触发风控登出），
+    # 仅使用浏览器扩展本地读取并随包上报的 emails_map 核对邮箱。
+    reason_lower = (reason or "").strip().lower()
+    is_passive_reason = reason_lower in {
+        "cookie-changed",
+        "pg-tab-loaded",
+        "alarm",
+        "browser-startup",
+        "installed",
+        "startup",
+        "silent_keepalive",
+        "batch_keepalive",
+        "batch_startup",
+        "powershell_startup",
+        "gateway-command",
+        "extension",
+    } or reason_lower.startswith(("keepalive", "batch_keepalive"))
+
+    def _normalize_emails_map(raw_map: object) -> dict[str, str]:
+        out: dict[str, str] = {}
+        if isinstance(raw_map, dict):
+            for u_idx, em in raw_map.items():
+                if not isinstance(em, str):
+                    continue
+                clean_em = em.strip().lower()
+                if clean_em and "@" in clean_em:
+                    out[clean_em] = str(u_idx).strip() or "0"
+        return out
+
+    email_to_auth_user = _normalize_emails_map(emails_map)
+    matched_via_email = False
+
     # 第二优先级：当浏览器 SAPISID/SID 登录锚点发生变化时（可能是重新登录同一账号，也可能是换登了别的 Google 账号），
     # 必须先核对邮箱确认是同一个号再更新，绝不能盲按 bound_aids 覆盖原号 Cookie 导致串号！
     clean_iid = str(instance_id or "").strip()
@@ -479,66 +514,50 @@ async def sync_pool_cookies_only(
                 or (acc.cookie_id and acc.cookie_id in bound_cids)
             ]
             if bound_candidates:
-                try:
-                    emails_map = await probe_account_emails_map(
-                        cookie_dict, auth_user="0"
-                    )
-                except Exception:
-                    emails_map = {}
-                email_to_auth_user = {
-                    em.strip().lower(): str(u_idx)
-                    for u_idx, em in emails_map.items()
-                    if em and "@" in em
-                }
+                if not email_to_auth_user and not is_passive_reason:
+                    try:
+                        probed_map = await probe_account_emails_map(
+                            cookie_dict, auth_user="0"
+                        )
+                    except Exception:
+                        probed_map = {}
+                    email_to_auth_user = _normalize_emails_map(probed_map)
                 if email_to_auth_user:
                     for acc in bound_candidates:
                         acc_email = (acc.email or "").strip().lower()
                         if acc_email and acc_email in email_to_auth_user:
                             matched_accounts.append(acc)
+                    if matched_accounts:
+                        matched_via_email = True
                 if not matched_accounts:
                     anchor_mismatch_skipped = True
                     logger.warning(
-                        "扩展实例 %s 的会话锚点已变更，且无法通过邮箱核对确认属于原绑定账号（疑似切换了其他 Google 账号），已跳过覆盖原有 Cookie",
+                        "扩展实例 %s 的会话锚点已变更，且无法通过邮箱核对确认属于原绑定账号（%s），已跳过覆盖原有 Cookie",
                         clean_iid,
+                        "被动同步未提供浏览器邮箱且禁止后端探测"
+                        if is_passive_reason and not email_to_auth_user
+                        else "疑似切换了其他 Google 账号",
                     )
 
-    # 第三优先级（严格限流与触发隔离）：
-    # 所有被动/自动同步（cookie-changed / pg-tab-loaded / alarm / startup / keepalive 等）
-    # 严禁调用 Python httpx 探测 ogs.google.com，彻底消除跨 TLS/UA 探测触发 Google 设备风控登出。
-    reason_lower = (reason or "").strip().lower()
-    is_passive_reason = reason_lower in {
-        "cookie-changed",
-        "pg-tab-loaded",
-        "alarm",
-        "browser-startup",
-        "installed",
-        "startup",
-        "silent_keepalive",
-        "batch_keepalive",
-        "batch_startup",
-        "powershell_startup",
-        "gateway-command",
-        "extension",
-    } or reason_lower.startswith(("keepalive", "batch_keepalive"))
+    # 第三优先级：手动同步（非被动）或扩展已上报邮箱时，按全池邮箱匹配已登录账号
     if (
         not matched_accounts
-        and not is_passive_reason
         and any(acc.email for acc in existing_accounts)
+        and (email_to_auth_user or not is_passive_reason)
     ):
-        try:
-            emails_map = await probe_account_emails_map(cookie_dict, auth_user="0")
-        except Exception:
-            emails_map = {}
-        email_to_auth_user = {
-            em.strip().lower(): str(u_idx)
-            for u_idx, em in emails_map.items()
-            if em and "@" in em
-        }
+        if not email_to_auth_user and not is_passive_reason:
+            try:
+                probed_map = await probe_account_emails_map(cookie_dict, auth_user="0")
+            except Exception:
+                probed_map = {}
+            email_to_auth_user = _normalize_emails_map(probed_map)
         if email_to_auth_user:
             for acc in existing_accounts:
                 acc_email = (acc.email or "").strip().lower()
                 if acc_email and acc_email in email_to_auth_user:
                     matched_accounts.append(acc)
+            if matched_accounts:
+                matched_via_email = True
 
     if not matched_accounts:
         skip_msg = (
@@ -568,24 +587,56 @@ async def sync_pool_cookies_only(
     changed_ids: list[str] = []
     seen_targets: set[str] = set()
     matched_cookie_ids: set[str] = set()
+    updated_auth_users: dict[str, str] = {}
+
+    # 若会话锚点已变更并通过邮箱匹配到部分或全部重登账号：
+    # 必须将其拆入全新 cookie_id 凭据组、更新各自的 auth_user，并关闭兄弟扩散，
+    # 绝不能把未重新登录的旧兄弟账号 Cookie 覆盖成当前会话！
+    new_session_cid: str | None = (
+        f"cookie_{secrets.token_hex(4)}" if matched_via_email else None
+    )
+    if new_session_cid:
+        matched_cookie_ids.add(new_session_cid)
 
     for acc in matched_accounts:
-        if acc.cookie_id:
-            matched_cookie_ids.add(acc.cookie_id)
         if acc.id in seen_targets:
             continue
-        changed = service.update_account_cookies(
-            account_id=acc.id,
-            new_cookies=cookie_dict,
-            rotated_at=now_ts,
-        )
-        changed_ids.extend(changed)
-        seen_targets.add(acc.id)
-        all_synced_ids.append(acc.id)
-        for cid in changed:
-            seen_targets.add(cid)
-            if cid not in all_synced_ids:
-                all_synced_ids.append(cid)
+        if matched_via_email:
+            acc_email = (acc.email or "").strip().lower()
+            new_u_idx = email_to_auth_user.get(acc_email)
+            update_identity = getattr(service, "update_account_identity", None)
+            if callable(update_identity):
+                update_identity(
+                    acc.id,
+                    auth_user=new_u_idx if new_u_idx is not None else acc.auth_user,
+                    cookie_id=new_session_cid,
+                )
+            if new_u_idx is not None:
+                updated_auth_users[acc.id] = new_u_idx
+            changed = service.update_account_cookies(
+                account_id=acc.id,
+                new_cookies=cookie_dict,
+                rotated_at=now_ts,
+                sync_siblings=False,
+            )
+            changed_ids.extend(changed)
+            seen_targets.add(acc.id)
+            all_synced_ids.append(acc.id)
+        else:
+            if acc.cookie_id:
+                matched_cookie_ids.add(acc.cookie_id)
+            changed = service.update_account_cookies(
+                account_id=acc.id,
+                new_cookies=cookie_dict,
+                rotated_at=now_ts,
+            )
+            changed_ids.extend(changed)
+            seen_targets.add(acc.id)
+            all_synced_ids.append(acc.id)
+            for cid in changed:
+                seen_targets.add(cid)
+                if cid not in all_synced_ids:
+                    all_synced_ids.append(cid)
 
     client = runtime_state.client
     if (
@@ -594,8 +645,12 @@ async def sync_pool_cookies_only(
         and client.session.active_context is not None
     ):
         active_file = str(client.session.active_context.auth_file or "")
-        if any(aid in active_file for aid in all_synced_ids):
-            client.session.active_context.cookies.update(cookie_dict)
+        for aid in all_synced_ids:
+            if aid in active_file:
+                client.session.active_context.cookies.update(cookie_dict)
+                if aid in updated_auth_users:
+                    client.session.active_context.auth_user = updated_auth_users[aid]
+                break
 
     # 仅在账号当前确实处于失效或冷却态时才清除冷却，避免 Cookie 微调时刷屏
     if runtime_state.rotator is not None:
@@ -774,6 +829,7 @@ async def import_all_from_extension(
         existing_accounts = service.list_accounts()
         anchor_map: dict[str, list[Any]] = {}
         email_map: dict[tuple[str, str], Any] = {}
+        email_only_map: dict[str, Any] = {}
         for acc in existing_accounts:
             apath = service.get_account_auth_path(acc.id)
             if apath is not None:
@@ -781,9 +837,11 @@ async def import_all_from_extension(
                 if acc_anchor:
                     anchor_map.setdefault(acc_anchor, []).append(acc)
             if acc.email:
-                email_map[(acc.email.strip().lower(), str(acc.auth_user or "0"))] = acc
+                norm_em = acc.email.strip().lower()
+                email_map[(norm_em, str(acc.auth_user or "0"))] = acc
+                email_only_map.setdefault(norm_em, acc)
 
-        # 若该会话已属于某个已有凭据组（同 anchor 或同邮箱组），复用原 cookie_id，避免拆碎凭据组
+        # 若该会话锚点已属于某个已有凭据组则复用，否则新建独立 cookie_id（避免与未登录旧兄弟串组）
         existing_cid = None
         if anchor and anchor in anchor_map:
             existing_cid = next(
@@ -801,6 +859,8 @@ async def import_all_from_extension(
                 matched = None
                 if email and (email, u_idx) in email_map:
                     matched = email_map[(email, u_idx)]
+                elif email and email in email_only_map:
+                    matched = email_only_map[email]
                 elif anchor and anchor in anchor_map:
                     matched = next(
                         (
@@ -812,12 +872,19 @@ async def import_all_from_extension(
                     )
 
                 if matched is not None:
-                    if matched.cookie_id:
-                        used_cookie_ids.add(matched.cookie_id)
+                    # 统一归入当前会话 cid 并同步最新 auth_user，且关闭兄弟扩散以防覆盖未重登的旧同组账号
+                    update_identity = getattr(service, "update_account_identity", None)
+                    if callable(update_identity):
+                        update_identity(
+                            matched.id,
+                            auth_user=u_idx,
+                            cookie_id=cid,
+                        )
                     service.update_account_cookies(
                         account_id=matched.id,
                         new_cookies=cookie_dict,
                         rotated_at=time.time(),
+                        sync_siblings=False,
                     )
                     if email and not matched.email:
                         service.update_account_email(matched.id, email)
@@ -1075,8 +1142,13 @@ async def request_refresh(
             )
             or (
                 acc_anchor
-                and isinstance(rec.get("anchor"), str)
-                and rec.get("anchor") == acc_anchor
+                and (
+                    acc_anchor in (rec.get("anchors") or [])
+                    or (
+                        isinstance(rec.get("anchor"), str)
+                        and rec.get("anchor") == acc_anchor
+                    )
+                )
             )
         }
         subset = (

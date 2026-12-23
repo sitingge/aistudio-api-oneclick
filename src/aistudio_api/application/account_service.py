@@ -88,6 +88,18 @@ class AccountService:
         """更新账号的订阅权益等级 (Free / Pro / Ultra / Plus)。"""
         return self._store.update_account_tier(account_id, tier)
 
+    def update_account_identity(
+        self,
+        account_id: str,
+        *,
+        auth_user: str | None = None,
+        cookie_id: str | None = None,
+    ) -> AccountMeta | None:
+        """原子更新账号的 auth_user 槽位与/或 cookie_id 凭据组。"""
+        return self._store.update_account_identity(
+            account_id, auth_user=auth_user, cookie_id=cookie_id
+        )
+
     def update_account_cookies(
         self,
         account_id: str | None = None,
@@ -95,13 +107,15 @@ class AccountService:
         auth_file: str | Path | None = None,
         new_cookies: dict[str, str],
         rotated_at: float | None = None,
+        sync_siblings: bool = True,
     ) -> list[str]:
-        """更新账号及其同源兄弟账号的 Cookie 凭据。"""
+        """更新账号及其同源兄弟账号的 Cookie 凭据（sync_siblings=False 时仅更新目标账号）。"""
         return self._store.update_account_cookies(
             account_id=account_id,
             auth_file=auth_file,
             new_cookies=new_cookies,
             rotated_at=rotated_at,
+            sync_siblings=sync_siblings,
         )
 
     async def rotate_account_cookies(

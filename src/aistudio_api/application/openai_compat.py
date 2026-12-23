@@ -233,6 +233,9 @@ def _content_parts_from_openai(content: Any) -> list[GeminiPart]:
             file_url = str(
                 file_box.get("file_url") or item.get("file_url") or ""
             ).strip()
+            file_id = str(
+                file_box.get("file_id") or item.get("file_id") or ""
+            ).strip()
             filename = str(
                 file_box.get("filename") or item.get("filename") or ""
             ).strip()
@@ -256,10 +259,19 @@ def _content_parts_from_openai(content: Any) -> list[GeminiPart]:
                 from aistudio_api.api.schemas import GeminiFileData
 
                 parts.append(GeminiPart(fileData=GeminiFileData(fileUri=file_url)))
+            elif file_id:
+                raise ValueError(
+                    "不支持仅传 file_id 的文件附件，请改用 base64 file_data 或 file_url"
+                )
             else:
                 raise ValueError("file/input_file 缺少 file_data 或 file_url 字段")
-        elif item_type:
+        elif item_type in ("audio_url", "audio", "document"):
             raise ValueError(f"不支持的内容附件类型: {item_type}")
+        elif item_type:
+            # 兼容各类客户端可能附带的非附件块（如 thinking / redacted_thinking / tool_use / video_url 等）：
+            # 记警告日志并跳过，避免把原本可用的请求直接拒成 400。
+            logger.warning("忽略不支持的内容块类型: type=%s", item_type)
+            continue
     return parts
 
 
@@ -1167,17 +1179,19 @@ def _convert_responses_content_parts(raw_content: Any) -> Any:
         elif ptype == "input_file":
             file_data = item.get("file_data")
             file_url = item.get("file_url")
+            file_id = item.get("file_id")
             file_entry: dict[str, Any] = {}
             if isinstance(file_data, str) and file_data.strip():
                 file_entry["file_data"] = file_data.strip()
             if isinstance(file_url, str) and file_url.strip():
                 file_entry["file_url"] = file_url.strip()
+            if isinstance(file_id, str) and file_id.strip():
+                file_entry["file_id"] = file_id.strip()
             if item.get("filename"):
                 file_entry["filename"] = item.get("filename")
             if item.get("mime_type"):
                 file_entry["mime_type"] = item.get("mime_type")
-            if file_entry:
-                parts.append({"type": "file", "file": file_entry})
+            parts.append({"type": "file", "file": file_entry})
         elif "text" in item and isinstance(item.get("text"), str):
             parts.append({"type": "text", "text": item["text"]})
     if len(parts) == 1 and parts[0].get("type") == "text":

@@ -81,7 +81,7 @@ function formatTemplateExpire(tpl: ApiKeyTemplate | null): string {
     hours: '小时',
     days: '天',
   }
-  return `${tpl.default_expire_value} ${unitMap[tpl.default_expire_unit] || tpl.default_expire_unit}后自动删除`
+  return `${tpl.default_expire_value} ${unitMap[tpl.default_expire_unit] || tpl.default_expire_unit}后自动停用`
 }
 
 function defaultFutureDateTimeLocal(days = 7): string {
@@ -256,7 +256,7 @@ function downloadTxt() {
         <div class="text-emerald-900 dark:text-emerald-200">
           已成功生成 <strong>{{ createdItems.length }}</strong> 个相同配置的 API Key
           <span v-if="createdItems[0]?.expires_at" class="ml-1.5 text-emerald-700 dark:text-emerald-300">
-            · 到期时间：{{ formatExpiryDisplay(createdItems[0].expires_at) }}（到期自动删除）
+            · 到期时间：{{ formatExpiryDisplay(createdItems[0].expires_at) }}（到期自动停用）
           </span>
         </div>
         <div class="flex flex-wrap items-center gap-1.5">
@@ -438,7 +438,7 @@ function downloadTxt() {
       <div class="rounded-xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900/40 p-4 space-y-3">
         <div class="flex items-center gap-1.5 font-semibold text-slate-800 dark:text-slate-100">
           <Clock class="w-4 h-4 text-amber-600 dark:text-amber-400" />
-          <span>密钥过期时间（过期后自动删除）</span>
+          <span>密钥过期时间（过期后自动停用）</span>
         </div>
 
         <div class="flex flex-wrap gap-1.5">

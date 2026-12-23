@@ -1,4 +1,4 @@
-import { request } from './client.ts'
+import { encodeHeaderToken, request } from './client.ts'
 import type { AuthCheckResponse, StatsResponse } from '@/types'
 
 export const authApi = {
@@ -9,7 +9,7 @@ export const authApi = {
   verifyToken(token: string): Promise<StatsResponse> {
     return request<StatsResponse>('/stats', {
       headers: {
-        Authorization: `Bearer ${token}`,
+        Authorization: `Bearer ${encodeHeaderToken(token)}`,
       },
     })
   },

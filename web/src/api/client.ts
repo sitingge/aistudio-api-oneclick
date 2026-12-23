@@ -35,12 +35,30 @@ export function setUnauthorizedHandler(handler: UnauthorizedHandler | null): voi
   onUnauthorizedHandler = handler
 }
 
+export function encodeHeaderToken(token: string): string {
+  if (!token) return ''
+  let asciiOnly = true
+  for (let i = 0; i < token.length; i += 1) {
+    if (token.charCodeAt(i) > 0x7f) {
+      asciiOnly = false
+      break
+    }
+  }
+  if (asciiOnly) return token
+  const bytes = new TextEncoder().encode(token)
+  let out = ''
+  for (let i = 0; i < bytes.length; i += 1) {
+    out += String.fromCharCode(bytes[i])
+  }
+  return out
+}
+
 export async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
   const headers = new Headers(options.headers || {})
   const token = getToken()
 
   if (token && !headers.has('Authorization')) {
-    headers.set('Authorization', `Bearer ${token}`)
+    headers.set('Authorization', `Bearer ${encodeHeaderToken(token)}`)
   }
 
   if (!headers.has('Content-Type') && !(options.body instanceof FormData)) {

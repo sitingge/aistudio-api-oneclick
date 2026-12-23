@@ -192,10 +192,12 @@ def normalize_api_key_record(raw: Any) -> dict[str, Any] | None:
     name_val = str(raw.get("name") or "API Key").strip() or "API Key"
     created_val = str(raw.get("created_at") or "").strip()
     expires_val = normalize_expires_at(raw.get("expires_at"))
-    expired_val = bool(raw.get("expired"))
+    currently_expired = is_api_key_expired({"expires_at": expires_val})
+    # 以到期时间为准：若未到期（含已续期或已改为永不过期），强制忽略历史残留的 expired 标记
+    expired_val = bool(raw.get("expired")) if currently_expired else False
     enabled_val = (
         False
-        if expired_val
+        if (expired_val or currently_expired)
         else (True if raw.get("enabled") is None else bool(raw.get("enabled")))
     )
 
@@ -717,7 +719,7 @@ def purge_expired_api_keys(
     config_path: str | Path | None = None,
     now_ts: float | None = None,
 ) -> list[dict[str, Any]]:
-    """扫描 config.yaml 并自动删除所有已过期的 API Key（同时清理对应持久化用量与缓存）。"""
+    """扫描 config.yaml 并自动停用所有已过期的 API Key（保留记录以防回退免密，同时清理对应持久化用量与缓存）。"""
     from aistudio_api.infrastructure.gateway.model_defaults import (
         _resolve_config_path,
         invalidate_config_cache,
@@ -853,9 +855,11 @@ def filter_model_items_for_request(
     """若客户端拉取模型列表时携带了带模型白名单的 API Key，则仅返回该 Key 被允许的模型（含其变体）。"""
     if request is None:
         return items
-    from aistudio_api.api.dependencies import _extract_request_token
+    from aistudio_api.api.dependencies import (
+        _extract_request_token,
+        _safe_compare_digest,
+    )
     from aistudio_api.config import settings
-    import secrets
 
     req_state = getattr(request, "state", None)
     token = (
@@ -866,9 +870,7 @@ def filter_model_items_for_request(
     if (
         settings.web_password
         and settings.web_password.strip()
-        and secrets.compare_digest(
-            str(token).encode("utf-8"), settings.web_password.encode("utf-8")
-        )
+        and _safe_compare_digest(str(token), settings.web_password)
     ):
         return items
     policy = get_api_key_policy_for_token(str(token))

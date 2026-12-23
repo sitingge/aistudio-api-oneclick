@@ -45,8 +45,19 @@ def _extract_request_token(request: Request) -> str | None:
 
 
 def _safe_compare_digest(a: str, b: str) -> bool:
-    """支持中文及任意 Unicode 字符的常量时间字符串比较，避免 secrets.compare_digest 抛出 TypeError。"""
-    return secrets.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+    """支持中文及任意 Unicode 字符的常量时间字符串比较。
+
+    同时兼容 HTTP 请求头按 ISO-8859-1 (latin-1) 解码后传入的 UTF-8 字节串。
+    """
+    expected_bytes = b.encode("utf-8")
+    if secrets.compare_digest(a.encode("utf-8"), expected_bytes):
+        return True
+    try:
+        if secrets.compare_digest(a.encode("latin-1"), expected_bytes):
+            return True
+    except UnicodeEncodeError:
+        pass
+    return False
 
 
 def require_web_auth(request: Request) -> None:
@@ -93,9 +104,7 @@ def require_api_key(request: Request) -> None:
 
     if token:
         for item in raw_items:
-            if str(item.get("key") or "") == token and (
-                item.get("expired") or is_api_key_expired(item)
-            ):
+            if str(item.get("key") or "") == token and is_api_key_expired(item):
                 client_ip = request.client.host if request.client else "unknown"
                 logger.warning("API 鉴权失败: 客户端=%s, API Key 已过期", client_ip)
                 raise HTTPException(

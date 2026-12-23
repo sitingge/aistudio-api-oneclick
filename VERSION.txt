@@ -1,6 +1,1 @@
-aistudio-api 一键包（稳定版）
-版本标签: v2026.12.23.3-stable
-通道: stable
-构建时间: 2026-12-23 01:41:00
-包含: 安全与协议深度加固（API Key 过期标记停用不回退免密且设管理密码禁止免密 / 中文管理密码防 500 / 扩展换号核对邮箱防覆盖串号与严格按 request_id 配对 / 特殊换行符 U+2028/2029/0085 防丢字 / input_audio 支持与不支持附件 400 / 工具参数 $ref/$defs 展开与 responseJsonSchema / 真流式保留真实错误码 / 选号改用当日错误数 / 签名进程等待表隔离 / Responses 截断 incomplete 与 Codex 工具历史兼容 / /v1/completions 真流式 / Cache Replay 按 Key 隔离 / 工具结果 NaN/Infinity 清洗 / 批量保活单独统计跳过数 / 校验报错隐藏本地路径）
-启动: 双击 start.bat
+v2026.12.23.4-stable
