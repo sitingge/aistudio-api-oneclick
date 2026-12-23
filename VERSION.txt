@@ -1,6 +1,6 @@
 aistudio-api 一键包（稳定版）
-版本标签: v2026.12.23.4-stable
+版本标签: v2026.12.23.5-stable
 通道: stable
-构建时间: 2026-12-23 08:38:34
-包含: 15 项深度修复与防回归加固（$defs 节点/深度上限与 properties.definitions 保留 / 换登拆组防串号与 auth_user 同步 / 中文管理密码全链路编码 / 连续 403 报 NameError 修复 / 兼容 thinking 等内容块与 input_file 仅传 file_id 报 400 / 不明 429 成功后清滴流 / 401 限时渐进退避自动重试 / 网络波动不计当日错误且扣分封顶 / /v1/completions 流式保活 / 扩展上报邮箱与 anchors 查找修复 / 过期 Key 续期即时启用与网页文案改自动停用）
+构建时间: 2026-12-23 08:50:03
+包含: 新增浏览器扩展版本不一致自动弹窗提醒与重载指引 + 15 项深度修复（$defs 节点/深度上限与 properties.definitions 保留 / 换登拆组防串号与 auth_user 同步 / 中文管理密码全链路编码 / 连续 403 修复 / 兼容 thinking 等内容块与 input_file 仅传 file_id 报 400 / 不明 429 成功后清滴流 / 401 限时渐进退避 / 网络波动不计当日错误且扣分封顶 / /v1/completions 流式保活 / 扩展上报邮箱与 anchors 查找修复 / 过期 Key 续期即时启用与自动停用文案）
 启动: 双击 start.bat

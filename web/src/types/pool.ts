@@ -232,14 +232,39 @@ export interface BrowsersOverviewResponse {
   connected_count: number
 }
 
+export interface ExtensionVersionMismatchItem {
+  instance_id: string
+  browser_hint: string
+  browser_label: string
+  installed_version: string | null
+  expected_version: string
+  extensions_page_url: string
+  extension_dir: string
+}
+
+export interface ConnectedExtensionInstance {
+  instance_id: string
+  browser_hint: string | null
+  browser_label: string | null
+  extension_version: string | null
+  expected_version?: string | null
+  version_mismatch?: boolean
+  last_seen_age_seconds: number
+}
+
 export interface ExtensionSyncStatus {
   connected: boolean
   connected_count?: number
+  connected_instances?: ConnectedExtensionInstance[]
   last_seen_at: number | null
   last_seen_age_seconds: number | null
   extension_id: string
   firefox_extension_id?: string
   extension_version: string | null
+  bundled_extension_version?: string | null
+  bundled_firefox_extension_version?: string | null
+  version_mismatch?: boolean
+  mismatched_instances?: ExtensionVersionMismatchItem[]
   browser_hint: string | null
   last_sync_at: number | null
   last_sync_result: {

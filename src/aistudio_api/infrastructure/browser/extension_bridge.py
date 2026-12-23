@@ -249,14 +249,120 @@ def get_connected_instances(*, max_age_seconds: float = 90.0) -> list[dict[str, 
     return rows
 
 
+_BUNDLED_EXT_VER_CACHE: dict[str, tuple[float, str | None]] = {}
+
+
+def _resolve_project_root() -> Path:
+    candidates = [
+        Path(__file__).resolve().parents[4],
+        Path.cwd(),
+    ]
+    for root in candidates:
+        if (root / "extension" / "manifest.json").is_file() or (
+            root / "extension-firefox" / "manifest.json"
+        ).is_file():
+            return root
+    return candidates[0]
+
+
+def _read_manifest_version(manifest_path: Path) -> str | None:
+    key = str(manifest_path)
+    try:
+        mtime = manifest_path.stat().st_mtime
+    except OSError:
+        _BUNDLED_EXT_VER_CACHE.pop(key, None)
+        return None
+    cached = _BUNDLED_EXT_VER_CACHE.get(key)
+    if cached is not None and cached[0] == mtime:
+        return cached[1]
+    ver: str | None = None
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            raw = str(data.get("version") or "").strip()
+            if raw:
+                ver = raw
+    except Exception:
+        ver = None
+    _BUNDLED_EXT_VER_CACHE[key] = (mtime, ver)
+    return ver
+
+
+def get_bundled_extension_versions() -> dict[str, str | None]:
+    """读取当前程序随包 extension / extension-firefox 的 manifest 版本号。"""
+    root = _resolve_project_root()
+    chromium_ver = _read_manifest_version(root / "extension" / "manifest.json")
+    firefox_ver = _read_manifest_version(root / "extension-firefox" / "manifest.json")
+    return {
+        "chromium": chromium_ver,
+        "firefox": firefox_ver or chromium_ver,
+    }
+
+
+def _extensions_manage_url(browser_hint: str | None) -> str:
+    hint = (browser_hint or "").strip().lower()
+    if hint == "firefox":
+        return "about:debugging#/runtime/this-firefox"
+    if hint == "edge":
+        return "edge://extensions"
+    return "chrome://extensions"
+
+
 def get_status() -> dict[str, Any]:
     prefs = load_launcher_prefs()
     last_seen = _state.get("last_seen_at")
     connected_list = get_connected_instances()
+    bundled = get_bundled_extension_versions()
+    connected_flag = is_connected()
+
+    mismatched_instances: list[dict[str, Any]] = []
+    enriched_connected: list[dict[str, Any]] = []
+    for item in connected_list:
+        hint = str(item.get("browser_hint") or "").strip().lower()
+        expected_ver = bundled["firefox"] if hint == "firefox" else bundled["chromium"]
+        installed_ver = str(item.get("extension_version") or "").strip() or None
+        is_mismatch = bool(expected_ver and installed_ver != expected_ver)
+        enriched = {
+            **item,
+            "expected_version": expected_ver,
+            "version_mismatch": is_mismatch,
+        }
+        enriched_connected.append(enriched)
+        if is_mismatch:
+            mismatched_instances.append(
+                {
+                    "instance_id": item.get("instance_id") or "default",
+                    "browser_hint": hint or "chrome",
+                    "browser_label": item.get("browser_label")
+                    or ("Mozilla Firefox" if hint == "firefox" else "浏览器"),
+                    "installed_version": installed_ver,
+                    "expected_version": expected_ver,
+                    "extensions_page_url": _extensions_manage_url(hint),
+                    "extension_dir": "extension-firefox" if hint == "firefox" else "extension",
+                }
+            )
+
+    if not enriched_connected and connected_flag:
+        hint = str(_state.get("browser_hint") or "").strip().lower()
+        expected_ver = bundled["firefox"] if hint == "firefox" else bundled["chromium"]
+        installed_ver = str(_state.get("extension_version") or "").strip() or None
+        if expected_ver and installed_ver != expected_ver:
+            mismatched_instances.append(
+                {
+                    "instance_id": "default",
+                    "browser_hint": hint or "chrome",
+                    "browser_label": "Mozilla Firefox" if hint == "firefox" else "浏览器",
+                    "installed_version": installed_ver,
+                    "expected_version": expected_ver,
+                    "extensions_page_url": _extensions_manage_url(hint),
+                    "extension_dir": "extension-firefox" if hint == "firefox" else "extension",
+                }
+            )
+
     return {
-        "connected": is_connected(),
-        "connected_count": len(connected_list),
-        "connected_instances": connected_list,
+        "connected": connected_flag,
+        "connected_count": len(enriched_connected),
+        "connected_instances": enriched_connected,
         "last_seen_at": last_seen,
         "last_seen_age_seconds": (
             round(time.time() - float(last_seen), 1)
@@ -266,6 +372,10 @@ def get_status() -> dict[str, Any]:
         "extension_id": EXTENSION_ID,
         "firefox_extension_id": FIREFOX_EXTENSION_ID,
         "extension_version": _state.get("extension_version"),
+        "bundled_extension_version": bundled["chromium"],
+        "bundled_firefox_extension_version": bundled["firefox"],
+        "version_mismatch": bool(mismatched_instances),
+        "mismatched_instances": mismatched_instances,
         "browser_hint": _state.get("browser_hint"),
         "last_sync_at": _state.get("last_sync_at"),
         "last_sync_result": _state.get("last_sync_result"),
