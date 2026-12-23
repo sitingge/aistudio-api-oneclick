@@ -17,7 +17,7 @@ from typing import Any
 
 from anyio import CancelScope
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from aistudio_api.api.dependencies import get_client, get_runtime_state
 from aistudio_api.api.schemas import (
@@ -292,7 +292,11 @@ def _build_stream_response(
                     {pending_next}, timeout=_SSE_KEEPALIVE_INTERVAL_SECONDS
                 )
                 if not done:
-                    if request is not None and await request.is_disconnected():
+                    from aistudio_api.application.cache_replay import (
+                        is_client_disconnected,
+                    )
+
+                    if request is not None and await is_client_disconnected(request):
                         client_disconnected = True
                         break
                     # 对齐 uncut-bridge：每秒发送空 JSON 增量保持客户端计时与连接活跃，同时 1s 内感知停止/重生成
@@ -566,6 +570,7 @@ async def _fake_stream_response(
     flags: EnhancementFlags,
     include_usage: bool,
     request: Request | None = None,
+    on_miss: Callable[[], None] | None = None,
 ) -> Any:
     """假流式 / 抗截断：非流式拿完整结果，等待期间保活心跳，拿到后再切片以 SSE 推给客户端。"""
     from aistudio_api.application.api_service_gemini import (
@@ -578,6 +583,9 @@ async def _fake_stream_response(
         ReplayCompleteEntry,
         build_replay_key,
         complete_replay_hub,
+        flags_replay_extra,
+        is_client_disconnected,
+        record_replay_hit_activity,
     )
     from aistudio_api.infrastructure.gateway.model_defaults import (
         get_configured_cache_replay_settings,
@@ -594,11 +602,7 @@ async def _fake_stream_response(
             channel="openai_fake_stream",
             model_id=model_id,
             gemini_req=gemini_req,
-            extra={
-                "anti_truncation": bool(
-                    flags.anti_truncation and flags.explicit_anti_truncation
-                ),
-            },
+            extra=flags_replay_extra(flags),
             request=request,
         )
         replay_entry, replay_hit = complete_replay_hub.attach_or_start(
@@ -607,6 +611,7 @@ async def _fake_stream_response(
             producer=lambda: generate_complete(model_id, gemini_req, client, flags),
             ttl_seconds=int(replay_cfg["ttl_seconds"]),
             max_entries=int(replay_cfg["max_entries"]),
+            on_miss=on_miss,
         )
         gen_task = replay_entry.bg_task
     else:
@@ -616,13 +621,15 @@ async def _fake_stream_response(
 
     async def event_stream() -> AsyncGenerator[str, None]:
         role_sent = False
+        if replay_entry is not None:
+            replay_entry.waiters += 1
         try:
             while not gen_task.done():
                 await asyncio.wait(
                     {gen_task}, timeout=_SSE_KEEPALIVE_INTERVAL_SECONDS
                 )
                 if not gen_task.done():
-                    if request is not None and await request.is_disconnected():
+                    if request is not None and await is_client_disconnected(request):
                         return
                     yield _sse(
                         make_chunk(
@@ -637,6 +644,12 @@ async def _fake_stream_response(
                         )
                     )
                     role_sent = True
+            if (
+                replay_entry is not None
+                and request is not None
+                and await is_client_disconnected(request)
+            ):
+                return
             try:
                 resp = gen_task.result() if replay_entry is not None else await gen_task
                 content = gemini_response_to_openai(
@@ -794,8 +807,19 @@ async def _fake_stream_response(
             yield "data: [DONE]\n\n"
             if replay_entry is not None:
                 complete_replay_hub.mark_delivered(replay_entry)
+                if replay_hit:
+                    record_replay_hit_activity(
+                        model=model_id,
+                        mode="假流式",
+                        stream=True,
+                        protocol="openai",
+                        message_count=len(gemini_req.contents),
+                        usage_meta=replay_entry.usage_meta,
+                    )
         finally:
-            if replay_entry is None:
+            if replay_entry is not None:
+                replay_entry.waiters = max(0, replay_entry.waiters - 1)
+            else:
                 await _close_generation_task(gen_task)
 
     streaming_resp = _RequestStreamingResponse(
@@ -874,6 +898,10 @@ async def chat_completions(
                 request=request,
             )
         gemini_req = openai_request_to_gemini(payload, model_id)
+        from aistudio_api.application.enhancements import apply_flags_to_request
+
+        # 先注入模型后缀对应的思考强度、画幅画质等参数，再参与缓存回放指纹计算，防止不同后缀撞键
+        gemini_req = apply_flags_to_request(gemini_req, flags, model_id=model_id)  # type: ignore[assignment]
     except ValueError as exc:
         return _error_response(400, str(exc), request=request)
     except Exception as exc:
@@ -881,16 +909,26 @@ async def chat_completions(
 
     from aistudio_api.application.api_key_policy import enforce_api_key_policy
     from aistudio_api.application.api_service_gemini import resolve_model_path
+    from aistudio_api.infrastructure.gateway.model_defaults import (
+        get_configured_cache_replay_settings,
+    )
+
+    replay_cfg = get_configured_cache_replay_settings()
 
     try:
         policy_model_id = await resolve_model_path(model_id, client)
-        enforce_api_key_policy(request, policy_model_id)
+        enforce_api_key_policy(
+            request, policy_model_id, consume=not bool(replay_cfg["enabled"])
+        )
     except HTTPException as exc:
         resp_err = _error_from_exc(exc, request)
         if exc.headers:
             for hk, hv in exc.headers.items():
                 resp_err.headers[hk] = hv
         return resp_err
+
+    def _consume_key_on_miss() -> None:
+        enforce_api_key_policy(request, policy_model_id, consume=True)
 
     logger.info(
         "OpenAI 请求: model=%s -> %s, stream=%s, fake_stream=%s, anti_trunc=%s, messages=%d",
@@ -950,26 +988,31 @@ async def chat_completions(
         flags.fake_stream
         or (flags.anti_truncation and flags.explicit_anti_truncation)
     ):
-        return await _fake_stream_response(
-            client=client,
-            gemini_req=gemini_req,
-            model_id=model_id,
-            requested_model=requested_model,
-            flags=flags,
-            include_usage=include_usage,
-            request=request,
-        )
+        try:
+            return await _fake_stream_response(
+                client=client,
+                gemini_req=gemini_req,
+                model_id=model_id,
+                requested_model=requested_model,
+                flags=flags,
+                include_usage=include_usage,
+                request=request,
+                on_miss=_consume_key_on_miss if replay_cfg["enabled"] else None,
+            )
+        except HTTPException as exc:
+            resp_err = _error_from_exc(exc, request)
+            if exc.headers:
+                for hk, hv in exc.headers.items():
+                    resp_err.headers[hk] = hv
+            return resp_err
 
     from aistudio_api.application.cache_replay import (
         build_replay_key,
         complete_replay_hub,
+        flags_replay_extra,
+        record_replay_hit_activity,
         stream_replay_hub,
     )
-    from aistudio_api.infrastructure.gateway.model_defaults import (
-        get_configured_cache_replay_settings,
-    )
-
-    replay_cfg = get_configured_cache_replay_settings()
 
     if stream:
         replay_headers: dict[str, str] | None = None
@@ -979,7 +1022,7 @@ async def chat_completions(
                     channel="openai_stream",
                     model_id=model_id,
                     gemini_req=gemini_req,
-                    extra={"anti_truncation": bool(flags.anti_truncation)},
+                    extra=flags_replay_extra(flags),
                     request=request,
                 )
                 gemini_response, replay_hit = await stream_replay_hub.attach_or_start(
@@ -995,6 +1038,11 @@ async def chat_completions(
                     ),
                     ttl_seconds=int(replay_cfg["ttl_seconds"]),
                     max_entries=int(replay_cfg["max_entries"]),
+                    on_miss=_consume_key_on_miss,
+                    record_hit_activity=True,
+                    activity_mode="真流式",
+                    activity_protocol="openai",
+                    message_count=len(gemini_req.contents),
                 )
                 replay_headers = {"X-Cache-Replay": "hit" if replay_hit else "miss"}
             else:
@@ -1006,6 +1054,12 @@ async def chat_completions(
                     flags=flags,
                     record_error_log=False,
                 )
+        except HTTPException as exc:
+            resp_err = _error_from_exc(exc, request)
+            if exc.headers:
+                for hk, hv in exc.headers.items():
+                    resp_err.headers[hk] = hv
+            return resp_err
         except Exception as exc:
             return _error_from_exc(exc, request)
         return _build_stream_response(
@@ -1025,7 +1079,7 @@ async def chat_completions(
                 channel="openai_complete",
                 model_id=model_id,
                 gemini_req=gemini_req,
-                extra={"anti_truncation": bool(flags.anti_truncation)},
+                extra=flags_replay_extra(flags),
                 request=request,
             )
             replay_entry, replay_hit = complete_replay_hub.attach_or_start(
@@ -1034,16 +1088,38 @@ async def chat_completions(
                 producer=lambda: generate_complete(model_id, gemini_req, client, flags),
                 ttl_seconds=int(replay_cfg["ttl_seconds"]),
                 max_entries=int(replay_cfg["max_entries"]),
+                on_miss=_consume_key_on_miss,
             )
             resp = await complete_replay_hub.await_for_client(
                 replay_entry, request=request
             )
+            if replay_hit:
+                record_replay_hit_activity(
+                    model=model_id,
+                    mode="非流式",
+                    stream=False,
+                    protocol="openai",
+                    message_count=len(gemini_req.contents),
+                    usage_meta=replay_entry.usage_meta,
+                )
             complete_replay_headers = {
                 "X-Cache-Replay": "hit" if replay_hit else "miss"
             }
         else:
             resp = await generate_complete(model_id, gemini_req, client, flags)
         content = gemini_response_to_openai(resp, requested_model=requested_model)
+    except asyncio.CancelledError:
+        from aistudio_api.application.cache_replay import is_client_disconnected
+
+        if await is_client_disconnected(request):
+            return Response(status_code=499)
+        raise
+    except HTTPException as exc:
+        resp_err = _error_from_exc(exc, request)
+        if exc.headers:
+            for hk, hv in exc.headers.items():
+                resp_err.headers[hk] = hv
+        return resp_err
     except Exception as exc:
         return _error_from_exc(exc, request)
 
@@ -1257,7 +1333,11 @@ def _build_responses_stream_response(
                     {pending_next}, timeout=_SSE_KEEPALIVE_INTERVAL_SECONDS
                 )
                 if not done:
-                    if request is not None and await request.is_disconnected():
+                    from aistudio_api.application.cache_replay import (
+                        is_client_disconnected,
+                    )
+
+                    if request is not None and await is_client_disconnected(request):
                         client_disconnected = True
                         break
                     yield ": keepalive\n\n"
@@ -1550,17 +1630,52 @@ async def _fake_responses_stream_response(
     flags: EnhancementFlags,
     instructions: str | None = None,
     request: Request | None = None,
+    on_miss: Callable[[], None] | None = None,
 ) -> StreamingResponse:
-    """假流式 / 抗截断变体在 /v1/responses 下的完整结果切片推送。"""
+    """假流式 / 抗截断变体在 /v1/responses 下的完整结果切片推送（支持断连缓存回放）。"""
     from aistudio_api.application.api_service_gemini import (
         _close_generation_task,
         _RequestStreamingResponse,
         generate_complete,
     )
+    from aistudio_api.application.cache_replay import (
+        ReplayCompleteEntry,
+        build_replay_key,
+        complete_replay_hub,
+        flags_replay_extra,
+        is_client_disconnected,
+        record_replay_hit_activity,
+    )
+    from aistudio_api.infrastructure.gateway.model_defaults import (
+        get_configured_cache_replay_settings,
+    )
 
     response_id = f"resp_{uuid.uuid4().hex[:24]}"
     created_at = int(time.time())
-    gen_task = asyncio.create_task(generate_complete(model_id, gemini_req, client, flags))
+    replay_cfg = get_configured_cache_replay_settings()
+    replay_entry: ReplayCompleteEntry[Any] | None = None
+    replay_hit = False
+    if replay_cfg["enabled"]:
+        replay_key = build_replay_key(
+            channel="openai_responses_fake_stream",
+            model_id=model_id,
+            gemini_req=gemini_req,
+            extra={**flags_replay_extra(flags), "instructions": instructions},
+            request=request,
+        )
+        replay_entry, replay_hit = complete_replay_hub.attach_or_start(
+            key=replay_key,
+            model_id=model_id,
+            producer=lambda: generate_complete(model_id, gemini_req, client, flags),
+            ttl_seconds=int(replay_cfg["ttl_seconds"]),
+            max_entries=int(replay_cfg["max_entries"]),
+            on_miss=on_miss,
+        )
+        gen_task = replay_entry.bg_task
+    else:
+        gen_task = asyncio.create_task(
+            generate_complete(model_id, gemini_req, client, flags)
+        )
 
     async def event_stream() -> AsyncGenerator[str, None]:
         seq = 0
@@ -1584,14 +1699,22 @@ async def _fake_responses_stream_response(
         yield _emit("response.created", {"response": initial_resp})
         yield _emit("response.in_progress", {"response": initial_resp})
 
+        if replay_entry is not None:
+            replay_entry.waiters += 1
         try:
             while not gen_task.done():
                 await asyncio.wait({gen_task}, timeout=_SSE_KEEPALIVE_INTERVAL_SECONDS)
                 if not gen_task.done():
-                    if request is not None and await request.is_disconnected():
+                    if request is not None and await is_client_disconnected(request):
                         return
                     yield ": keepalive\n\n"
-            resp = await gen_task
+            if (
+                replay_entry is not None
+                and request is not None
+                and await is_client_disconnected(request)
+            ):
+                return
+            resp = gen_task.result() if replay_entry is not None else await gen_task
             final_obj = gemini_response_to_openai_responses(
                 resp,
                 requested_model=requested_model,
@@ -1771,6 +1894,17 @@ async def _fake_responses_stream_response(
                 else "response.completed",
                 {"response": final_obj},
             )
+            if replay_entry is not None:
+                complete_replay_hub.mark_delivered(replay_entry)
+                if replay_hit:
+                    record_replay_hit_activity(
+                        model=model_id,
+                        mode="假流式",
+                        stream=True,
+                        protocol="openai",
+                        message_count=len(gemini_req.contents),
+                        usage_meta=replay_entry.usage_meta,
+                    )
         except Exception as exc:
             from aistudio_api.infrastructure.utils.attempt_context import (
                 sync_attempt_account_from_task,
@@ -1812,16 +1946,23 @@ async def _fake_responses_stream_response(
             yield _emit("response.failed", {"response": failed_resp})
             yield _emit("error", {"error": err_payload})
         finally:
-            await _close_generation_task(gen_task)
+            if replay_entry is not None:
+                replay_entry.waiters = max(0, replay_entry.waiters - 1)
+            else:
+                await _close_generation_task(gen_task)
 
     try:
-        return _RequestStreamingResponse(
+        streaming_resp = _RequestStreamingResponse(
             event_stream(),
             media_type="text/event-stream",
-            generation_task=gen_task,
+            generation_task=None if replay_entry is not None else gen_task,
         )
+        if replay_entry is not None:
+            streaming_resp.headers["X-Cache-Replay"] = "hit" if replay_hit else "miss"
+        return streaming_resp
     except Exception:
-        await _close_generation_task(gen_task)
+        if replay_entry is None:
+            await _close_generation_task(gen_task)
         raise
 
 
@@ -1894,17 +2035,27 @@ async def openai_responses(
     except Exception as exc:
         return _error_from_exc(exc, request)
 
+    from aistudio_api.infrastructure.gateway.model_defaults import (
+        get_configured_cache_replay_settings,
+    )
+
+    replay_cfg = get_configured_cache_replay_settings()
     try:
         from aistudio_api.application.api_service_gemini import resolve_model_path
 
         policy_model_id = await resolve_model_path(model_id, client)
-        enforce_api_key_policy(request, policy_model_id)
+        enforce_api_key_policy(
+            request, policy_model_id, consume=not bool(replay_cfg["enabled"])
+        )
     except HTTPException as exc:
         resp_err = _error_from_exc(exc, request)
         if exc.headers:
             for hk, hv in exc.headers.items():
                 resp_err.headers[hk] = hv
         return resp_err
+
+    def _consume_key_on_miss() -> None:
+        enforce_api_key_policy(request, policy_model_id, consume=True)
 
     logger.info(
         "OpenAI Responses 请求: model=%s -> %s, stream=%s, fake_stream=%s, anti_trunc=%s, contents=%d",
@@ -1920,26 +2071,78 @@ async def openai_responses(
         flags.fake_stream
         or (flags.anti_truncation and flags.explicit_anti_truncation)
     ):
-        return await _fake_responses_stream_response(
-            client=client,
-            gemini_req=gemini_req,
-            model_id=model_id,
-            requested_model=requested_model,
-            flags=flags,
-            instructions=instructions,
-            request=request,
-        )
+        try:
+            return await _fake_responses_stream_response(
+                client=client,
+                gemini_req=gemini_req,
+                model_id=model_id,
+                requested_model=requested_model,
+                flags=flags,
+                instructions=instructions,
+                request=request,
+                on_miss=_consume_key_on_miss if replay_cfg["enabled"] else None,
+            )
+        except HTTPException as exc:
+            resp_err = _error_from_exc(exc, request)
+            if exc.headers:
+                for hk, hv in exc.headers.items():
+                    resp_err.headers[hk] = hv
+            return resp_err
+
+    from aistudio_api.application.cache_replay import (
+        build_replay_key,
+        complete_replay_hub,
+        flags_replay_extra,
+        record_replay_hit_activity,
+        stream_replay_hub,
+    )
 
     if stream:
+        replay_headers: dict[str, str] | None = None
         try:
-            gemini_response = await handle_gemini_generate_content(
-                model_id,
-                gemini_req,
-                client,
-                stream=True,
-                flags=flags,
-                record_error_log=False,
-            )
+            if replay_cfg["enabled"]:
+                replay_key = build_replay_key(
+                    channel="openai_responses_stream",
+                    model_id=model_id,
+                    gemini_req=gemini_req,
+                    extra={**flags_replay_extra(flags), "instructions": instructions},
+                    request=request,
+                )
+                gemini_response, replay_hit = await stream_replay_hub.attach_or_start(
+                    key=replay_key,
+                    model_id=model_id,
+                    upstream_factory=lambda: handle_gemini_generate_content(
+                        model_id,
+                        gemini_req,
+                        client,
+                        stream=True,
+                        flags=flags,
+                        record_error_log=False,
+                    ),
+                    ttl_seconds=int(replay_cfg["ttl_seconds"]),
+                    max_entries=int(replay_cfg["max_entries"]),
+                    on_miss=_consume_key_on_miss,
+                    record_hit_activity=True,
+                    activity_mode="真流式",
+                    activity_protocol="openai",
+                    message_count=len(gemini_req.contents),
+                )
+                replay_headers = {"X-Cache-Replay": "hit" if replay_hit else "miss"}
+            else:
+                gemini_response = await handle_gemini_generate_content(
+                    model_id,
+                    gemini_req,
+                    client,
+                    stream=True,
+                    flags=flags,
+                    record_error_log=False,
+                )
+        except HTTPException as exc:
+            resp_err = _error_from_exc(exc, request)
+            if exc.headers:
+                for hk, hv in exc.headers.items():
+                    resp_err.headers[hk] = hv
+            return resp_err
         except Exception as exc:
             return _error_from_exc(exc, request)
         return _build_responses_stream_response(
@@ -1948,18 +2151,64 @@ async def openai_responses(
             instructions=instructions,
             path=request.url.path,
             request=request,
+            extra_headers=replay_headers,
         )
 
+    complete_replay_headers: dict[str, str] | None = None
     try:
-        resp = await generate_complete(model_id, gemini_req, client, flags)
+        if replay_cfg["enabled"]:
+            replay_key = build_replay_key(
+                channel="openai_responses_complete",
+                model_id=model_id,
+                gemini_req=gemini_req,
+                extra={**flags_replay_extra(flags), "instructions": instructions},
+                request=request,
+            )
+            replay_entry, replay_hit = complete_replay_hub.attach_or_start(
+                key=replay_key,
+                model_id=model_id,
+                producer=lambda: generate_complete(model_id, gemini_req, client, flags),
+                ttl_seconds=int(replay_cfg["ttl_seconds"]),
+                max_entries=int(replay_cfg["max_entries"]),
+                on_miss=_consume_key_on_miss,
+            )
+            resp = await complete_replay_hub.await_for_client(
+                replay_entry, request=request
+            )
+            if replay_hit:
+                record_replay_hit_activity(
+                    model=model_id,
+                    mode="非流式",
+                    stream=False,
+                    protocol="openai",
+                    message_count=len(gemini_req.contents),
+                    usage_meta=replay_entry.usage_meta,
+                )
+            complete_replay_headers = {
+                "X-Cache-Replay": "hit" if replay_hit else "miss"
+            }
+        else:
+            resp = await generate_complete(model_id, gemini_req, client, flags)
         body = gemini_response_to_openai_responses(
             resp,
             requested_model=requested_model,
             instructions=instructions,
         )
+    except asyncio.CancelledError:
+        from aistudio_api.application.cache_replay import is_client_disconnected
+
+        if await is_client_disconnected(request):
+            return Response(status_code=499)
+        raise
+    except HTTPException as exc:
+        resp_err = _error_from_exc(exc, request)
+        if exc.headers:
+            for hk, hv in exc.headers.items():
+                resp_err.headers[hk] = hv
+        return resp_err
     except Exception as exc:
         return _error_from_exc(exc, request)
-    return JSONResponse(content=body)
+    return JSONResponse(content=body, headers=complete_replay_headers)
 
 
 @router.post("/v1/completions")
@@ -2025,6 +2274,7 @@ async def legacy_completions(
             chat_payload[extra_key] = payload[extra_key]
     stream = bool(payload.get("stream"))
     include_usage = _wants_usage(payload)
+    legacy_replay_headers: dict[str, str] | None = None
     try:
         from aistudio_api.application.api_key_policy import enforce_api_key_policy
         from aistudio_api.application.api_service_gemini import (
@@ -2032,21 +2282,111 @@ async def legacy_completions(
             handle_gemini_generate_content,
             resolve_model_path,
         )
+        from aistudio_api.application.cache_replay import (
+            build_replay_key,
+            complete_replay_hub,
+            flags_replay_extra,
+            record_replay_hit_activity,
+            stream_replay_hub,
+        )
+        from aistudio_api.application.enhancements import apply_flags_to_request
+        from aistudio_api.infrastructure.gateway.model_defaults import (
+            get_configured_cache_replay_settings,
+        )
 
+        replay_cfg = get_configured_cache_replay_settings()
         policy_model_id = await resolve_model_path(model_id, client)
-        enforce_api_key_policy(request, policy_model_id)
+        enforce_api_key_policy(
+            request, policy_model_id, consume=not bool(replay_cfg["enabled"])
+        )
         gemini_req = openai_request_to_gemini(chat_payload, model_id)
+        gemini_req = apply_flags_to_request(gemini_req, flags, model_id=model_id)  # type: ignore[assignment]
+
+        def _consume_key_on_miss() -> None:
+            enforce_api_key_policy(request, policy_model_id, consume=True)
+
         if stream:
-            gemini_response = await handle_gemini_generate_content(
-                model_id,
-                gemini_req,
-                client,
-                stream=True,
-                flags=flags,
-                record_error_log=False,
-            )
+            if replay_cfg["enabled"]:
+                replay_key = build_replay_key(
+                    channel="openai_completions_stream",
+                    model_id=model_id,
+                    gemini_req=gemini_req,
+                    extra=flags_replay_extra(flags),
+                    request=request,
+                )
+                gemini_response, replay_hit = await stream_replay_hub.attach_or_start(
+                    key=replay_key,
+                    model_id=model_id,
+                    upstream_factory=lambda: handle_gemini_generate_content(
+                        model_id,
+                        gemini_req,
+                        client,
+                        stream=True,
+                        flags=flags,
+                        record_error_log=False,
+                    ),
+                    ttl_seconds=int(replay_cfg["ttl_seconds"]),
+                    max_entries=int(replay_cfg["max_entries"]),
+                    on_miss=_consume_key_on_miss,
+                    record_hit_activity=True,
+                    activity_mode="真流式",
+                    activity_protocol="openai",
+                    message_count=len(gemini_req.contents),
+                )
+                legacy_replay_headers = {
+                    "X-Cache-Replay": "hit" if replay_hit else "miss"
+                }
+            else:
+                gemini_response = await handle_gemini_generate_content(
+                    model_id,
+                    gemini_req,
+                    client,
+                    stream=True,
+                    flags=flags,
+                    record_error_log=False,
+                )
         else:
-            resp = await generate_complete(model_id, gemini_req, client, flags)
+            if replay_cfg["enabled"]:
+                replay_key = build_replay_key(
+                    channel="openai_completions_complete",
+                    model_id=model_id,
+                    gemini_req=gemini_req,
+                    extra=flags_replay_extra(flags),
+                    request=request,
+                )
+                replay_entry, replay_hit = complete_replay_hub.attach_or_start(
+                    key=replay_key,
+                    model_id=model_id,
+                    producer=lambda: generate_complete(
+                        model_id, gemini_req, client, flags
+                    ),
+                    ttl_seconds=int(replay_cfg["ttl_seconds"]),
+                    max_entries=int(replay_cfg["max_entries"]),
+                    on_miss=_consume_key_on_miss,
+                )
+                resp = await complete_replay_hub.await_for_client(
+                    replay_entry, request=request
+                )
+                if replay_hit:
+                    record_replay_hit_activity(
+                        model=model_id,
+                        mode="非流式",
+                        stream=False,
+                        protocol="openai",
+                        message_count=len(gemini_req.contents),
+                        usage_meta=replay_entry.usage_meta,
+                    )
+                legacy_replay_headers = {
+                    "X-Cache-Replay": "hit" if replay_hit else "miss"
+                }
+            else:
+                resp = await generate_complete(model_id, gemini_req, client, flags)
+    except asyncio.CancelledError:
+        from aistudio_api.application.cache_replay import is_client_disconnected
+
+        if await is_client_disconnected(request):
+            return Response(status_code=499)
+        raise
     except HTTPException as exc:
         resp_err = _error_from_exc(exc, request)
         if exc.headers:
@@ -2093,7 +2433,11 @@ async def legacy_completions(
                         {pending_next}, timeout=_SSE_KEEPALIVE_INTERVAL_SECONDS
                     )
                     if not done:
-                        if await request.is_disconnected():
+                        from aistudio_api.application.cache_replay import (
+                            is_client_disconnected,
+                        )
+
+                        if await is_client_disconnected(request):
                             client_disconnected = True
                             break
                         yield _legacy_keepalive_sse()
@@ -2200,10 +2544,13 @@ async def legacy_completions(
                     if body_iter is not None and hasattr(body_iter, "aclose"):
                         await body_iter.aclose()
 
+        legacy_stream_headers = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+        if legacy_replay_headers:
+            legacy_stream_headers.update(legacy_replay_headers)
         return StreamingResponse(
             _legacy_stream(),
             media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            headers=legacy_stream_headers,
         )
 
     chat = gemini_response_to_openai(resp, requested_model=requested_model)
@@ -2225,7 +2572,8 @@ async def legacy_completions(
                 }
             ],
             "usage": chat.get("usage"),
-        }
+        },
+        headers=legacy_replay_headers,
     )
 
 

@@ -508,8 +508,9 @@ class ApiKeyUsageStore:
         policy: dict[str, Any],
         model_id: str,
         now: float | None = None,
+        consume: bool = True,
     ) -> None:
-        """校验单 Key 规则；全部通过后记录本次调用，不通过则抛出 401 / 403 / 429 HTTPException。"""
+        """校验单 Key 规则；consume=True 时校验并扣减限额，consume=False 仅校验过期、禁用与模型白名单。"""
         if is_api_key_expired(policy):
             purge_expired_api_keys()
             raise HTTPException(
@@ -540,6 +541,9 @@ class ApiKeyUsageStore:
                     "type": "permission_error",
                 },
             )
+
+        if not consume:
+            return
 
         key_val = str(policy.get("key") or "")
         kh = _key_hash(key_val)
@@ -847,8 +851,15 @@ def get_api_key_policy_for_token(token: str | None) -> dict[str, Any] | None:
     return None
 
 
-def enforce_api_key_policy(request: Request | None, model_id: str) -> None:
-    """在模型调用入口强制执行当前 API Key 的权限、次数与每分钟速率限制。"""
+def enforce_api_key_policy(
+    request: Request | None,
+    model_id: str,
+    *,
+    consume: bool = True,
+) -> None:
+    """在模型调用入口强制执行当前 API Key 的权限、次数与每分钟速率限制。
+    consume=False 时仅检查过期、禁用与模型白名单，不扣减配额（供断连缓存回放命中复用）。
+    """
     if request is None:
         return
     req_state = getattr(request, "state", None)
@@ -862,7 +873,9 @@ def enforce_api_key_policy(request: Request | None, model_id: str) -> None:
     policy = get_api_key_policy_for_token(str(token))
     if policy is None:
         return
-    api_key_usage_store.check_and_consume(policy=policy, model_id=model_id)
+    api_key_usage_store.check_and_consume(
+        policy=policy, model_id=model_id, consume=consume
+    )
 
 
 def filter_model_items_for_request(

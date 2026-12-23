@@ -9,6 +9,7 @@
 
 | 日期 | 版本标签 / 提交 | 适用通道 | 重点更新与修复摘要 |
 |---|---|---|---|
+| **2026-12-23** | `v2026.12.23.9` | 稳定版 / 测试版 | **断连缓存回放（Cache Replay）12 项全链路重构与实机修复**（指纹纳入思考强度/画幅/抗截断防 `-low`/`-high` 撞键；命中回放免重复扣单 Key 限额但仍严查过期/禁用/白名单；真 16 MiB 滑动内存止损与非流式体积上限；先同步占位防并发双发；绕开 Starlette `BaseHTTPMiddleware` 吞断连缺陷实现非流式真实断连检测与 499 静默收尾；补齐 `/v1/responses` 与 `/v1/completions` 全模式接入；取消流与空回答不入缓存；关开关收尾自清；去除正常在线流误报日志；打通实时调用记录 `cache_replay_hit` 与前端「回放命中」徽章） |
 | **2026-12-23** | `v2026.12.23.8` | 稳定版 / 测试版 | **19 项核心修复 + 7 处全仓同类补漏 + CORS 204 协议修正**（全链路续期/导入/启用/激活彻底保留 429 额度冷却；OpenAI/Gemini 全入口按真实解析模型执行单 Key 限额防伪造模型名绕过；截断 JSPB 正文不再误判登录页 401；`/v1/responses` 真流式 `output_text` 与工具普通 JSON 数组修复；多账号探测遇 403 跳过不漏后续槽位；过期刷新指令出队不重发；假流式子任务账号回传；Docker 单文件挂载原子写降级；并发 401/429 不叠加升级；设置页 `yaml_hash` 乐观锁防覆盖新 Key；损坏 `config.yaml` 回退上次有效配置；重导保留人工验证标记；工具 `anyOf:[T,null]` 转 `nullable`；`/v1`/`/v1beta` CORS 放行 SDK 头且 204 空响应体；流式报错记真实状态码不重复记录；`/v1/images/generations` 接入调用记录） |
 | **2026-12-23** | `v2026.12.23.7` | 稳定版 / 测试版 | **32 项深度稳定性、协议兼容与容错修复**（回复含登录网址防误 401、400 工具名 captcha 防误封、同步保活保留 429 额度冷却、`registry.json` 损坏自动重建、部分档位拉模型失败保留旧缓存、原生假流式 15s 保活与缓存命中统计、工具图片拆 `inlineData`、真流式文图工具排序、`Responses` 工具后新开消息、别名防绕过单 Key 限额、Docker 更新前置检查、Netscape `#HttpOnly_` 与注释头处理、`config.yaml` 全量原子写入等） |
 | **2026-12-23** | `v2026.12.23.6` (`3ef3118`) | 稳定版 / 测试版 | 浏览器扩展版本不一致提醒改为仅在同意安装扩展后于初次安装/启动项目/更新完成时检测一次，移除 60 秒轮询 |
@@ -35,6 +36,22 @@
 ---
 
 ## 详细更新与修复记录
+
+### 2026-12-23 · `v2026.12.23.9`（稳定版 / 测试版）
+
+本次对「断连缓存回放（Cache Replay）」功能进行全链路深查、重构与隔离端口实网验收，彻底修复 **11 项代码审计缺陷 + 1 项实机暴露的 Starlette 中间件断连检测底层 Bug**：
+
+1. **修复不同后缀模型（`-low`/`-medium`/`-high`/`-xhigh`/画幅/画质）缓存撞键**（`routes_openai.py`、`routes_gemini.py`、`cache_replay.py`）：生成缓存指纹前先执行 `apply_flags_to_request()` 并附加 `flags_replay_extra(flags)`，切思考档位或画幅不再误吐旧缓存。
+2. **命中缓存回放免重复扣减单 API Key 限额**（`api_key_policy.py`、`routes_openai.py`、`routes_gemini.py`）：命中缓存时仍严格校验过期（401）、禁用（403）与模型白名单（403），仅在未命中需要调上游时原子扣减每日/总次数/单模型次数与 RPM，彻底杜绝只剩 1 次额度时断连重连报 429 锁死缓存。
+3. **修复流式 16 MiB 内存上限形同虚设 + 补齐非流式体积上限**（`cache_replay.py`）：流式超限立即移出缓存表并按最慢活跃订阅者滑动释放已消费分片（无在线订阅者立即停泵）；非流式超 16 MiB 跳过缓存留存。
+4. **消除真流式并发重发双发上游的竞态空窗**（`cache_replay.py`）：`StreamReplayHub.attach_or_start` 在 `await upstream_factory()` 前先同步占位并配合 `ready_event`，并发重发只发 1 次上游且不产生孤儿任务。
+5. **彻底修复非流式断连检测失效与 1 秒间隙提前删缓存**（`app.py`、`cache_replay.py`、`routes_gemini.py`、`routes_openai.py`）：在 `app.py` 最外层挂载纯 ASGI 断连追踪中间件，提供 `is_client_disconnected()` 直查底层 Uvicorn 连接态，绕开 Starlette `BaseHTTPMiddleware` 吞掉 `request.is_disconnected()` 的框架缺陷；并在交付前二次核验连接状态，断连安静返回 `499`（消除 `RuntimeError: No response returned` 报错堆栈）。
+6. **补齐 `/v1/responses`（真流式/假流式/非流式）与 `/v1/completions`（流式/非流式）缓存回放接入**（`routes_openai.py`）。
+7. **打通实时调用记录 `cache_replay_hit` 与前端「回放命中」徽章**（`cache_replay.py`、`DiagnosticsView.vue`、`ActivityDetailPanel.vue`、`PoolView.vue`）：命中缓存的请求不再在实时调用记录中隐身，桌面端、窄屏卡片、详情面板与号池页均展示「回放 / 回放命中」徽章。
+8. **被取消的半截流、纯心跳空包与安全拦截空候选绝不入缓存**（`cache_replay.py`）：显式捕获 `asyncio.CancelledError` 标记失败，过滤空文本心跳与空候选。
+9. **关闭开关后在途任务收尾自动丢弃 + 去除正常在线流误报日志**（`cache_replay.py`）：收尾复查开关状态并仅在确实无在线订阅者/等待者时记录「已暂存等待回放」。
+
+---
 
 ### 2026-12-23 · `v2026.12.23.8`（稳定版 / 测试版）
 

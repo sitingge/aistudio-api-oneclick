@@ -272,6 +272,12 @@ const cleanRequested = computed(() => (props.item.requested_model || '').replace
           <span>下行: {{ item.completion_tokens ? item.completion_tokens.toLocaleString() : '-' }}</span>
           <span v-if="item.reasoning_tokens">思考: {{ item.reasoning_tokens.toLocaleString() }}</span>
           <span
+            v-if="item.cache_replay_hit"
+            class="inline-flex items-center rounded border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700"
+          >
+            断连缓存回放命中（0 次上游请求）
+          </span>
+          <span
             v-if="item.cached_tokens && item.cached_tokens > 0"
             class="text-teal-700 dark:text-teal-300 font-semibold"
           >

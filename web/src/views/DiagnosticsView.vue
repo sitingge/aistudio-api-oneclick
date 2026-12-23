@@ -665,6 +665,13 @@ usePolling(() => {
                       {{ thinkingBadgeOf(item).label }}
                     </span>
                     <span
+                      v-if="item.cache_replay_hit"
+                      class="rounded border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-indigo-700 font-semibold"
+                      title="断连缓存回放命中（0 次上游请求，未重复扣额度）"
+                    >
+                      回放命中
+                    </span>
+                    <span
                       v-if="item.cached_tokens && item.cached_tokens > 0"
                       class="rounded border border-teal-200 bg-teal-50 px-1.5 py-0.5 text-teal-700 font-semibold"
                       :title="`缓存命中 ${item.cached_tokens.toLocaleString()} tokens`"
@@ -802,6 +809,13 @@ usePolling(() => {
                       <span class="inline-flex items-center gap-1 whitespace-nowrap rounded border px-1.5 py-0.5 font-semibold" :class="activityStatusOf(item).cls">
                         <span>{{ activityStatusOf(item).label }}</span>
                         <span v-if="item.http_status" class="text-[10px] opacity-80">{{ item.http_status }}</span>
+                      </span>
+                      <span
+                        v-if="item.cache_replay_hit"
+                        class="rounded bg-indigo-50 border border-indigo-200 px-1 py-0.5 text-[10px] font-semibold text-indigo-700"
+                        title="断连缓存回放命中（0 次上游请求，未重复扣额度）"
+                      >
+                        回放
                       </span>
                       <span
                         v-if="item.attempts && item.attempts > 1"

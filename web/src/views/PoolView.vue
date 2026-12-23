@@ -1516,6 +1516,13 @@ const curlExample = computed(() => {
                 <span class="inline-flex items-center whitespace-nowrap rounded border px-1.5 py-0.5 font-semibold" :class="activityStatusOf(item).cls">
                   {{ activityStatusOf(item).label }}
                 </span>
+                <span
+                  v-if="item.cache_replay_hit"
+                  class="ml-1 inline-flex items-center whitespace-nowrap rounded border border-indigo-200 bg-indigo-50 px-1 py-0.5 text-[10px] font-semibold text-indigo-700"
+                  title="断连缓存回放命中（0 次上游请求）"
+                >
+                  回放
+                </span>
                 <span v-if="item.http_status" class="ml-1 font-mono text-gray-400">{{ item.http_status }}</span>
                 <span v-if="item.error" class="ml-1 text-rose-500" :title="item.error">ⓘ</span>
               </td>

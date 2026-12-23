@@ -1022,6 +1022,21 @@ async def duplicate_slash_normalize_middleware(request: Request, call_next):
     return await call_next(request)
 
 
+class _RawDisconnectTrackerMiddleware:
+    """最外层纯 ASGI 中间件：把 Uvicorn 原始 receive 挂到 scope，绕开 BaseHTTPMiddleware 吞掉 is_disconnected() 的限制。"""
+
+    def __init__(self, asgi_app):
+        self.app = asgi_app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http":
+            scope["_aistudio_raw_receive"] = receive
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(_RawDisconnectTrackerMiddleware)
+
+
 def main():
     from aistudio_api.config import settings
 

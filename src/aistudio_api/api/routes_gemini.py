@@ -46,6 +46,9 @@ async def generate_content(
     from aistudio_api.application.cache_replay import (
         build_replay_key,
         complete_replay_hub,
+        flags_replay_extra,
+        is_client_disconnected,
+        record_replay_hit_activity,
     )
     from aistudio_api.infrastructure.gateway.model_defaults import (
         get_configured_cache_replay_settings,
@@ -62,13 +65,15 @@ async def generate_content(
         requested_model=model_path,
         received_at=getattr(request.state, "activity_received_at", None),
     )
-    from aistudio_api.application.enhancements import resolve_flags
+    from aistudio_api.application.enhancements import (
+        apply_flags_to_request,
+        resolve_flags,
+    )
 
     effective_flags = resolve_flags(model_id=model_path)
     resolved_policy_model = await resolve_model_path(
         effective_flags.model_hint or model_path, client
     )
-    enforce_api_key_policy(request, resolved_policy_model)
     replay_cfg = get_configured_cache_replay_settings()
     if replay_cfg["enabled"]:
         import asyncio
@@ -79,15 +84,21 @@ async def generate_content(
             classify_gemini_error_payload,
         )
 
+        # 命中缓存时仍校验 Key 有效性、禁用态与模型白名单，仅在未命中需要调上游时扣减次数/RPM
+        enforce_api_key_policy(request, resolved_policy_model, consume=False)
+        fingerprint_req = apply_flags_to_request(
+            req, effective_flags, model_id=resolved_policy_model
+        )
         replay_key = build_replay_key(
             channel="gemini_complete",
-            model_id=model_path,
-            gemini_req=req,
+            model_id=resolved_policy_model,
+            gemini_req=fingerprint_req,
+            extra=flags_replay_extra(effective_flags),
             request=request,
         )
         replay_entry, replay_hit = complete_replay_hub.attach_or_start(
             key=replay_key,
-            model_id=model_path,
+            model_id=resolved_policy_model,
             # Cache Replay 必须只缓存可复用的纯 GeminiGenerateContentResponse，
             # 严禁把 10s 超时后生成的一次性 _RequestStreamingResponse 放进缓存供复用。
             producer=lambda: handle_gemini_generate_content(
@@ -95,19 +106,38 @@ async def generate_content(
             ),
             ttl_seconds=int(replay_cfg["ttl_seconds"]),
             max_entries=int(replay_cfg["max_entries"]),
+            on_miss=lambda: enforce_api_key_policy(
+                request, resolved_policy_model, consume=True
+            ),
         )
         replay_header_val = "hit" if replay_hit else "miss"
         wait_task = asyncio.create_task(
-            complete_replay_hub.await_for_client(replay_entry, request=request)
+            complete_replay_hub.await_for_client(
+                replay_entry, request=request, auto_mark_delivered=False
+            )
         )
         try:
             result = await asyncio.wait_for(asyncio.shield(wait_task), timeout=10.0)
+            if await is_client_disconnected(request):
+                raise asyncio.CancelledError("client disconnected before replay return")
+            complete_replay_hub.mark_delivered(replay_entry)
+            if replay_hit:
+                record_replay_hit_activity(
+                    model=resolved_policy_model,
+                    mode="非流式",
+                    stream=False,
+                    protocol="gemini",
+                    message_count=len(req.contents),
+                    usage_meta=replay_entry.usage_meta,
+                )
             response.headers["X-Cache-Replay"] = replay_header_val
             return result
         except asyncio.CancelledError:
             if not wait_task.done():
                 wait_task.cancel()
             await asyncio.gather(wait_task, return_exceptions=True)
+            if await is_client_disconnected(request):
+                return Response(status_code=499)
             raise
         except TimeoutError:
             logger.info(
@@ -125,11 +155,27 @@ async def generate_content(
                             )
                             break
                         except TimeoutError:
+                            if await is_client_disconnected(request):
+                                return
                             yield b"\n"
                     res = await wait_task
+                    if await is_client_disconnected(request):
+                        return
                     yield res.model_dump_json(
                         by_alias=True, exclude_none=True
                     ).encode("utf-8")
+                    complete_replay_hub.mark_delivered(replay_entry)
+                    if replay_hit:
+                        record_replay_hit_activity(
+                            model=resolved_policy_model,
+                            mode="非流式",
+                            stream=False,
+                            protocol="gemini",
+                            message_count=len(req.contents),
+                            usage_meta=replay_entry.usage_meta,
+                        )
+                except asyncio.CancelledError:
+                    raise
                 except Exception as exc:
                     code, msg, status_str = classify_gemini_error_payload(exc)
                     err_payload = {
@@ -151,6 +197,7 @@ async def generate_content(
             )
             keepalive_resp.headers["X-Cache-Replay"] = replay_header_val
             return keepalive_resp
+    enforce_api_key_policy(request, resolved_policy_model, consume=True)
     return await handle_gemini_generate_content(model_path, req, client, stream=False)
 
 
@@ -165,6 +212,7 @@ async def stream_generate_content(
     from aistudio_api.application.api_key_policy import enforce_api_key_policy
     from aistudio_api.application.cache_replay import (
         build_replay_key,
+        flags_replay_extra,
         stream_replay_hub,
     )
     from aistudio_api.infrastructure.gateway.model_defaults import (
@@ -182,31 +230,56 @@ async def stream_generate_content(
         requested_model=model_path,
         received_at=getattr(request.state, "activity_received_at", None),
     )
-    from aistudio_api.application.enhancements import resolve_flags
+    from aistudio_api.application.enhancements import (
+        apply_flags_to_request,
+        resolve_flags,
+    )
 
     effective_flags = resolve_flags(model_id=model_path)
     resolved_policy_model = await resolve_model_path(
         effective_flags.model_hint or model_path, client
     )
-    enforce_api_key_policy(request, resolved_policy_model)
     replay_cfg = get_configured_cache_replay_settings()
     if replay_cfg["enabled"]:
+        enforce_api_key_policy(request, resolved_policy_model, consume=False)
+        fingerprint_req = apply_flags_to_request(
+            req, effective_flags, model_id=resolved_policy_model
+        )
+        is_fake_mode = not effective_flags.force_stream and (
+            effective_flags.fake_stream
+            or (
+                effective_flags.anti_truncation
+                and effective_flags.explicit_anti_truncation
+            )
+        )
         replay_key = build_replay_key(
             channel="gemini_stream",
-            model_id=model_path,
-            gemini_req=req,
+            model_id=resolved_policy_model,
+            gemini_req=fingerprint_req,
+            extra={
+                **flags_replay_extra(effective_flags),
+                "fake_stream": bool(is_fake_mode),
+            },
             request=request,
         )
         streaming_resp, _ = await stream_replay_hub.attach_or_start(
             key=replay_key,
-            model_id=model_path,
+            model_id=resolved_policy_model,
             upstream_factory=lambda: handle_gemini_generate_content(
                 model_path, req, client, stream=True
             ),
             ttl_seconds=int(replay_cfg["ttl_seconds"]),
             max_entries=int(replay_cfg["max_entries"]),
+            on_miss=lambda: enforce_api_key_policy(
+                request, resolved_policy_model, consume=True
+            ),
+            record_hit_activity=True,
+            activity_mode="假流式" if is_fake_mode else "真流式",
+            activity_protocol="gemini",
+            message_count=len(req.contents),
         )
         return streaming_resp
+    enforce_api_key_policy(request, resolved_policy_model, consume=True)
     return await handle_gemini_generate_content(model_path, req, client, stream=True)
 
 
