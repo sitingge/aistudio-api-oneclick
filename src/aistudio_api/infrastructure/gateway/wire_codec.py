@@ -38,6 +38,16 @@ _LONG_OUTPUT_CAPABILITY_MODEL_RE = re.compile(
 )
 
 
+_LONE_SURROGATE_RE = re.compile("[\ud800-\udfff]")
+
+
+def _dump_wire_json(payload: object) -> str:
+    """编码请求体；被客户端截断的半个表情（孤立代理字符）无法转成 UTF-8，统一替换成 U+FFFD，
+    否则系统提示词或工具结果里出现一个就会让整个请求报 500。"""
+    text = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    return text if text.isascii() else _LONE_SURROGATE_RE.sub("\ufffd", text)
+
+
 def _supports_long_output_capability(model: str | None) -> bool:
     """Return True if model belongs to Gemini 4 / Helium series supporting gc[45] long-output flag."""
     if not model:
@@ -282,7 +292,7 @@ class AistudioWireCodec:
             else:
                 while len(body) > self.SNAPSHOT_INDEX + 1 and body[-1] is None:
                     body.pop()
-        return json.dumps(body, separators=(",", ":"), ensure_ascii=False)
+        return _dump_wire_json(body)
 
     def build_request(
         self,
@@ -749,7 +759,7 @@ def encode_decision_request_body(
         body[CreateDecisionIndex.TEMPERATURE] = float(temperature)
     if snapshot:
         body[CreateDecisionIndex.REQUEST_SNAPSHOT] = snapshot
-    return json.dumps(body.compact(), separators=(",", ":"), ensure_ascii=False)
+    return _dump_wire_json(body.compact())
 
 
 def encode_count_tokens_body(
@@ -759,4 +769,4 @@ def encode_count_tokens_body(
 ) -> str:
     norm_model = model if model.startswith("models/") else f"models/{model}"
     payload = [norm_model, [content.to_wire() for content in contents]]
-    return json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    return _dump_wire_json(payload)

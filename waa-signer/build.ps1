@@ -33,6 +33,31 @@ Set-Location $ScriptDir
 
 $SM_VERSION = "v152.0.4-aistudio2api.1"
 $ZIG_VERSION = "0.17.1"
+$SM_SHA256_WINDOWS_AMD64 = ""
+$ZIG_SHA256_WINDOWS_X86_64 = ""
+
+$DepsEnvFile = "$ScriptDir\deps.env"
+if (Test-Path $DepsEnvFile) {
+    foreach ($rawLine in (Get-Content -Path $DepsEnvFile -Encoding UTF8)) {
+        $line = $rawLine.Trim()
+        if ([string]::IsNullOrWhiteSpace($line) -or $line.StartsWith("#")) { continue }
+        $eqIdx = $line.IndexOf("=")
+        if ($eqIdx -lt 1) { continue }
+        $key = $line.Substring(0, $eqIdx).Trim()
+        $val = $line.Substring($eqIdx + 1).Trim()
+        if ($val.Length -ge 2) {
+            if (($val.StartsWith('"') -and $val.EndsWith('"')) -or ($val.StartsWith("'") -and $val.EndsWith("'"))) {
+                $val = $val.Substring(1, $val.Length - 2)
+            }
+        }
+        switch ($key) {
+            "SM_VERSION" { if (-not [string]::IsNullOrWhiteSpace($val)) { $SM_VERSION = $val } }
+            "ZIG_FALLBACK_VERSION" { if (-not [string]::IsNullOrWhiteSpace($val)) { $ZIG_VERSION = $val } }
+            "SM_SHA256_WINDOWS_AMD64" { $SM_SHA256_WINDOWS_AMD64 = $val }
+            "ZIG_SHA256_WINDOWS_X86_64" { $ZIG_SHA256_WINDOWS_X86_64 = $val }
+        }
+    }
+}
 $ARCH = "windows-amd64"
 $Tarball = "spidermonkey-$SM_VERSION-$ARCH.tar.gz"
 
@@ -155,6 +180,23 @@ function Test-ZipArchive([string]$path, [long]$minBytes) {
     }
 }
 
+function Test-OptionalSha256([string]$path, [string]$expected, [string]$label) {
+    if ([string]::IsNullOrWhiteSpace($expected)) { return $true }
+    $normExpected = $expected.Trim().ToLowerInvariant()
+    try {
+        $actual = (Get-FileHash -Path $path -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+    } catch {
+        Write-Host ">>> 警告: SHA-256 校验无法执行 ($label): $_" -ForegroundColor Yellow
+        return $false
+    }
+    if ($actual -ne $normExpected) {
+        Write-Host ">>> 警告: SHA-256 校验失败 ($label): 期望 $normExpected, 实际 $actual" -ForegroundColor Yellow
+        return $false
+    }
+    Write-Host ">>> SHA-256 校验通过: $label" -ForegroundColor Green
+    return $true
+}
+
 function Get-GoMajorMinor {
     if (-not (Get-Command "go" -ErrorAction SilentlyContinue)) { return $null }
     $prevToolchain = $env:GOTOOLCHAIN
@@ -171,8 +213,8 @@ Sync-SessionPath
 $EffectiveProxy = Get-DetectedProxy $Proxy
 if (-not [string]::IsNullOrWhiteSpace($EffectiveProxy)) {
     Write-Host ">>> 使用网络代理: $EffectiveProxy" -ForegroundColor Gray
-    if ([string]::IsNullOrWhiteSpace($env:HTTPS_PROXY)) { $env:HTTPS_PROXY = $EffectiveProxy }
-    if ([string]::IsNullOrWhiteSpace($env:HTTP_PROXY)) { $env:HTTP_PROXY = $EffectiveProxy }
+    if (-not [string]::IsNullOrWhiteSpace($Proxy) -or [string]::IsNullOrWhiteSpace($env:HTTPS_PROXY)) { $env:HTTPS_PROXY = $EffectiveProxy }
+    if (-not [string]::IsNullOrWhiteSpace($Proxy) -or [string]::IsNullOrWhiteSpace($env:HTTP_PROXY)) { $env:HTTP_PROXY = $EffectiveProxy }
 }
 
 # 1. 确保 Go >= 1.21 就绪（缺失或过低时自动通过官方免安装 Zip 或 winget 就绪）
@@ -304,12 +346,13 @@ if (-not $zigExe -and -not $mingwClang) {
     New-Item -ItemType Directory -Path $ToolsDir -Force | Out-Null
     $zigZipName = "zig-x86_64-windows-$ZIG_VERSION.zip"
     $zigZipPath = "$ToolsDir\$zigZipName"
-    $zigUrls = @(
-        "https://ziglang.org/download/$ZIG_VERSION/$zigZipName",
-        "https://ghproxy.net/https://ziglang.org/download/$ZIG_VERSION/$zigZipName"
-    )
+    $zigUrls = @("https://ziglang.org/download/$ZIG_VERSION/$zigZipName")
+    # 第三方镜像只在 deps.env 配了官方校验值时启用，否则内容无从核对
+    if (-not [string]::IsNullOrWhiteSpace($ZIG_SHA256_WINDOWS_X86_64)) {
+        $zigUrls += "https://ghproxy.net/https://ziglang.org/download/$ZIG_VERSION/$zigZipName"
+    }
     foreach ($u in $zigUrls) {
-        if ((Download-File $u $zigZipPath $EffectiveProxy) -and (Test-ZipArchive $zigZipPath 15000000)) {
+        if ((Download-File $u $zigZipPath $EffectiveProxy) -and (Test-ZipArchive $zigZipPath 15000000) -and (Test-OptionalSha256 $zigZipPath $ZIG_SHA256_WINDOWS_X86_64 $zigZipName)) {
             $zigTemp = "$ToolsDir\_zig_extract"
             if (Test-Path $zigTemp) { Remove-Item $zigTemp -Recurse -Force }
             Expand-Archive -Path $zigZipPath -DestinationPath $zigTemp -Force
@@ -374,7 +417,7 @@ if ($ForceDownload -or -not (Test-Path $LibStatic) -or -not (Test-Path $HeaderAp
 
     foreach ($c in $candidateFiles) {
         if ([string]::IsNullOrWhiteSpace($c)) { continue }
-        if (Test-TarGz $c 10000000) {
+        if ((Test-TarGz $c 10000000) -and (Test-OptionalSha256 $c $SM_SHA256_WINDOWS_AMD64 $Tarball)) {
             Write-Host ">>> 检测到有效本地静态依赖包: $c" -ForegroundColor Green
             if ($c -ne $TempTar) { Copy-Item $c $TempTar -Force }
             $downloadSuccess = $true
@@ -387,15 +430,16 @@ if ($ForceDownload -or -not (Test-Path $LibStatic) -or -not (Test-Path $HeaderAp
 
     if (-not $downloadSuccess) {
         $officialUrl = "https://github.com/Mag1cFall/firefox/releases/download/$SM_VERSION/$Tarball"
-        $urlsToTry = @(
-            $officialUrl,
-            "https://ghproxy.net/$officialUrl",
-            "https://gh-proxy.com/$officialUrl",
-            "https://mirror.ghproxy.com/$officialUrl"
-        )
+        $urlsToTry = @($officialUrl)
+        # 第三方镜像只在 deps.env 配了官方校验值时启用，否则内容无从核对
+        if (-not [string]::IsNullOrWhiteSpace($SM_SHA256_WINDOWS_AMD64)) {
+            $urlsToTry += "https://ghproxy.net/$officialUrl"
+            $urlsToTry += "https://gh-proxy.com/$officialUrl"
+            $urlsToTry += "https://mirror.ghproxy.com/$officialUrl"
+        }
         foreach ($url in $urlsToTry) {
             Write-Host ">>> 正在下载 SpiderMonkey 静态依赖库: $url" -ForegroundColor Cyan
-            if ((Download-File $url $TempTar $EffectiveProxy) -and (Test-TarGz $TempTar 10000000)) {
+            if ((Download-File $url $TempTar $EffectiveProxy) -and (Test-TarGz $TempTar 10000000) -and (Test-OptionalSha256 $TempTar $SM_SHA256_WINDOWS_AMD64 $Tarball)) {
                 $downloadSuccess = $true
                 break
             }

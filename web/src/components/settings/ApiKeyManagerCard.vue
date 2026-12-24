@@ -567,7 +567,7 @@ async function handleDeleteKey(item: ApiKeyItem) {
     >
       <AlertTriangle class="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
       <div>
-        未配置 API Key 时接口开放访问。添加密钥后将对入站请求进行校验。
+        未配置 API Key 时只有本机可以调用接口，其他设备会被拒绝。添加密钥后所有请求都要带上密钥。
       </div>
     </div>
 

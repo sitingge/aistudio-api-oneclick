@@ -26,7 +26,7 @@ New-NetFirewallRule -DisplayName "aistudio-api-8080" -Direction Inbound -Protoco
 假设局域网 IP 为 `192.168.1.100`，端口 `8080`：
 - **OpenAI 兼容客户端**（Cherry Studio / SillyTavern / NextChat / ChatBox）：
   - API Base URL：`http://192.168.1.100:8080/v1`
-  - API Key：若未在 `config.yaml` 配置 `api_keys`，随便填任意字符串即可；若已配置，填其中之一。
+  - API Key：填控制台「系统设置 → API 密钥管理」里创建的密钥。没有配置任何密钥时，只有运行网关的这台电脑能调用，其他设备会被拒绝。
 - **Google Gemini 原生 SDK / 客户端**：
   - Base URL：`http://192.168.1.100:8080`（系统内部会自动接 `/v1beta`）
 
@@ -44,21 +44,22 @@ curl http://192.168.1.100:8080/v1/chat/completions \
 适用场景：部署在带公网 IP 的云服务器，或者家宽有公网 IP 并在路由器做了端口映射。
 
 ### 1. 暴露公网前必须完成的安全配置
-默认配置中 `api_keys: []` 且未设置 `AISTUDIO_WEB_PASSWORD`。**切勿在未加密的情况下直接暴露到公网**，否则任何扫描到端口的人都能白嫖你的账号额度、甚至打开控制台看到/操作账号状态。
+没有设置管理密码和 API Key 时，网关只接受本机访问，外部请求会被拒绝。对外提供服务前请先完成：
 
-1. **设置 API Key**（二选一）：
-   - 在 Web 控制台「系统设置 → API 密钥管理」新增强密钥；或
-   - 编辑根目录 `config.yaml`：
-     ```yaml
-     api_keys:
-       - sk-my-strong-secret-key-2026
-     ```
-2. **设置 Web 管理后台密码**：
-   启动服务前设置环境变量（可写入 `.env` 文件）：
+1. **设置 Web 管理后台密码**：
+   启动服务前设置环境变量（可写入 `.env` 文件），建议 12 位以上随机密码：
    ```env
-   AISTUDIO_WEB_PASSWORD=换成你的强管理密码
+   AISTUDIO_WEB_PASSWORD=换成你自己的随机密码
    ```
-   > 若改了 `AISTUDIO_WEB_PASSWORD`，本机浏览器扩展弹窗里的「管理密码」也需要填同一密码，扩展才能继续推送 Cookie。
+   > 在服务器或 Docker 上首次启动且没有设置密码时，程序会自动生成一个随机初始密码，显示在启动日志里，并保存在 `data/initial_admin_password.txt`。登录后请尽快改掉。
+
+   > 设置密码后，浏览器扩展弹窗里的「管理密码」也要填同一密码，扩展才能继续推送 Cookie。
+2. **设置 API Key**：
+   在 Web 控制台「系统设置 → API 密钥管理」点「随机生成」。不要使用文档、教程或群聊里出现过的示例密钥，扫描器会专门尝试这些值。
+3. **定期检查**：在「API 密钥管理」和账号列表里留意有没有自己没创建过的密钥、没添加过的账号；发现后立即删除，并更换管理密码和全部密钥。
+
+> [!WARNING]
+> 使用反向代理时，请务必像下面的示例一样传递 `X-Forwarded-For`。如果代理与网关不在同一台机器，还要把代理的 IP 写进 `AISTUDIO_TRUSTED_PROXIES`，否则网关看到的来源都是代理自己。
 
 ### 2. 端口开放
 - **云服务器**（阿里云 / 腾讯云 / AWS 等）：到云控制台「安全组」入方向放行 TCP `8080`（或反代所需的 `80/443`）；Linux 若启用 `ufw` 需执行 `sudo ufw allow 8080/tcp`。
@@ -128,7 +129,7 @@ from openai import OpenAI
 
 client = OpenAI(
     base_url="https://api.yourdomain.com/v1",
-    api_key="sk-my-strong-secret-key-2026",
+    api_key="换成你在控制台创建的密钥",
 )
 
 resp = client.chat.completions.create(
@@ -141,6 +142,7 @@ print(resp.choices[0].message.content)
 ---
 
 ## 四、常见踩坑排查
+0. **后台提示 `remote_admin_requires_password`**：当前没有设置管理密码，而请求不是来自本机。请在运行网关的机器上设置 `AISTUDIO_WEB_PASSWORD` 后重启。通过反向代理打开后台也算外部访问。
 1. **模型列表能拉取，发消息报 404**：多半是客户端 Base URL 多写或漏写了 `/v1`（OpenAI 类客户端应填 `.../v1`；Google Gemini SDK 填根域名/IP，不要自己加 `/v1beta`）。本网关已支持自动折叠路径双斜杠 `//`。
 2. **局域网访问超时**：检查 Windows 当前网络是否处于「公用网络」导致防火墙拦截，或是否开了系统代理/VPN 接管了内网段。
 3. **域名调用时流式回复是一整段突然蹦出**：反代层没有关闭缓冲，请在 Nginx 中确认 `proxy_buffering off;`，或在 Caddy 中确认 `flush_interval -1`。

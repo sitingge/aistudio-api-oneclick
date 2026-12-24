@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import secrets
 import threading
 import time
@@ -27,6 +28,7 @@ import yaml
 from fastapi import HTTPException, Request
 
 from aistudio_api.config import resolve_data_dir
+from aistudio_api.infrastructure.utils.activity_log import mask_api_key
 from aistudio_api.infrastructure.utils.common import atomic_write_json, atomic_write_text
 from aistudio_api.infrastructure.utils.logger import get_logger
 
@@ -277,6 +279,20 @@ def normalize_policy_model_id(model_id: str | None) -> str:
     return cleaned
 
 
+def _normalize_allowed_models(raw: Any) -> list[str]:
+    """规范化模型白名单；手改配置写成一行文字（逗号分隔）时也要生效，不能悄悄变成不限制。"""
+    if isinstance(raw, str):
+        raw = re.split(r"[,，;\s]+", raw)
+    if not isinstance(raw, (list, tuple, set)):
+        return []
+    allowed: list[str] = []
+    for item in raw:
+        norm = normalize_policy_model_id(str(item or ""))
+        if norm and norm not in allowed:
+            allowed.append(norm)
+    return allowed
+
+
 def normalize_api_key_record(raw: Any) -> dict[str, Any] | None:
     """将 config.yaml 中单条 api_keys 记录规范化为包含完整可选规则的字典。"""
     if isinstance(raw, str):
@@ -315,15 +331,7 @@ def normalize_api_key_record(raw: Any) -> dict[str, Any] | None:
         else (True if raw.get("enabled") is None else bool(raw.get("enabled")))
     )
 
-    allowed_raw = raw.get("allowed_models")
-    allowed_models: list[str] = []
-    seen_allowed: set[str] = set()
-    if isinstance(allowed_raw, list):
-        for item in allowed_raw:
-            norm = normalize_policy_model_id(str(item or ""))
-            if norm and norm not in seen_allowed:
-                seen_allowed.add(norm)
-                allowed_models.append(norm)
+    allowed_models = _normalize_allowed_models(raw.get("allowed_models"))
 
     model_limits_raw = raw.get("model_limits")
     model_limits: dict[str, dict[str, int]] = {}
@@ -413,15 +421,7 @@ def normalize_api_key_template(raw: Any) -> dict[str, Any] | None:
     prefix_val = str(raw.get("key_name_prefix") or "").strip() or name_val
     enabled_val = True if raw.get("enabled") is None else bool(raw.get("enabled"))
 
-    allowed_raw = raw.get("allowed_models")
-    allowed_models: list[str] = []
-    seen_allowed: set[str] = set()
-    if isinstance(allowed_raw, list):
-        for item in allowed_raw:
-            norm = normalize_policy_model_id(str(item or ""))
-            if norm and norm not in seen_allowed:
-                seen_allowed.add(norm)
-                allowed_models.append(norm)
+    allowed_models = _normalize_allowed_models(raw.get("allowed_models"))
 
     model_limits_raw = raw.get("model_limits")
     model_limits: dict[str, dict[str, int]] = {}
@@ -923,7 +923,7 @@ def purge_expired_api_keys(
             logger.info(
                 "API Key 已过期并自动停用（保留记录与历史用量）: 备注=%s, 前缀=%s, 过期时间=%s",
                 rec.get("name") or "API Key",
-                k_val[:8] + "...",
+                mask_api_key(k_val),
                 rec.get("expires_at") or "",
             )
         return newly_expired

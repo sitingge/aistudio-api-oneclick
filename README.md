@@ -18,8 +18,9 @@
   <a href="./CHANGELOG.md">完整更新与修复日志 (CHANGELOG)</a>
 </p>
 
-> **最近更新（2026-12-24 · `v2026.12.24.3`）** · [查看完整更新与修复日志 (CHANGELOG.md)](./CHANGELOG.md)
+> **最近更新（2026-12-24 · `v2026.12.24.4`）** · [查看完整更新与修复日志 (CHANGELOG.md)](./CHANGELOG.md)
 >
+> - **修复「密码正确也一直提示输错」+ 后台安全全面加固（`v2026.12.24.4`）**：浏览器扩展轮询和旧标签页不再触发密码锁定；经同机反向代理 / 内网穿透进来的外部请求不再被当成本机免密放行；服务器 / Docker 首次启动自动生成随机初始密码；访问配置文件损坏时锁定后台而不是变成免密；更新包与编译依赖强制核对官方 SHA-256；同时修复 Gemini 非流式失败只返回空白、半个表情报 500、控制台日志颜色乱码等 Bug。**设置管理密码后，浏览器扩展弹窗里的「管理密码」要填同一个。**
 > - **VPS 全链路网络防扫端口安全加固 + 自定义监听端口 + Web 后台登录密码 + 38 项深度修复（`v2026.12.24.3`）**：未设密码/Key 时自动拦截公网远程免密进入后台（403）与调用 API（401），本机 `127.0.0.1` 保留免密体验；彻底堵死公网伪造 `CF-Connecting-IP`/`X-Forwarded-For` 绕过 IP 白名单；默认关闭 `/docs`/`/openapi.json` 并加固 CSRF、扩展 CORS、密码爆破 429 锁定、`dump_dir` 越权写入脱敏、浏览器启动命令注入与 `import-bundle` 本地读文件边界；新增网页端/配置/脚本全链路自定义监听端口与网卡地址（支持一键改端口重启）；新增网页端 PBKDF2-SHA256 后台登录密码；同步完成 38 项配置防清空、密钥限额、协议附件图片、账号续期、日志容错、前端防丢改动与 Windows 批处理脚本修复。
 > - **后台登录与密钥管理 IP 黑白名单 + 审批放行（`v2026.12.24.2`）**：新增独立的后台访问控制（支持关闭 / 仅白名单放行 / 仅拦截黑名单及单个 IP / CIDR 网段，黑名单优先于白名单，默认本机 `127.0.0.1` 防锁死）。仅限制登录后台与创建/管理 API Key，不影响持有 Key 的用户正常调用 `/v1` 与 `/v1beta` 对话；白名单模式下未授权 IP 自动进入待审批队列，可在登录页填写备注申请放行，管理员在设置页一键同意或拉黑。
 > - **API Key 创建者 IP 溯源展示（`v2026.12.24.1`）**：单个与批量新建 API Key 自动记录并持久化创建者真实 IP（`created_by_ip`），自动识别本机（统一显示 `127.0.0.1`）、局域网及 Cloudflare Tunnel / 反向代理来访者真实 IP，并在 Web 控制台密钥列表展示来源标签（本机 / 局域网 / 外网·隧道）与 IP。
@@ -171,7 +172,10 @@ bash start.sh
 docker compose up -d
 ```
 
-启动后访问 **`http://localhost:8080`**（或服务器 IP 端口）进入管理控制台；运行数据默认持久化挂载在 `data/`。
+启动后访问 **`http://localhost:8080`** 进入管理控制台；运行数据默认持久化挂载在 `data/`。
+
+- **初始密码**：没有设置 `AISTUDIO_WEB_PASSWORD` 时，首次启动会自动生成随机密码，用 `docker logs aistudio-api` 查看，或打开 `data/initial_admin_password.txt`。登录后请尽快修改。
+- **对外访问**：端口默认只绑定服务器本机，推荐用 Nginx / Caddy / Cloudflare Tunnel 反代。确需直连公网时，先设好密码和 API Key，再在 `.env` 里设置 `AISTUDIO_BIND_IP=0.0.0.0`。
 
 ---
 
@@ -202,7 +206,7 @@ docker compose up -d
 | **Google GenAI SDK / Gemini 客户端** | **Google Gemini** | `http://<地址>:8080`<br/>或 `https://你的域名` | `x-goog-api-key` 或 `?key=` |
 
 > [!WARNING]
-> **公网与域名暴露安全提醒**：默认 [config.yaml](config.yaml) 中 `api_keys: []` 且未设置 `AISTUDIO_WEB_PASSWORD`。若需开放公网或绑定域名，请务必先在 **「系统配置 → API 密钥管理」** 添加密钥并设置 `AISTUDIO_WEB_PASSWORD`；同时可直接在设置页查看自动识别的本机局域网 IP、Windows 防火墙命令及 Nginx / Caddy / Cloudflare Tunnel 配置模板（详见 [docs/NETWORK_ACCESS_GUIDE.md](docs/NETWORK_ACCESS_GUIDE.md)）。
+> **公网与域名暴露安全提醒**：没有设置密码和 API Key 时，只有本机能使用，外部请求会被拒绝。若需开放公网或绑定域名，请务必先在 **「系统配置 → API 密钥管理」** 添加密钥并设置 `AISTUDIO_WEB_PASSWORD`；同时可直接在设置页查看自动识别的本机局域网 IP、Windows 防火墙命令及 Nginx / Caddy / Cloudflare Tunnel 配置模板（详见 [docs/NETWORK_ACCESS_GUIDE.md](docs/NETWORK_ACCESS_GUIDE.md)）。
 
 ---
 
@@ -214,6 +218,9 @@ docker compose up -d
 |---|---|---|---|
 | `AISTUDIO_PORT` | int | `8080` | 网关 HTTP 监听端口（绑定 `0.0.0.0`） |
 | `AISTUDIO_WEB_PASSWORD` | string | `""` | Web 管理控制台登录密码（兼 `AISTUDIO_ADMIN_PASSWORD`）；开启后浏览器扩展弹窗也需填同一密码 |
+| `AISTUDIO_AUTO_PASSWORD` | bool | `1` | 服务器 / Docker 首次启动且未设密码时自动生成初始密码；`0` 关闭 |
+| `AISTUDIO_TRUSTED_PROXIES` | string | `127.0.0.1,::1` | 信任哪些反向代理传来的来源 IP（逗号分隔 IP 或网段） |
+| `AISTUDIO_TRUST_CF_HEADERS` | bool | `0` | 源站只能经 Cloudflare 访问时设为 `1`，采用 `CF-Connecting-IP` 作为来源 IP |
 | `AISTUDIO_PROXY` | string | `""` | 上游请求出口代理（`http://` / `https://` / `socks5://`）；设为 `direct` 强制直连 |
 | `AISTUDIO_DATA_DIR` | string | `data/` | 持久化数据根目录（含 `accounts/`、`browser_instances.json`、`launcher_prefs.json`、`gateway.log`、`errors.jsonl`） |
 | `AISTUDIO_CONFIG_FILE` | string | `config.yaml` | 主配置文件路径 |

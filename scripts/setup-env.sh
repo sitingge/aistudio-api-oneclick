@@ -234,8 +234,14 @@ else
     if ! command -v uv >/dev/null 2>&1 || ! uv --version >/dev/null 2>&1; then
         log "未检测到 uv，正在安装 uv..."
         if ! curl -LsSf --connect-timeout 15 --max-time 120 https://astral.sh/uv/install.sh | sh; then
-            warn "官方源安装 uv 失败，尝试通过 GitHub 镜像安装..."
-            curl -LsSf --connect-timeout 15 --max-time 120 https://ghproxy.net/https://github.com/astral-sh/uv/releases/latest/download/uv-installer.sh | sh
+            # 安装脚本会直接执行，不能从第三方镜像获取；备用方案为 GitHub 官方地址与 pip
+            warn "官方源安装 uv 失败，尝试从 GitHub 官方发布页安装..."
+            if ! curl -LsSf --connect-timeout 15 --max-time 120 https://github.com/astral-sh/uv/releases/latest/download/uv-installer.sh | sh; then
+                warn "GitHub 安装 uv 失败，尝试通过 pip 安装..."
+                python3 -m pip install --user uv \
+                    || python3 -m pip install --user -i https://pypi.tuna.tsinghua.edu.cn/simple uv \
+                    || true
+            fi
         fi
         prepend_path_if_dir "${HOME}/.local/bin" "${HOME}/.cargo/bin"
     fi

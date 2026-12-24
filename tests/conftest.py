@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import pytest
 
+from aistudio_api.infrastructure.utils import activity_log
+
 _TEST_DEFAULT_CONFIG = """
 api_keys: []
 model_defaults:
@@ -151,6 +153,9 @@ def isolate_test_config(monkeypatch, _shared_test_env):
     rotator_file = data_dir / "rotator_state.json"
     accounts_dir = data_dir / "accounts"
 
+    # httpx / starlette 测试客户端的来源名与 Host；正式代码不为它们开任何后门
+    monkeypatch.setattr(activity_log, "_TEST_PEER_NAMES", frozenset({"testclient"}))
+    monkeypatch.setenv("AISTUDIO_LOCAL_HOSTNAMES", "test,testserver")
     monkeypatch.setenv("AISTUDIO_CONFIG_FILE", str(config_file))
     monkeypatch.setenv("AISTUDIO_DATA_DIR", str(data_dir))
     monkeypatch.setenv("AISTUDIO_ACCOUNTS_DIR", str(accounts_dir))

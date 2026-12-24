@@ -14,17 +14,24 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import hmac
 import ipaddress
 import json
 import secrets
 import threading
+import time
+from collections import deque
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
 from aistudio_api.config import resolve_data_dir
-from aistudio_api.infrastructure.utils.activity_log import normalize_client_ip
+from aistudio_api.infrastructure.utils.activity_log import (
+    UNKNOWN_CLIENT_IP,
+    normalize_client_ip,
+)
 from aistudio_api.infrastructure.utils.common import atomic_write_json
 from aistudio_api.infrastructure.utils.logger import get_logger
 
@@ -38,6 +45,53 @@ _VALID_MODES: frozenset[str] = frozenset({"off", "whitelist", "blacklist"})
 _MAX_PENDING_ENTRIES = 100
 _MAX_RULES_PER_LIST = 500
 _PBKDF2_ITERATIONS = 200_000
+_VERIFY_CACHE_KEY = secrets.token_bytes(32)
+MIN_PASSWORD_LENGTH = 8
+_COMMON_PASSWORDS: frozenset[str] = frozenset(
+    {
+        "12345678",
+        "123456789",
+        "1234567890",
+        "0123456789",
+        "87654321",
+        "11223344",
+        "123123123",
+        "password",
+        "password1",
+        "password123",
+        "qwertyuiop",
+        "qwerty123",
+        "qwer1234",
+        "1qaz2wsx",
+        "asdfghjkl",
+        "abc12345",
+        "abcd1234",
+        "a1234567",
+        "a12345678",
+        "admin123",
+        "admin888",
+        "admin1234",
+        "admin123456",
+        "aistudio",
+        "aistudio123",
+        "iloveyou",
+        "woaini1314",
+    }
+)
+
+
+def validate_new_password(password: str) -> None:
+    """校验新设置的后台密码强度（只约束新密码，不影响已在使用的旧密码）。"""
+    if len(password) > 128:
+        raise ValueError("后台登录密码长度不能超过 128 个字符")
+    if len(password) < MIN_PASSWORD_LENGTH:
+        raise ValueError(f"后台登录密码至少需要 {MIN_PASSWORD_LENGTH} 位")
+    if password.lower() in _COMMON_PASSWORDS or len(set(password)) <= 2:
+        raise ValueError("这个密码太常见，很容易被猜中，请换一个")
+    try:
+        password.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError("密码包含无法识别的字符，请重新输入") from exc
 
 
 def _compare_secret_str(candidate: str, expected: str) -> bool:
@@ -72,6 +126,13 @@ def _hash_password_pbkdf2(password: str, salt_hex: str, iterations: int = _PBKDF
         max(10_000, int(iterations)),
     )
     return dk.hex()
+
+
+def _to_int(value: Any, default: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
 
 
 def _utc_now_str() -> str:
@@ -147,6 +208,9 @@ class AdminAccessStore:
         self._loaded_path: str | None = None
         self._loaded_mtime: float = -1.0
         self._state: dict[str, Any] = self._default_state()
+        self._disk_broken = False
+        self._corrupted: str | None = None
+        self._verify_cache: dict[bytes, bool] = {}
 
     @staticmethod
     def _default_state() -> dict[str, Any]:
@@ -226,7 +290,7 @@ class AdminAccessStore:
                         "user_agent": str(entry.get("user_agent") or "").strip()[:200],
                         "first_seen_at": str(entry.get("first_seen_at") or "").strip(),
                         "last_seen_at": str(entry.get("last_seen_at") or "").strip(),
-                        "attempts": max(1, int(entry.get("attempts") or 1)),
+                        "attempts": max(1, _to_int(entry.get("attempts"), 1)),
                         "last_path": str(entry.get("last_path") or "").strip()[:120],
                     }
                 )
@@ -263,22 +327,54 @@ class AdminAccessStore:
             mtime = -1.0
         if self._loaded_path == path_key and self._loaded_mtime == mtime:
             return
+        same_path = self._loaded_path == path_key
         self._loaded_path = path_key
         self._loaded_mtime = mtime
         if not path.is_file():
             self._state = self._default_state()
+            self._disk_broken = False
+            self._corrupted = None
             return
         try:
-            parsed = json.loads(path.read_text(encoding="utf-8"))
-            self._state = self._sanitize_state(parsed)
+            # utf-8-sig：兼容用记事本手改后带 BOM 的文件
+            parsed = json.loads(path.read_text(encoding="utf-8-sig"))
+            if not isinstance(parsed, dict):
+                raise ValueError("顶层必须是对象")
+            state = self._sanitize_state(parsed)
+            if parsed.get("web_password") and state["web_password"] is None:
+                raise ValueError("web_password 字段不完整")
+            self._state = state
+            self._disk_broken = False
+            self._corrupted = None
         except Exception as exc:
-            logger.warning("读取 admin_access.json 失败，已使用默认安全配置: %s", exc)
+            # 文件损坏时绝不能退回“没有密码、没有名单”的默认状态，否则等于把后台敞开
+            self._disk_broken = True
+            if same_path and self._corrupted is None:
+                logger.error("admin_access.json 已损坏，继续使用内存中的上一份有效配置: %s", exc)
+                return
+            logger.error("admin_access.json 已损坏且没有可用的上一份配置，后台已锁定: %s", exc)
             self._state = self._default_state()
+            self._corrupted = str(exc)
+
+    def is_corrupted(self) -> bool:
+        """配置文件损坏且无法恢复：此时不知道是否设过密码，必须按“已设密码”处理。"""
+        with self._lock:
+            self._ensure_loaded_locked()
+            return self._corrupted is not None
 
     def _save_locked(self) -> None:
         path = self._file_path()
         path.parent.mkdir(parents=True, exist_ok=True)
+        if self._disk_broken and path.is_file():
+            backup = path.with_name(f"{path.name}.broken-{int(time.time())}")
+            with contextlib.suppress(OSError):
+                path.replace(backup)
+                logger.warning("已把损坏的 admin_access.json 备份为 %s", backup.name)
         atomic_write_json(path, self._state)
+        with contextlib.suppress(OSError):
+            path.chmod(0o600)
+        self._disk_broken = False
+        self._corrupted = None
         self._loaded_path = str(path.resolve())
         try:
             self._loaded_mtime = path.stat().st_mtime
@@ -315,18 +411,35 @@ class AdminAccessStore:
             expected_hex = str(pwd.get("hash") or "")
             salt_hex = str(pwd.get("salt") or "")
             iterations = int(pwd.get("iterations") or _PBKDF2_ITERATIONS)
-        if not expected_hex or not salt_hex:
-            return False
+            if not expected_hex or not salt_hex:
+                return False
+            # 控制台每隔几秒轮询多个接口，逐次跑 20 万轮 PBKDF2 会白白占满 CPU，因此按“密码 + 当前哈希”缓存结果；
+            # 键用进程内随机密钥做 HMAC，不在内存里留明文；换密码后哈希变化，旧缓存自动失效
+            fingerprint = hmac.new(
+                _VERIFY_CACHE_KEY,
+                f"{salt_hex}|{expected_hex}|{token}".encode("utf-8", "surrogatepass"),
+                "sha256",
+            ).digest()
+            cached = self._verify_cache.get(fingerprint)
+        if cached is not None:
+            return cached
         try:
             salt_bytes = bytes.fromhex(salt_hex)
             expected_bytes = bytes.fromhex(expected_hex)
         except ValueError:
             return False
-        for cand in _candidate_password_bytes(token):
-            dk = hashlib.pbkdf2_hmac("sha256", cand, salt_bytes, max(10_000, iterations))
-            if secrets.compare_digest(dk, expected_bytes):
-                return True
-        return False
+        ok = any(
+            secrets.compare_digest(
+                hashlib.pbkdf2_hmac("sha256", cand, salt_bytes, max(10_000, iterations)),
+                expected_bytes,
+            )
+            for cand in _candidate_password_bytes(token)
+        )
+        with self._lock:
+            while len(self._verify_cache) >= 256:
+                self._verify_cache.pop(next(iter(self._verify_cache)))
+            self._verify_cache[fingerprint] = ok
+        return ok
 
     def get_password_status(self) -> dict[str, Any]:
         from aistudio_api.config import settings
@@ -373,8 +486,8 @@ class AdminAccessStore:
                 "当前登录密码由环境变量 AISTUDIO_WEB_PASSWORD 托管，如需在网页端修改请先取消该环境变量"
             )
         clean_new = str(new_password or "").strip()
-        if len(clean_new) > 128:
-            raise ValueError("后台登录密码长度不能超过 128 个字符")
+        if clean_new:
+            validate_new_password(clean_new)
         norm_op = normalize_client_ip(operator_ip) or ""
 
         with self._lock:
@@ -398,6 +511,9 @@ class AdminAccessStore:
                 }
                 self._save_locked()
                 logger.info("已更新网页端自定义后台登录密码, operator_ip=%s", norm_op or "-")
+            # 密码已由管理员改过，自动生成的初始密码文件不再有用
+            with contextlib.suppress(OSError):
+                (resolve_data_dir() / INITIAL_PASSWORD_FILENAME).unlink(missing_ok=True)
             return self.get_password_status()
 
     def evaluate(self, raw_ip: str | None) -> dict[str, Any]:
@@ -471,17 +587,21 @@ class AdminAccessStore:
                     "is_pending": False,
                 }
 
+            identified = bool(client_ip) and client_ip != UNKNOWN_CLIENT_IP
             return {
                 "allowed": False,
                 "mode": mode,
                 "code": "admin_ip_not_whitelisted",
                 "reason": "not_whitelisted",
                 "message": (
-                    f"后台已开启白名单保护，当前 IP ({client_ip or 'unknown'}) 尚未获得管理员同意，"
+                    f"后台已开启白名单保护，当前 IP ({client_ip}) 尚未获得管理员同意，"
                     "可提交访问申请等待管理员放行"
+                    if identified
+                    else "后台已开启白名单保护，但反向代理没有传来访客的真实 IP（X-Forwarded-For），"
+                    "无法判断是否在白名单中。请在服务器本机用 http://127.0.0.1 打开后台，或修正反向代理配置。"
                 ),
                 "client_ip": client_ip,
-                "can_request_approval": True,
+                "can_request_approval": identified,
                 "is_pending": is_pending,
             }
 
@@ -495,7 +615,8 @@ class AdminAccessStore:
     ) -> dict[str, Any] | None:
         """将未授权访问的陌生 IP 记录或更新至待审批列表（黑名单/已白名单/本机不入队）。"""
         client_ip = normalize_client_ip(raw_ip)
-        if not client_ip:
+        # 来源不明的请求无法按 IP 放行，记进待审批列表也没有意义
+        if not client_ip or client_ip == UNKNOWN_CLIENT_IP:
             return None
         clean_note = str(note or "").strip()[:120]
         clean_ua = str(user_agent or "").strip()[:200]
@@ -571,6 +692,13 @@ class AdminAccessStore:
         norm_op = normalize_client_ip(operator_ip)
         with self._lock:
             self._ensure_loaded_locked()
+            target_mode = self._state["mode"] if mode is None else str(mode).strip().lower()
+            if target_mode == "whitelist" and norm_op == UNKNOWN_CLIENT_IP:
+                # 反代没有传来源 IP 时所有人看起来都一样：既认不出管理员自己，也认不出别人
+                raise ValueError(
+                    "无法识别您的来源 IP（反向代理没有传 X-Forwarded-For），"
+                    "现在开启白名单会把您自己锁在外面。请先按文档配置反向代理，再开启白名单。"
+                )
             if mode is not None:
                 m = str(mode).strip().lower()
                 if m not in _VALID_MODES:
@@ -783,64 +911,121 @@ class AdminAccessStore:
             )
 
 
-def is_localhost_ip(ip: str | None) -> bool:
-    return _is_localhost_ip(ip)
-
-
 class AuthRateLimiter:
-    """基于真实客户端 IP 的认证防爆破与申请接口限速器。"""
+    """后台密码防爆破与申请接口限速器。
+
+    只统计“不同的错误密码”：同一个错误密码反复出现（浏览器扩展、旧标签页、旧脚本拿着过期密码轮询）只算一次，
+    没带密码的请求不算，因此不会把密码正确的管理员一起锁在外面；真正的猜密码每次都不同，照样会被锁。
+    """
+
+    _WINDOW_SECONDS = 600.0
+    _MAX_DISTINCT = 10
+    # 攻击者可以不断更换来源 IP，因此再加一道全局上限；最近登录成功过的来源不受影响
+    _GLOBAL_MAX_DISTINCT = 300
+    _TRUSTED_SOURCE_SECONDS = 86400.0
+    _LOCK_STEPS = (60, 120, 300, 900)
+    _MAX_SOURCES = 5000
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._failures: dict[str, list[float]] = {}
+        self._digest_key = secrets.token_bytes(32)
+        self._failures: dict[str, dict[bytes, float]] = {}
         self._locked_until: dict[str, float] = {}
         self._lock_strikes: dict[str, int] = {}
+        self._recent_success: dict[str, float] = {}
+        self._global_failures: deque[float] = deque()
         self._req_access_hits: dict[str, list[float]] = {}
 
-    def check_auth_allowed(self, ip: str | None) -> tuple[bool, int]:
-        import time
+    @staticmethod
+    def _source_key(ip: str | None) -> str:
+        key = normalize_client_ip(ip) or UNKNOWN_CLIENT_IP
+        try:
+            addr = ipaddress.ip_address(key)
+        except ValueError:
+            return key
+        # 一条宽带就能拿到整个 IPv6 /64，逐个地址计数等于不设防
+        if addr.version == 6:
+            return str(ipaddress.ip_network(f"{addr}/64", strict=False))
+        return key
 
-        key = normalize_client_ip(ip) or "unknown"
+    def _trim_locked(self, now: float) -> None:
+        while self._global_failures and now - self._global_failures[0] > self._WINDOW_SECONDS:
+            self._global_failures.popleft()
+        if len(self._failures) <= self._MAX_SOURCES:
+            return
+        # 表满时只淘汰最旧的未锁定来源，不能顺手把正在锁定的攻击者放出来
+        for key in list(self._failures):
+            if self._locked_until.get(key, 0.0) <= now:
+                self._failures.pop(key, None)
+                self._locked_until.pop(key, None)
+                self._lock_strikes.pop(key, None)
+            if len(self._failures) <= self._MAX_SOURCES // 2:
+                break
+
+    def check_auth_allowed(self, ip: str | None) -> tuple[bool, int]:
+        key = self._source_key(ip)
         now = time.monotonic()
         with self._lock:
             until = self._locked_until.get(key, 0.0)
             if until > now:
                 return False, max(1, int(until - now))
+            self._trim_locked(now)
+            if (
+                len(self._global_failures) >= self._GLOBAL_MAX_DISTINCT
+                and not _is_localhost_ip(key)
+                and now - self._recent_success.get(key, float("-inf"))
+                > self._TRUSTED_SOURCE_SECONDS
+            ):
+                return False, 60
             return True, 0
 
-    def record_auth_failure(self, ip: str | None) -> tuple[bool, int]:
-        import time
-
-        key = normalize_client_ip(ip) or "unknown"
+    def record_auth_failure(self, ip: str | None, token: str | None) -> tuple[bool, int]:
+        """登记一次密码错误，返回 (是否因此锁定, 锁定秒数)。没带密码不算猜密码。"""
+        if not token:
+            return False, 0
+        key = self._source_key(ip)
+        digest = hmac.new(
+            self._digest_key, token.encode("utf-8", "surrogatepass"), "sha256"
+        ).digest()[:16]
         now = time.monotonic()
         with self._lock:
-            if len(self._failures) > 2000:
-                self._failures.clear()
-                self._locked_until.clear()
-                self._lock_strikes.clear()
-            window = [t for t in self._failures.get(key, []) if now - t < 60.0]
-            window.append(now)
-            self._failures[key] = window
-            if len(window) >= 10:
-                strikes = min(5, self._lock_strikes.get(key, 0) + 1)
-                self._lock_strikes[key] = strikes
-                lock_sec = min(300, 60 * strikes)
-                self._locked_until[key] = now + lock_sec
-                self._failures[key] = []
-                return True, lock_sec
-            return False, 0
+            self._trim_locked(now)
+            seen = {
+                d: t
+                for d, t in self._failures.get(key, {}).items()
+                if now - t < self._WINDOW_SECONDS
+            }
+            is_new = digest not in seen
+            seen[digest] = now
+            self._failures[key] = seen
+            if not is_new:
+                return False, 0
+            self._global_failures.append(now)
+            if len(seen) < self._MAX_DISTINCT:
+                return False, 0
+            strikes = self._lock_strikes.get(key, 0)
+            self._lock_strikes[key] = strikes + 1
+            lock_sec = self._LOCK_STEPS[min(strikes, len(self._LOCK_STEPS) - 1)]
+            self._locked_until[key] = now + lock_sec
+            self._failures[key] = {}
+            return True, lock_sec
 
     def record_auth_success(self, ip: str | None) -> None:
-        key = normalize_client_ip(ip) or "unknown"
+        key = self._source_key(ip)
+        now = time.monotonic()
         with self._lock:
+            if len(self._recent_success) > 1000:
+                self._recent_success.clear()
+            self._recent_success[key] = now
+            # 来源不明时所有人共用一个计数，管理员登录成功不能顺带清掉攻击者的失败记录
+            if key == UNKNOWN_CLIENT_IP:
+                return
             self._failures.pop(key, None)
             self._locked_until.pop(key, None)
             self._lock_strikes.pop(key, None)
 
     def allow_request_access(self, ip: str | None) -> tuple[bool, int]:
-        import time
-
-        key = normalize_client_ip(ip) or "unknown"
+        key = self._source_key(ip)
         now = time.monotonic()
         with self._lock:
             if len(self._req_access_hits) > 2000:
@@ -870,7 +1055,63 @@ def get_web_auth_source() -> Literal["env", "ui", "none"]:
 
 
 def is_web_auth_enabled() -> bool:
-    return get_web_auth_source() != "none"
+    # 配置文件损坏时无从得知是否设过密码，按“已设密码”处理，绝不退化为免密
+    return get_web_auth_source() != "none" or admin_access_store.is_corrupted()
+
+
+def is_admin_config_locked() -> bool:
+    """admin_access.json 已损坏，且没有环境变量密码可用：后台暂时无法登录。"""
+    return get_web_auth_source() == "none" and admin_access_store.is_corrupted()
+
+
+ADMIN_CONFIG_LOCKED_MESSAGE = (
+    "后台访问配置文件 data/admin_access.json 已损坏，为安全起见后台已锁定。"
+    "请在服务器上修复或删除该文件（删除后需要重新设置密码），"
+    "或设置环境变量 AISTUDIO_WEB_PASSWORD 后重启。"
+)
+INITIAL_PASSWORD_FILENAME = "initial_admin_password.txt"
+
+
+def _is_unattended_server() -> bool:
+    """是否运行在容器或无桌面的 Linux 服务器上（这类环境没人能“从本机打开后台”去设置密码）。"""
+    import os
+    import sys
+
+    if os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv"):
+        return True
+    if not sys.platform.startswith("linux"):
+        return False
+    if "com.termux" in os.getenv("PREFIX", ""):
+        return False
+    if os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY"):
+        return False
+    try:
+        # WSL 是在自己的电脑上用，不是服务器
+        return "microsoft" not in Path("/proc/version").read_text(encoding="utf-8").lower()
+    except OSError:
+        return True
+
+
+def ensure_initial_password() -> str | None:
+    """服务器首次启动且从未设置密码时，自动生成一个随机初始密码；返回明文供启动日志显示一次。"""
+    import os
+
+    if os.getenv("AISTUDIO_AUTO_PASSWORD", "").strip().lower() in ("0", "false", "no", "off"):
+        return None
+    if is_web_auth_enabled() or not _is_unattended_server():
+        return None
+    # 管理员已经用 IP 白名单放行了自己，说明已有可用的进入方式，不强加密码
+    snapshot = admin_access_store.get_snapshot()
+    if snapshot["mode"] == "whitelist" and snapshot["whitelist"]:
+        return None
+    password = secrets.token_urlsafe(12)
+    admin_access_store.set_ui_password(new_password=password)
+    path = resolve_data_dir() / INITIAL_PASSWORD_FILENAME
+    with contextlib.suppress(OSError):
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(password + "\n")
+    return password
 
 
 def verify_web_password(token: str | None) -> bool:

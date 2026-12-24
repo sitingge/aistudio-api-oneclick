@@ -18,8 +18,9 @@
   <a href="./CHANGELOG.md">Changelog &amp; Fix History (更新与修复日志)</a>
 </p>
 
-> **Recent Updates (2026-12-24 · `v2026.12.24.3`)** · [View Full Changelog (CHANGELOG.md)](./CHANGELOG.md)
+> **Recent Updates (2026-12-24 · `v2026.12.24.4`)** · [View Full Changelog (CHANGELOG.md)](./CHANGELOG.md)
 >
+> - **Fixed Lockouts With the Correct Password + Admin Security Hardening (`v2026.12.24.4`)**: Extension polling and stale tabs no longer trigger the password lockout; external requests arriving through a same-host reverse proxy or tunnel are no longer treated as local; servers and Docker generate a random initial password on first start; a corrupted access file locks the console instead of removing the password; release archives and build dependencies are verified against official SHA-256 digests. Also fixes blank Gemini non-streaming failures, HTTP 500 on truncated emoji, and garbled console colors. **After setting an admin password, enter the same password in the browser extension popup.**
 > - **VPS Network Security Hardening + Custom Listen Port/Host + Web Admin Password + 38 Stability Fixes (`v2026.12.24.3`)**: Enforces fail-closed protection for remote IPs when no admin password (403) or API key (401) is set while keeping `127.0.0.1` zero-config; eliminates `CF-Connecting-IP`/`X-Forwarded-For` IP spoofing bypasses; disables public `/docs` & `/openapi.json` by default; adds CSRF origin checks, strict official extension CORS, brute-force 429 lockout, `dump_dir` sandboxing & secret redaction, browser-launch injection guards, and `import-bundle` path boundaries; adds UI/config/CLI/script-wide custom listen port & host configuration with one-click restart; adds optional PBKDF2-SHA256 Web Admin Password in UI; and delivers 38 fixes across config integrity, key limits, multimodal/tool protocols, account keepalive, logs, frontend modals, and Windows scripts.
 > - **Admin Console IP Whitelist/Blacklist & Approval Queue (`v2026.12.24.2`)**: Adds dedicated admin access control (`off` / `whitelist` / `blacklist`, exact IPs & CIDR subnets, blacklist always overrides whitelist, localhost anti-lockout enabled by default). Restricts only admin login and API key management without affecting `/v1/*` or `/v1beta/*` chat calls for valid API keys; unauthorized IPs in whitelist mode are queued for approval and can submit a note from `/login` for one-click approve/blacklist in Settings.
 > - **API Key Creator IP Tracking & Display (`v2026.12.24.1`)**: Automatically captures and persists `created_by_ip` on single and batch API key creation, resolving local loopback (`127.0.0.1`), LAN IPs, and tunnel/reverse-proxy client IPs (`CF-Connecting-IP`, `True-Client-IP`, `X-Forwarded-For`, `X-Real-IP`, `Forwarded`), and displays the origin badge + IP in the Web Console API Keys table.
@@ -173,6 +174,9 @@ docker compose up -d
 
 Open **`http://localhost:8080`**; runtime data persists in `data/`.
 
+- **Initial password**: If `AISTUDIO_WEB_PASSWORD` is not set, a random password is generated on first start. Read it with `docker logs aistudio-api` or in `data/initial_admin_password.txt`, then change it after signing in.
+- **External access**: The port is bound to the host's `127.0.0.1` by default. Use Nginx / Caddy / Cloudflare Tunnel in front, or set `AISTUDIO_BIND_IP=0.0.0.0` in `.env` after configuring a password and API keys.
+
 ---
 
 ## Account Credentials (Cookies) & Multi-Browser Pooling
@@ -200,7 +204,7 @@ CORS is enabled for public API paths (`/v1/*`, `/v1beta/*`, `/health`) while adm
 | **Google GenAI SDK / Gemini Clients** | **Google Gemini** | `http://<host>:8080`<br/>or `https://your-domain` | `x-goog-api-key` or `?key=` |
 
 > [!WARNING]
-> **Security Notice Before Exposing Publicly**: By default, `api_keys: []` in [config.yaml](config.yaml) and `AISTUDIO_WEB_PASSWORD` is unset. Always configure API keys and `AISTUDIO_WEB_PASSWORD` before opening firewall/router ports or attaching a public domain. See [docs/NETWORK_ACCESS_GUIDE.md](docs/NETWORK_ACCESS_GUIDE.md) or **Settings -> API Keys & Client Access** in the Web UI.
+> **Security Notice Before Exposing Publicly**: Without a password and API keys, only the local machine can use the gateway and external requests are rejected. Always configure API keys and `AISTUDIO_WEB_PASSWORD` before opening firewall/router ports or attaching a public domain. See [docs/NETWORK_ACCESS_GUIDE.md](docs/NETWORK_ACCESS_GUIDE.md) or **Settings -> API Keys & Client Access** in the Web UI.
 
 ---
 
@@ -212,6 +216,9 @@ Settings in [config.yaml](config.yaml) can be edited and hot-reloaded in the Web
 |---|---|---|---|
 | `AISTUDIO_PORT` | int | `8080` | HTTP listening port (bound to `0.0.0.0`) |
 | `AISTUDIO_WEB_PASSWORD` | string | `""` | Web console password (`AISTUDIO_ADMIN_PASSWORD` alias); also set in the extension popup when enabled |
+| `AISTUDIO_AUTO_PASSWORD` | bool | `1` | Generate an initial password on first start on servers / Docker when none is set; `0` disables it |
+| `AISTUDIO_TRUSTED_PROXIES` | string | `127.0.0.1,::1` | Reverse proxies whose forwarded client IP is trusted (comma-separated IPs or CIDRs) |
+| `AISTUDIO_TRUST_CF_HEADERS` | bool | `0` | Set to `1` only if the origin is reachable solely through Cloudflare; uses `CF-Connecting-IP` as the client IP |
 | `AISTUDIO_PROXY` | string | `""` | Outbound proxy (`http://`, `https://`, `socks5://`) |
 | `AISTUDIO_DATA_DIR` | string | `data/` | Persistent state directory (`accounts/`, `browser_instances.json`, `launcher_prefs.json`, `gateway.log`, `errors.jsonl`) |
 | `AISTUDIO_CONFIG_FILE` | string | `config.yaml` | Main configuration file path |

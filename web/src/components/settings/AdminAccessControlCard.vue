@@ -48,6 +48,9 @@ const modeOptions: { value: AdminAccessMode; label: string; desc: string }[] = [
   { value: 'blacklist', label: '仅拦截黑名单', desc: '放行普通 IP，仅拦截黑名单中的 IP / 网段' },
 ]
 
+// 与后端 admin_access.MIN_PASSWORD_LENGTH 保持一致
+const MIN_PASSWORD_LENGTH = 8
+
 const pendingCount = computed(() => snapshot.value?.pending.length ?? 0)
 const pwdStatus = computed(() => snapshot.value?.password_status ?? {
   auth_enabled: authStore.authEnabled,
@@ -60,6 +63,10 @@ async function handleSavePassword() {
   const confirmPwd = confirmPwdInput.value.trim()
   if (!nextPwd) {
     toast.error('请输入新的后台登录密码')
+    return
+  }
+  if (nextPwd.length < MIN_PASSWORD_LENGTH) {
+    toast.error(`后台登录密码至少需要 ${MIN_PASSWORD_LENGTH} 位`)
     return
   }
   if (nextPwd !== confirmPwd) {
@@ -83,7 +90,7 @@ async function handleSavePassword() {
     currentPwdInput.value = ''
     newPwdInput.value = ''
     confirmPwdInput.value = ''
-    toast.success('Web 后台登录密码已生效，当前浏览器已自动保持登录状态')
+    toast.success('Web 后台登录密码已生效。请同步修改浏览器扩展弹窗里的「管理密码」，否则扩展会断开')
   } catch (err: unknown) {
     toast.error(err instanceof Error ? err.message : '保存后台密码失败')
   } finally {
@@ -118,6 +125,15 @@ async function handleClearPassword() {
   } finally {
     clearingPwd.value = false
   }
+}
+
+/** 后端以 UTC 保存时间（YYYY-MM-DD HH:mm:ss），按浏览器所在时区显示 */
+function utcToLocal(value?: string | null): string {
+  const raw = (value || '').trim()
+  const parsed = new Date(`${raw.replace(' ', 'T')}Z`)
+  return raw && !Number.isNaN(parsed.getTime())
+    ? parsed.toLocaleString('zh-CN', { hour12: false })
+    : raw
 }
 
 function ipOriginBadge(ip?: string | null): { label: string; cls: string } {
@@ -330,7 +346,7 @@ onMounted(() => {
             v-if="pwdStatus.source === 'ui' && pwdStatus.updated_at"
             class="text-[11px] text-slate-400"
           >
-            更新于 {{ pwdStatus.updated_at }}
+            更新于 {{ utcToLocal(pwdStatus.updated_at) }}
           </span>
         </div>
 
@@ -343,7 +359,10 @@ onMounted(() => {
 
         <template v-else>
           <p class="text-[11px] text-slate-500 dark:text-slate-400">
-            不设密码则直接进入后台；设置后访问管理后台必须输入密码，且可随时修改或清除恢复免密（支持中英文与符号，密码仅以加盐哈希保存在本机 <code class="font-mono">data/admin_access.json</code>）。
+            不设密码时只有本机能直接进入后台，其他设备一律拦截；设置后访问管理后台必须输入密码（至少 {{ MIN_PASSWORD_LENGTH }} 位，支持中英文与符号，仅以加盐哈希保存在本机 <code class="font-mono">data/admin_access.json</code>）。清除密码只能在运行服务的电脑上操作。
+          </p>
+          <p class="text-[11px] text-amber-700 dark:text-amber-300">
+            设置或修改密码后，请在浏览器扩展「AI Studio PG · Cookie 同步」弹窗的「管理密码」里填写同一密码，否则扩展无法继续同步。
           </p>
           <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
             <input
@@ -358,7 +377,7 @@ onMounted(() => {
               v-model="newPwdInput"
               type="password"
               autocomplete="new-password"
-              :placeholder="pwdStatus.source === 'ui' ? '输入新密码' : '输入要设置的后台登录密码'"
+              :placeholder="pwdStatus.source === 'ui' ? '输入新密码（至少 8 位）' : '输入后台登录密码（至少 8 位）'"
               class="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs outline-none focus:border-brand-500"
             >
             <input
@@ -497,7 +516,7 @@ onMounted(() => {
                   {{ ipOriginBadge(item.ip).label }}
                 </span>
                 <span class="text-[10px] text-slate-400 font-mono">
-                  尝试 {{ item.attempts }} 次 · 最近 {{ item.last_seen_at }}
+                  尝试 {{ item.attempts }} 次 · 最近 {{ utcToLocal(item.last_seen_at) }}
                 </span>
               </div>
               <div v-if="item.note" class="text-[11px] text-slate-700 dark:text-slate-300">
@@ -552,24 +571,25 @@ onMounted(() => {
             </div>
           </div>
 
-          <div class="flex flex-col sm:flex-row gap-1.5">
+          <div class="flex flex-col sm:flex-row sm:flex-wrap gap-1.5">
             <input
               v-model="newWhitelistIp"
               type="text"
               placeholder="IP 或网段，如 192.168.1.0/24"
-              class="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono text-xs text-slate-900 dark:text-slate-100 outline-none focus:border-emerald-500"
+              class="min-w-0 sm:flex-[1_1_11rem] px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono text-xs text-slate-900 dark:text-slate-100 outline-none focus:border-emerald-500"
               @keyup.enter="handleAddRule('whitelist')"
             >
             <input
               v-model="newWhitelistNote"
               type="text"
               placeholder="备注（如：我的手机）"
-              class="sm:w-36 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100 outline-none focus:border-emerald-500"
+              class="min-w-0 sm:flex-[1_1_7rem] px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100 outline-none focus:border-emerald-500"
               @keyup.enter="handleAddRule('whitelist')"
             >
             <Button
               variant="primary"
               size="sm"
+              class="shrink-0 whitespace-nowrap justify-center"
               :loading="addingWhitelist"
               @click="handleAddRule('whitelist')"
             >
@@ -602,7 +622,7 @@ onMounted(() => {
                 </div>
                 <div class="text-[10px] text-slate-400 truncate mt-0.5">
                   {{ rule.note || '无备注' }}
-                  <template v-if="rule.added_at"> · {{ rule.added_at }}</template>
+                  <template v-if="rule.added_at"> · {{ utcToLocal(rule.added_at) }}</template>
                 </div>
               </div>
               <button
@@ -629,25 +649,25 @@ onMounted(() => {
             </div>
           </div>
 
-          <div class="flex flex-col sm:flex-row gap-1.5">
+          <div class="flex flex-col sm:flex-row sm:flex-wrap gap-1.5">
             <input
               v-model="newBlacklistIp"
               type="text"
               placeholder="IP 或网段，如 203.0.113.9"
-              class="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono text-xs text-slate-900 dark:text-slate-100 outline-none focus:border-rose-500"
+              class="min-w-0 sm:flex-[1_1_11rem] px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono text-xs text-slate-900 dark:text-slate-100 outline-none focus:border-rose-500"
               @keyup.enter="handleAddRule('blacklist')"
             >
             <input
               v-model="newBlacklistNote"
               type="text"
               placeholder="拉黑原因（可选）"
-              class="sm:w-36 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100 outline-none focus:border-rose-500"
+              class="min-w-0 sm:flex-[1_1_7rem] px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100 outline-none focus:border-rose-500"
               @keyup.enter="handleAddRule('blacklist')"
             >
             <button
               type="button"
               :disabled="addingBlacklist"
-              class="inline-flex items-center justify-center gap-1 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+              class="shrink-0 whitespace-nowrap inline-flex items-center justify-center gap-1 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
               @click="handleAddRule('blacklist')"
             >
               <Plus class="w-3.5 h-3.5" />
@@ -679,7 +699,7 @@ onMounted(() => {
                 </div>
                 <div class="text-[10px] text-slate-400 truncate mt-0.5">
                   {{ rule.note || '无备注' }}
-                  <template v-if="rule.added_at"> · {{ rule.added_at }}</template>
+                  <template v-if="rule.added_at"> · {{ utcToLocal(rule.added_at) }}</template>
                 </div>
               </div>
               <button

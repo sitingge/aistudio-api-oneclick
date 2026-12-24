@@ -59,7 +59,8 @@ export const useAuthStore = defineStore('auth', () => {
           token.value = ''
           return false
         }
-        if (err instanceof ApiError && err.status === 403) {
+        // 429 = 密码连续输错被临时锁定，同样回到登录页，由登录页显示剩余等待时间
+        if (err instanceof ApiError && (err.status === 403 || err.status === 429)) {
           return false
         }
         networkUnavailable.value = true
@@ -88,7 +89,7 @@ export const useAuthStore = defineStore('auth', () => {
       if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
         return false
       }
-      // 网络断开或 5xx 重启异常向上抛出，让登录页给出准确的网络异常提示而非误报密码错误
+      // 网络断开、5xx 重启、429 锁定向上抛出，让登录页给出准确提示而非误报密码错误
       throw err
     }
   }

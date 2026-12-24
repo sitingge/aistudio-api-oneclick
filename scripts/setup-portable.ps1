@@ -157,10 +157,10 @@ function Try-CreateVenvWithUv {
     Ensure-SystemProxyEnv
     if (-not (Get-Command "uv" -ErrorAction SilentlyContinue)) {
         Write-Host "[setup] 正在自动安装轻量工具 uv 以下载独立 Python 3.12（不影响系统 Python）..." -ForegroundColor Yellow
+        # 安装脚本会直接执行，只允许官方地址，不使用第三方镜像
         foreach ($installerUrl in @(
             "https://astral.sh/uv/install.ps1",
-            "https://ghfast.top/https://github.com/astral-sh/uv/releases/latest/download/uv-installer.ps1",
-            "https://ghproxy.net/https://github.com/astral-sh/uv/releases/latest/download/uv-installer.ps1"
+            "https://github.com/astral-sh/uv/releases/latest/download/uv-installer.ps1"
         )) {
             try {
                 $scriptBody = Invoke-RestMethod -Uri $installerUrl -TimeoutSec 25

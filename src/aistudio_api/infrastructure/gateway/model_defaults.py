@@ -203,10 +203,38 @@ def _coerce_image_output_mode(value: object) -> AistudioImageOutputMode | list[i
     raise ValueError(f"Unsupported image_output_mode: {value!r}")
 
 
+# 配置里按 Gemini / OpenAI 习惯写的参数名，统一到内部名称（否则写了不生效也没有提示）
+_GENERATION_DEFAULT_ALIASES = {
+    "max_output_tokens": "max_tokens",
+    "maxOutputTokens": "max_tokens",
+    "topP": "top_p",
+    "topK": "top_k",
+    "stopSequences": "stop_sequences",
+    "presencePenalty": "presence_penalty",
+    "frequencyPenalty": "frequency_penalty",
+    "responseMimeType": "response_mime_type",
+    "thinkingConfig": "thinking_config",
+    "mediaResolution": "media_resolution",
+}
+
+# 上游 generationConfig 数组的最大下标约为 45，留足余量；负数或过大的下标会让每次调用都报错
+_MAX_GENERATION_CONFIG_INDEX = 199
+
+
+def _coerce_clear_index(value: object) -> int:
+    index = -1 if isinstance(value, bool) else int(str(value))
+    if not 0 <= index <= _MAX_GENERATION_CONFIG_INDEX:
+        raise ValueError(
+            f"clear_generation_config_indexes 只能是 0~{_MAX_GENERATION_CONFIG_INDEX} 的整数: {value}"
+        )
+    return index
+
+
 def _coerce_generation_defaults(raw: dict[str, object] | None) -> dict[str, object]:
     raw = raw or {}
     coerced: dict[str, object] = {}
-    for key, value in raw.items():
+    for raw_key, value in raw.items():
+        key = _GENERATION_DEFAULT_ALIASES.get(raw_key, raw_key)
         if key == "thinking_config" and isinstance(value, dict):
             raw_level = value.get(
                 "level", value.get("thinkingLevel", value.get("thinking_level"))
@@ -303,7 +331,7 @@ def _defaults_from_mapping(raw: dict[str, object] | None) -> ModelDefaults:
         is_image_model=bool(raw_dict.get("is_image_model", False)),
         default_tools=tuple(str(x) for x in default_tools_list),
         generation_config_defaults=_coerce_generation_defaults(gen_defaults),
-        clear_generation_config_indexes=tuple(int(str(v)) for v in clear_indexes_list),
+        clear_generation_config_indexes=tuple(_coerce_clear_index(v) for v in clear_indexes_list),
         safety_settings=_coerce_safety_settings(raw_dict.get("safety_settings")),
         disable_safety_settings=bool(raw_dict.get("disable_safety_settings", False)),
         drop_unsupported_params=bool(raw_dict.get("drop_unsupported_params", False)),
@@ -731,6 +759,15 @@ _CONFIG_LOAD_ERROR: dict[str, str] = {}
 _API_KEYS_CACHE: dict[str, tuple[float, frozenset[str], list[dict[str, Any]]]] = {}
 
 
+def describe_yaml_error(exc: Exception) -> str:
+    """描述 YAML 解析错误的位置与原因；不带原文片段，因为出错的那一行可能正好是 API Key。"""
+    mark = getattr(exc, "problem_mark", None) or getattr(exc, "context_mark", None)
+    problem = str(getattr(exc, "problem", None) or getattr(exc, "context", None) or "格式错误")
+    if mark is None:
+        return problem if isinstance(exc, yaml.YAMLError) else type(exc).__name__
+    return f"第 {mark.line + 1} 行第 {mark.column + 1} 列: {problem}"
+
+
 def is_config_corrupted(
     config_path: str | os.PathLike[str] | None = None,
 ) -> tuple[bool, str | None]:
@@ -756,7 +793,7 @@ def load_yaml_dict_for_write(
         parsed = yaml.safe_load(raw_text)
     except yaml.YAMLError as exc:
         raise ValueError(
-            f"config.yaml 存在 YAML 语法错误，已中止写入以防清空原配置，请先在 YAML 源码页修复: {exc}"
+            f"config.yaml 存在 YAML 语法错误，已中止写入以防清空原配置，请先在 YAML 源码页修复: {describe_yaml_error(exc)}"
         ) from exc
     if parsed is None:
         return {}
@@ -800,13 +837,13 @@ def _load_yaml_config(config_path: Path) -> dict[str, object]:
         logging.getLogger("aistudio.model_defaults").error(
             "读取或解析 config.yaml 失败 (%s): %s，已回退使用上一份有效配置",
             config_path,
-            exc,
+            describe_yaml_error(exc),
         )
         fallback = _LAST_GOOD_CONFIG.get(path_key)
         if fallback is not None:
             _CONFIG_LOAD_ERROR.pop(path_key, None)
             return dict(fallback)
-        _CONFIG_LOAD_ERROR[path_key] = f"YAML 语法解析失败: {exc}"
+        _CONFIG_LOAD_ERROR[path_key] = f"YAML 语法解析失败: {describe_yaml_error(exc)}"
         return _default_config()
 
     if loaded is None:
@@ -1234,6 +1271,13 @@ def get_default_config_sections() -> dict[str, object]:
     }
 
 
+def _validate_allowed_models(raw: object, label: str) -> None:
+    if raw is None or isinstance(raw, str):
+        return
+    if not isinstance(raw, list) or not all(isinstance(m, str) for m in raw):
+        raise ValueError(f"{label}.allowed_models 必须是模型名列表")
+
+
 def validate_config_sections(parsed: dict[str, object]) -> None:
     """校验关键配置段结构合法性，防止非法数值或类型写入 config.yaml。"""
 
@@ -1649,6 +1693,7 @@ def validate_config_sections(parsed: dict[str, object]) -> None:
                 for lf in ("rpm_limit", "daily_limit", "total_limit"):
                     if lf in entry and entry[lf] is not None:
                         validate_strict_non_negative_int(entry[lf], f"api_keys[{idx}].{lf}")
+                _validate_allowed_models(entry.get("allowed_models"), f"api_keys[{idx}]")
                 if "model_limits" in entry and entry["model_limits"] is not None:
                     ml = entry["model_limits"]
                     if not isinstance(ml, dict):
@@ -1673,6 +1718,7 @@ def validate_config_sections(parsed: dict[str, object]) -> None:
         for idx, tpl in enumerate(raw_tpls):
             if not isinstance(tpl, dict):
                 raise ValueError(f"api_key_templates[{idx}] 必须是字典对象")
+            _validate_allowed_models(tpl.get("allowed_models"), f"api_key_templates[{idx}]")
             for lf in ("rpm_limit", "daily_limit", "total_limit", "default_expire_value"):
                 if lf in tpl and tpl[lf] is not None:
                     validate_strict_non_negative_int(tpl[lf], f"api_key_templates[{idx}].{lf}")

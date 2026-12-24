@@ -2,6 +2,7 @@
 import { ref, onMounted } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { authApi } from '@/api/auth.ts'
+import { ApiError } from '@/api/client.ts'
 import { useAuthStore } from '@/stores/auth.ts'
 import { useThemeStore } from '@/stores/theme.ts'
 import { useToastStore } from '@/stores/toast.ts'
@@ -37,6 +38,10 @@ const requestingAccess = ref(false)
 const rechecking = ref(false)
 const requestSubmittedMsg = ref('')
 
+function lockedMessage(err: unknown): string {
+  return err instanceof ApiError && err.status === 429 ? err.detail : ''
+}
+
 async function redirectIfAllowed() {
   const redirect = (route.query.redirect as string) || '/'
   if (authStore.networkUnavailable && !authStore.initialized) return
@@ -53,8 +58,8 @@ async function redirectIfAllowed() {
       if (ok) {
         router.replace(redirect)
       }
-    } catch {
-      errorMsg.value = '后端服务暂时不可达，请确认服务已启动后重试'
+    } catch (err: unknown) {
+      errorMsg.value = lockedMessage(err) || '后端服务暂时不可达，请确认服务已启动后重试'
     } finally {
       loading.value = false
     }
@@ -128,9 +133,10 @@ async function handleLogin() {
         toast.error('密码校验失败，请检查后重试')
       }
     }
-  } catch {
-    errorMsg.value = '网络请求异常，请检查服务状态'
-    toast.error('登录异常')
+  } catch (err: unknown) {
+    const locked = lockedMessage(err)
+    errorMsg.value = locked || '网络请求异常，请检查服务状态'
+    toast.error(locked ? '密码输错次数过多，已临时锁定' : '登录异常')
   } finally {
     loading.value = false
   }
@@ -184,7 +190,9 @@ async function handleLogin() {
                   ? '当前 IP 已被管理员加入黑名单'
                   : authStore.adminAccessCode === 'remote_admin_requires_password'
                     ? '远程访问管理后台需先设置 Web 登录密码'
-                    : '当前 IP 尚未获得管理员白名单授权'
+                    : authStore.adminAccessCode === 'admin_config_corrupted'
+                      ? '后台访问控制文件已损坏，已自动锁定后台'
+                      : '当前 IP 尚未获得管理员白名单授权'
               }}
             </span>
           </div>

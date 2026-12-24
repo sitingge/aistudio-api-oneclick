@@ -41,7 +41,7 @@ const themeStore = useThemeStore()
       <div
         v-if="!authStore.authEnabled"
         class="hidden md:flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-50 border border-amber-200/70 text-[11px] font-medium text-amber-800"
-        title="服务端未设置 AISTUDIO_WEB_PASSWORD，当前处于免密公开访问模式"
+        title="尚未设置后台登录密码：现在只有本机能打开后台，远程访问会被拦截"
       >
         <ShieldAlert class="w-3.5 h-3.5 text-amber-600 shrink-0" />
         <span>免密模式</span>

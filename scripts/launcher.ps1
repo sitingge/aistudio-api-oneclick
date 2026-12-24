@@ -342,6 +342,27 @@ function Test-GatewayHealth {
     }
 }
 
+# 控制台设置了管理密码时，本机启动器也要带上密码才能查询扩展状态
+function Get-AdminAuthHeaders {
+    $adminPwd = $env:AISTUDIO_WEB_PASSWORD
+    if ([string]::IsNullOrWhiteSpace($adminPwd)) { $adminPwd = $env:AISTUDIO_ADMIN_PASSWORD }
+    if ([string]::IsNullOrWhiteSpace($adminPwd) -and (Test-Path $DotEnvPath)) {
+        foreach ($ln in (Get-Content $DotEnvPath -Encoding UTF8 -ErrorAction SilentlyContinue)) {
+            if ($ln -match '^\s*AISTUDIO_(?:WEB|ADMIN)_PASSWORD\s*=\s*(\S.*)$') {
+                $adminPwd = $Matches[1].Trim().Trim('"').Trim("'")
+                if (-not [string]::IsNullOrWhiteSpace($adminPwd)) { break }
+            }
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($adminPwd)) { return @{} }
+    $latin = [System.Text.Encoding]::GetEncoding("ISO-8859-1").GetString([System.Text.Encoding]::UTF8.GetBytes($adminPwd))
+    return @{ Authorization = "Bearer $latin" }
+}
+
+function Test-IsAuthError($ErrorRecord) {
+    try { return ([int]$ErrorRecord.Exception.Response.StatusCode) -in @(401, 403, 429) } catch { return $false }
+}
+
 function Invoke-Utf8Json {
     param(
         [string]$Uri,
@@ -355,6 +376,7 @@ function Invoke-Utf8Json {
         TimeoutSec      = $TimeoutSec
         UseBasicParsing = $true
         ErrorAction     = "Stop"
+        Headers         = (Get-AdminAuthHeaders)
     }
     if ($Method -ne "Get" -and $Body -ne "") {
         $params["ContentType"] = "application/json; charset=utf-8"
@@ -367,9 +389,11 @@ function Invoke-Utf8Json {
 }
 
 function Get-ExtensionLiveStatus {
+    $script:ExtStatusNeedsPassword = $false
     try {
         return Invoke-Utf8Json -Uri $ExtStatusUrl -Method "Get" -TimeoutSec 2
     } catch {
+        $script:ExtStatusNeedsPassword = Test-IsAuthError $_
         return $null
     }
 }
@@ -805,6 +829,10 @@ function Install-ExtensionWizard {
             Write-Tag "OK" "检测到「AI Studio PG · Cookie 同步」扩展已连接成功！" Green
             return $true
         }
+        if ($script:ExtStatusNeedsPassword) {
+            Write-Tag "提示" "控制台已设置管理密码，启动器无法读取扩展状态。请在扩展弹窗里填写同一密码，并到 Web 控制台查看连接情况。" Yellow
+            break
+        }
         if ([Console]::KeyAvailable) {
             $null = [Console]::ReadKey($true)
             Write-Tag "提示" "已跳过等待；您也可稍后在浏览器加载扩展，扩展启用后会自动连接。" Gray
@@ -819,7 +847,7 @@ function Invoke-OpenPgAndSync {
     param([string]$Browser)
     $didLaunch = $false
     try {
-        $launchRes = Invoke-RestMethod -Uri $ExtBrowsersLaunchUrl -Method Post -ContentType "application/json" -Body '{}' -TimeoutSec 10 -ErrorAction Stop
+        $launchRes = Invoke-RestMethod -Uri $ExtBrowsersLaunchUrl -Method Post -Headers (Get-AdminAuthHeaders) -ContentType "application/json" -Body '{}' -TimeoutSec 10 -ErrorAction Stop
         $launchedCount = if ($launchRes.launched) { @($launchRes.launched).Count } else { 0 }
         $skippedCount = if ($launchRes.skipped) { @($launchRes.skipped).Count } else { 0 }
         if ($launchedCount -gt 0) {
@@ -864,6 +892,8 @@ function Show-StatusSummary {
         if ($st.last_sync_result -and $st.last_sync_result.message) {
             Write-Tag "提示" "最近同步: $($st.last_sync_result.message)" Gray
         }
+    } elseif ($gwOk -and $script:ExtStatusNeedsPassword) {
+        Write-Tag "提示" "扩展桥接: 控制台已设置管理密码，请到 Web 控制台查看扩展状态" Gray
     }
 }
 

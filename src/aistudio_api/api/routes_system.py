@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 import yaml
@@ -19,8 +20,10 @@ from aistudio_api.api.response_models import (
 )
 from aistudio_api.infrastructure.gateway.model_defaults import (
     _resolve_config_path,
+    describe_yaml_error,
     invalidate_config_cache,
 )
+from aistudio_api.infrastructure.utils.activity_log import mask_api_key
 from aistudio_api.infrastructure.utils.common import atomic_write_text
 from aistudio_api.infrastructure.utils.logger import get_logger
 
@@ -315,7 +318,7 @@ async def get_system_config() -> dict[str, object]:
                 yaml_error = f"YAML 顶层必须是字典结构（当前为 {type(_parsed_check).__name__}）"
         except yaml.YAMLError as exc:
             yaml_valid = False
-            yaml_error = str(exc)
+            yaml_error = describe_yaml_error(exc)
     from aistudio_api.application.admin_access import get_web_auth_source
     from aistudio_api.infrastructure.waa.daemon import (
         get_signer_process,
@@ -400,7 +403,7 @@ async def update_config_yaml(req: ConfigYamlUpdateRequest) -> dict[str, object]:
         if parsed is not None and not isinstance(parsed, dict):
             raise HTTPException(400, detail="YAML 顶层必须为字典结构")
     except yaml.YAMLError as e:
-        raise HTTPException(400, detail=f"YAML 语法格式错误: {e}") from e
+        raise HTTPException(400, detail=f"YAML 语法格式错误: {describe_yaml_error(e)}") from e
     if isinstance(parsed, dict):
         try:
             validate_config_sections(parsed)
@@ -891,19 +894,27 @@ async def update_admin_password(
 ) -> dict[str, Any]:
     """在网页端设置、修改或清除后台登录密码（new_password 为空表示清除并恢复免密）。"""
     from aistudio_api.application.admin_access import admin_access_store
-    from aistudio_api.infrastructure.utils.activity_log import extract_client_ip
+    from aistudio_api.infrastructure.utils.activity_log import (
+        is_direct_local_request,
+        resolve_access_ip,
+    )
 
+    if not req.new_password.strip() and not is_direct_local_request(request):
+        raise HTTPException(
+            400,
+            detail="您正在远程访问后台，清除密码后会立刻把自己锁在外面。请改为修改密码，或在运行本服务的电脑上操作。",
+        )
     try:
         status = admin_access_store.set_ui_password(
             new_password=req.new_password,
             current_password=req.current_password,
-            operator_ip=extract_client_ip(request),
+            operator_ip=resolve_access_ip(request),
         )
         return {
             "ok": True,
             "password_status": status,
             "snapshot": admin_access_store.get_snapshot(
-                current_ip=extract_client_ip(request)
+                current_ip=resolve_access_ip(request)
             ),
         }
     except PermissionError as exc:
@@ -916,9 +927,9 @@ async def update_admin_password(
 async def get_admin_access(request: Request) -> dict[str, Any]:
     """读取后台访问黑白名单、模式与待审批访客列表。"""
     from aistudio_api.application.admin_access import admin_access_store
-    from aistudio_api.infrastructure.utils.activity_log import extract_client_ip
+    from aistudio_api.infrastructure.utils.activity_log import resolve_access_ip
 
-    return admin_access_store.get_snapshot(current_ip=extract_client_ip(request))
+    return admin_access_store.get_snapshot(current_ip=resolve_access_ip(request))
 
 
 @protected_router.put("/admin/access/settings")
@@ -928,13 +939,13 @@ async def update_admin_access_settings(
 ) -> dict[str, Any]:
     """切换后台 IP 访问控制模式（关闭 / 仅白名单 / 黑名单拦截）及本机防锁死保护。"""
     from aistudio_api.application.admin_access import admin_access_store
-    from aistudio_api.infrastructure.utils.activity_log import extract_client_ip
+    from aistudio_api.infrastructure.utils.activity_log import resolve_access_ip
 
     try:
         return admin_access_store.update_settings(
             mode=req.mode,
             always_allow_localhost=req.always_allow_localhost,
-            operator_ip=extract_client_ip(request),
+            operator_ip=resolve_access_ip(request),
         )
     except ValueError as exc:
         raise HTTPException(400, detail=str(exc)) from exc
@@ -947,14 +958,14 @@ async def add_admin_access_rule(
 ) -> dict[str, Any]:
     """向后台白名单或黑名单添加精确 IP 或 CIDR 网段。"""
     from aistudio_api.application.admin_access import admin_access_store
-    from aistudio_api.infrastructure.utils.activity_log import extract_client_ip
+    from aistudio_api.infrastructure.utils.activity_log import resolve_access_ip
 
     try:
         return admin_access_store.add_rule(
             list_type=req.list_type,
             ip_or_cidr=req.ip,
             note=req.note,
-            operator_ip=extract_client_ip(request),
+            operator_ip=resolve_access_ip(request),
         )
     except ValueError as exc:
         raise HTTPException(400, detail=str(exc)) from exc
@@ -968,13 +979,13 @@ async def remove_admin_access_rule(
 ) -> dict[str, Any]:
     """从后台白名单或黑名单移除指定 IP 或网段。"""
     from aistudio_api.application.admin_access import admin_access_store
-    from aistudio_api.infrastructure.utils.activity_log import extract_client_ip
+    from aistudio_api.infrastructure.utils.activity_log import resolve_access_ip
 
     try:
         return admin_access_store.remove_rule(
             list_type=req.list_type,
             ip_or_cidr=req.ip,
-            operator_ip=extract_client_ip(request),
+            operator_ip=resolve_access_ip(request),
         )
     except ValueError as exc:
         raise HTTPException(400, detail=str(exc)) from exc
@@ -987,14 +998,14 @@ async def decide_admin_access_pending(
 ) -> dict[str, Any]:
     """审批待处理访客 IP：同意进白名单 / 拒绝并拉黑 / 忽略。"""
     from aistudio_api.application.admin_access import admin_access_store
-    from aistudio_api.infrastructure.utils.activity_log import extract_client_ip
+    from aistudio_api.infrastructure.utils.activity_log import resolve_access_ip
 
     try:
         return admin_access_store.decide_pending(
             ip=req.ip,
             action=req.action,
             note=req.note,
-            operator_ip=extract_client_ip(request),
+            operator_ip=resolve_access_ip(request),
         )
     except ValueError as exc:
         raise HTTPException(400, detail=str(exc)) from exc
@@ -1493,7 +1504,7 @@ async def create_api_key(
     logger.info(
         "创建 API Key: 备注=%s, 前缀=%s, 过期=%s, 创建者IP=%s",
         name,
-        new_key[:8] + "...",
+        mask_api_key(new_key),
         expires_at_val or "永不过期",
         creator_ip or "-",
     )
@@ -1521,7 +1532,7 @@ async def reset_api_key_usage(req: ResetApiKeyUsageRequest) -> dict[str, object]
     usage = api_key_usage_store.reset_usage(key_val, model_id=req.model_id)
     logger.info(
         "重置 API Key 用量: 前缀=%s, model=%s",
-        key_val[:8] + "...",
+        mask_api_key(key_val),
         req.model_id or "全部",
     )
     return {"ok": True, "usage": usage}
@@ -1553,7 +1564,7 @@ async def delete_api_key(key_value: str) -> dict[str, bool]:
         invalidate_config_cache()
     api_key_usage_store.reset_usage(key_value)
 
-    logger.info("删除 API Key: 前缀=%s", key_value[:8] + "...")
+    logger.info("删除 API Key: 前缀=%s", mask_api_key(key_value))
     return {"ok": True}
 
 
@@ -1655,7 +1666,7 @@ async def update_api_key_name(
         invalidate_config_cache()
     logger.info(
         "更新 API Key 配置: 前缀=%s, 备注=%s, enabled=%s, allowed_models=%d, rpm=%d, daily=%d, total=%d, model_limits=%d, expires_at=%s",
-        key_value[:8] + "...",
+        mask_api_key(key_value),
         updated_record["name"],
         updated_record["enabled"],
         len(updated_record["allowed_models"]),
@@ -3938,7 +3949,8 @@ def _schedule_gateway_restart(
         await asyncio.sleep(6.0)
         os._exit(0)
 
-    asyncio.create_task(_do_restart())
+    # 事件循环只弱引用任务，必须自己留住引用，否则重启可能执行到一半被回收
+    _BACKGROUND_TASKS.add(asyncio.create_task(_do_restart()))
     return True
 
 

@@ -24,6 +24,9 @@ services:
       - AISTUDIO_HOST=${AISTUDIO_HOST:-0.0.0.0}
       - AISTUDIO_PORT=${AISTUDIO_PORT:-8080}
       - AISTUDIO_TRUSTED_PROXIES=${AISTUDIO_TRUSTED_PROXIES:-127.0.0.1,::1}
+      - AISTUDIO_TRUST_CF_HEADERS=${AISTUDIO_TRUST_CF_HEADERS:-0}
+      # 首次启动且未设置密码时自动生成初始密码（见 docker logs 或 data/initial_admin_password.txt）；设为 0 关闭
+      - AISTUDIO_AUTO_PASSWORD=${AISTUDIO_AUTO_PASSWORD:-1}
       - AISTUDIO_DATA_DIR=/app/data
       - AISTUDIO_ACCOUNTS_DIR=/app/data/accounts
       - AISTUDIO_STATS_FILE=/app/data/stats.json

@@ -53,6 +53,13 @@ export function encodeHeaderToken(token: string): string {
   return out
 }
 
+const ADMIN_BLOCKED_CODES = new Set([
+  'admin_ip_not_whitelisted',
+  'admin_ip_blacklisted',
+  'remote_admin_requires_password',
+  'admin_config_corrupted',
+])
+
 export async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
   const headers = new Headers(options.headers || {})
   const token = getToken()
@@ -68,6 +75,8 @@ export async function request<T>(url: string, options: RequestInit = {}): Promis
   if (!headers.has('Accept')) {
     headers.set('Accept', 'application/json')
   }
+
+  const sentAuthorization = headers.get('Authorization') || ''
 
   const response = await fetch(url, {
     ...options,
@@ -98,7 +107,13 @@ export async function request<T>(url: string, options: RequestInit = {}): Promis
       // ignore json parse error
     }
 
-    if (response.status === 401) {
+    // 请求发出后用户可能已经（在本页或其他标签页）用新密码登录：
+    // 旧密码的迟到 401 不能清掉刚保存的新密码，否则会反复被踢回登录页
+    const savedToken = getToken()
+    const tokenReplaced =
+      savedToken !== '' && sentAuthorization !== `Bearer ${encodeHeaderToken(savedToken)}`
+
+    if (response.status === 401 && !tokenReplaced) {
       clearToken()
       if (onUnauthorizedHandler) {
         onUnauthorizedHandler()
@@ -107,10 +122,8 @@ export async function request<T>(url: string, options: RequestInit = {}): Promis
         window.location.href = `/login?redirect=${redirect}`
       }
     } else if (
-      response.status === 403 &&
-      (errorCode === 'admin_ip_not_whitelisted' ||
-        errorCode === 'admin_ip_blacklisted' ||
-        errorCode === 'remote_admin_requires_password')
+      (response.status === 403 || response.status === 503) &&
+      ADMIN_BLOCKED_CODES.has(errorCode)
     ) {
       if (typeof window !== 'undefined' && !window.location.pathname.startsWith('/login')) {
         const redirect = encodeURIComponent(window.location.pathname + window.location.search)

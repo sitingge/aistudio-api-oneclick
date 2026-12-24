@@ -7,7 +7,7 @@ import json
 import re
 import time
 from collections.abc import AsyncGenerator
-from contextlib import aclosing
+from contextlib import aclosing, suppress
 from pathlib import Path
 from typing import Literal
 
@@ -77,7 +77,10 @@ from aistudio_api.infrastructure.gateway.client import (
     PreparedRequest,
 )
 from aistudio_api.infrastructure.gateway.session import SessionContext
-from aistudio_api.infrastructure.utils.attempt_context import set_attempt_account
+from aistudio_api.infrastructure.utils.attempt_context import (
+    set_attempt_account,
+    sync_attempt_account_from_task,
+)
 from aistudio_api.infrastructure.utils.logger import get_logger
 
 logger = get_logger("api.gemini")
@@ -2302,7 +2305,7 @@ def _build_gemini_fake_stream(
         finally:
             if gen_task is not None and not gen_task.done():
                 gen_task.cancel()
-                with contextlib.suppress(BaseException):
+                with suppress(BaseException):
                     await gen_task
             if not activity_finished:
                 end_acc = (

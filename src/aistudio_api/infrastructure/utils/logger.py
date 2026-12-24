@@ -31,6 +31,35 @@ _COLORS = {
     "CRITICAL": "\033[1;31m",  # Bold Red
 }
 _RESET = "\033[0m"
+# 请求路径等外部输入会进日志：转义控制字符，防止有人借此清屏、改标题或伪造终端输出（保留换行与制表符）
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def _console_supports_color() -> bool:
+    """控制台能否正确显示 ANSI 颜色；旧版 Windows 控制台要先开启 VT 模式，否则会显示成 ``□[33m`` 乱码。"""
+    stream = sys.stderr
+    if os.getenv("NO_COLOR") or not (hasattr(stream, "isatty") and stream.isatty()):
+        return False
+    if sys.platform != "win32":
+        return True
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32
+        std_error_handle = -12
+        enable_virtual_terminal_processing = 0x0004
+        handle = kernel32.GetStdHandle(std_error_handle)
+        mode = wintypes.DWORD(0)
+        if not handle or handle == -1 or not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            return False
+        if mode.value & enable_virtual_terminal_processing:
+            return True
+        return bool(
+            kernel32.SetConsoleMode(handle, mode.value | enable_virtual_terminal_processing)
+        )
+    except Exception:
+        return False
 
 
 class UnifiedFormatter(logging.Formatter):
@@ -39,8 +68,14 @@ class UnifiedFormatter(logging.Formatter):
     def __init__(self, use_color: bool | None = None) -> None:
         super().__init__(fmt=_UNIFIED_LOG_FORMAT, datefmt=_UNIFIED_DATE_FORMAT)
         if use_color is None:
-            use_color = hasattr(sys.stderr, "isatty") and sys.stderr.isatty()
+            use_color = _console_supports_color()
         self.use_color = use_color
+
+    def formatMessage(self, record: logging.LogRecord) -> str:
+        record.message = _CONTROL_CHARS_RE.sub(
+            lambda m: f"\\x{ord(m.group()):02x}", record.message
+        )
+        return super().formatMessage(record)
 
     def format(self, record: logging.LogRecord) -> str:
         orig_levelname = record.levelname

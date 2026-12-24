@@ -62,15 +62,81 @@ def _safe_compare_digest(a: str, b: str) -> bool:
     return False
 
 
-def require_web_auth(request: Request) -> None:
-    """保护管理控制台与密钥管理路由（IP 黑白名单 + 环境变量 AISTUDIO_WEB_PASSWORD）。"""
-    from aistudio_api.application.admin_access import admin_access_store
-    from aistudio_api.infrastructure.utils.activity_log import extract_client_ip
+def _is_foreign_web_origin(request: Request) -> bool:
+    """请求是否由浏览器里的外部网页发起（扩展、桌面客户端等非 http 来源不算）。"""
+    from urllib.parse import urlparse
 
-    client_ip = extract_client_ip(request) or (
-        request.client.host if request.client else "unknown"
+    from aistudio_api.infrastructure.utils.activity_log import is_local_hostname
+
+    origin = str(request.headers.get("origin") or "").strip().lower()
+    if not origin:
+        return False
+    if origin == "null":
+        return True
+    try:
+        parsed = urlparse(origin)
+        return parsed.scheme in ("http", "https") and not is_local_hostname(parsed.hostname)
+    except ValueError:
+        return True
+
+
+def evaluate_admin_access(request: Request) -> dict[str, object]:
+    """判定当前请求能否进入后台登录环节（IP 名单 + 免密只限本机），供鉴权依赖与 /auth/check 共用。
+
+    返回 ``allowed / code / message / client_ip / mode / reason / can_request_approval / is_pending / auth_enabled``；
+    ``allowed`` 为真只表示可以继续，若 ``auth_enabled`` 为真仍需校验密码。
+    """
+    from aistudio_api.application.admin_access import (
+        ADMIN_CONFIG_LOCKED_MESSAGE,
+        admin_access_store,
+        is_admin_config_locked,
+        is_web_auth_enabled,
     )
-    decision = admin_access_store.evaluate(client_ip)
+    from aistudio_api.infrastructure.utils.activity_log import (
+        is_direct_local_request,
+        resolve_access_ip,
+    )
+
+    client_ip = resolve_access_ip(request)
+    decision: dict[str, object] = dict(admin_access_store.evaluate(client_ip))
+    decision["auth_enabled"] = is_web_auth_enabled()
+    if not decision["allowed"]:
+        return decision
+
+    code = message = ""
+    if is_admin_config_locked():
+        code, message = "admin_config_corrupted", ADMIN_CONFIG_LOCKED_MESSAGE
+    elif (
+        not decision["auth_enabled"]
+        and decision["reason"] != "whitelisted"
+        and not is_direct_local_request(request)
+    ):
+        # 没有密码时只允许“本机程序直接访问本机地址”。仅看来源 IP 是 127.0.0.1 不够：
+        # 同机反代 / 隧道转发的外网请求、DNS 重绑定网页，看起来同样来自 127.0.0.1
+        code = "remote_admin_requires_password"
+        message = (
+            "尚未设置后台登录密码，因此只能在运行本服务的电脑上用 http://127.0.0.1 打开后台。"
+            "远程访问，或经过反向代理 / 内网穿透 / 自定义域名访问时，必须先设置密码："
+            "请在本机打开后台设置，或设置环境变量 AISTUDIO_WEB_PASSWORD 后重启。"
+        )
+    if code:
+        decision.update(
+            allowed=False, code=code, message=message, can_request_approval=False, is_pending=False
+        )
+    return decision
+
+
+def require_web_auth(request: Request) -> None:
+    """保护管理控制台与密钥管理路由（IP 黑白名单 + 后台登录密码）。"""
+    from aistudio_api.application.admin_access import (
+        admin_access_store,
+        auth_rate_limiter,
+        verify_web_password,
+    )
+    from aistudio_api.infrastructure.utils.activity_log import resolve_access_ip
+
+    decision = evaluate_admin_access(request)
+    client_ip = resolve_access_ip(request)
     if not decision["allowed"]:
         if decision["can_request_approval"]:
             admin_access_store.record_pending_request(
@@ -78,66 +144,24 @@ def require_web_auth(request: Request) -> None:
                 user_agent=request.headers.get("user-agent") or "",
                 path=request.url.path,
             )
-        logger.warning(
-            "管理控制台 IP 访问被拦截: ip=%s, code=%s, path=%s",
-            client_ip,
-            decision["code"],
-            request.url.path,
-        )
         raise HTTPException(
-            status_code=403,
+            status_code=503 if decision["code"] == "admin_config_corrupted" else 403,
             detail={
                 "message": decision["message"],
                 "code": decision["code"],
                 "client_ip": decision["client_ip"],
                 "can_request_approval": decision["can_request_approval"],
-                "pending": True if decision["can_request_approval"] else False,
+                "pending": bool(decision["can_request_approval"]),
             },
         )
-
-    from aistudio_api.application.admin_access import (
-        auth_rate_limiter,
-        is_localhost_ip,
-        is_web_auth_enabled,
-        verify_web_password,
-    )
-
-    if not is_web_auth_enabled():
-        # 安全兜底（防 VPS 暴露免密后台）：
-        # 未设置管理密码时，仅允许本机 127.0.0.1（或白名单模式下管理员已显式同意的 IP）进入后台；
-        # 公网/远程在未设密码且未开启白名单审批时默认 Fail-Closed 403，彻底杜绝公网扫描器直接建 Key 或接管后台！
-        raw_peer = request.client.host if request.client else ""
-        if (
-            not is_localhost_ip(client_ip)
-            and raw_peer != "testclient"
-            and decision.get("reason") != "whitelisted"
-        ):
-            logger.warning(
-                "拦截远程免密访问管理后台（未设后台密码且未在白名单）: ip=%s, path=%s",
-                client_ip,
-                request.url.path,
-            )
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "message": (
-                        f"检测到远程 IP ({client_ip}) 访问管理后台，但尚未设置后台登录密码。"
-                        "为防止公网扫描器盗建 API Key 或接管服务，已自动拦截远程免密访问；"
-                        "请在服务器设置环境变量 AISTUDIO_WEB_PASSWORD 后重启，或从本机 127.0.0.1 进入后台设置登录密码。"
-                    ),
-                    "code": "remote_admin_requires_password",
-                    "client_ip": client_ip,
-                    "can_request_approval": False,
-                    "pending": False,
-                },
-            )
+    if not decision["auth_enabled"]:
         return
 
     allowed_rate, retry_after = auth_rate_limiter.check_auth_allowed(client_ip)
     if not allowed_rate:
         raise HTTPException(
             status_code=429,
-            detail=f"管理密码尝试失败次数过多，请 {retry_after} 秒后再试",
+            detail=f"管理密码连续输错次数过多，请 {retry_after} 秒后再试",
             headers={"Retry-After": str(retry_after)},
         )
 
@@ -145,12 +169,13 @@ def require_web_auth(request: Request) -> None:
     if token and verify_web_password(token):
         auth_rate_limiter.record_auth_success(client_ip)
         return
-    locked, lock_sec = auth_rate_limiter.record_auth_failure(client_ip)
-    logger.warning("管理控制台鉴权失败: 客户端=%s, locked=%s", client_ip, locked)
+    locked, lock_sec = auth_rate_limiter.record_auth_failure(client_ip, token)
+    if locked:
+        logger.warning("后台密码连续输错次数过多，已锁定来源: ip=%s, 时长=%d 秒", client_ip, lock_sec)
     if locked:
         raise HTTPException(
             status_code=429,
-            detail=f"管理密码连续错误次数过多，已临时锁定 {lock_sec} 秒",
+            detail=f"管理密码连续输错次数过多，已临时锁定 {lock_sec} 秒",
             headers={"Retry-After": str(lock_sec)},
         )
     raise HTTPException(
@@ -169,7 +194,6 @@ def require_api_key(request: Request) -> None:
     from aistudio_api.application.admin_access import (
         admin_access_store,
         auth_rate_limiter,
-        is_localhost_ip,
         is_web_auth_enabled,
         verify_web_password,
     )
@@ -180,10 +204,7 @@ def require_api_key(request: Request) -> None:
     )
     from aistudio_api.infrastructure.utils import activity_log
 
-    client_ip = activity_log.extract_client_ip(request) or (
-        request.client.host if request.client else "unknown"
-    )
-    raw_peer = request.client.host if request.client else ""
+    client_ip = activity_log.resolve_access_ip(request)
     token = _extract_request_token(request)
     raw_items = get_configured_api_key_items()
     config_corrupted, config_err = is_config_corrupted()
@@ -245,14 +266,14 @@ def require_api_key(request: Request) -> None:
     # 仅在既未配置任何 API Key（含已过期/禁用记录）也未设置管理密码，且来源为本机 127.0.0.1 时，才允许免密开放；
     # 公网/VPS 远程来源绝不允许免密调用对话接口（防扫描盗刷号池额度）！
     if not all_valid_keys and not has_any_configured_key and not has_web_password:
-        if is_localhost_ip(client_ip) or raw_peer == "testclient":
+        if activity_log.is_direct_local_request(request) and not _is_foreign_web_origin(request):
             request.state.api_key_label = "免密"
             return
-        logger.warning("拦截公网/远程免密 API 调用（尚未配置任何 API Key）: ip=%s, path=%s", client_ip, request.url.path)
+        logger.warning("拦截远程或外部网页的免密 API 调用（尚未配置任何 API Key）: ip=%s, path=%s", client_ip, request.url.path)
         raise HTTPException(
             status_code=401,
             detail={
-                "message": "Remote API access requires an API key. Please create an API key in the admin console.",
+                "message": "Remote API access (including requests through a reverse proxy, a tunnel or a website) requires an API key. Please create an API key in the admin console.",
                 "type": "authentication_error",
                 "code": "remote_api_key_required",
             },
@@ -294,7 +315,7 @@ def require_api_key(request: Request) -> None:
             request.state.is_admin_api_token = True
             request.state.api_key_label = "管理员密码"
             return
-        auth_rate_limiter.record_auth_failure(client_ip)
+        auth_rate_limiter.record_auth_failure(client_ip, token)
     logger.warning("API 鉴权失败: 客户端=%s, API Key 无效", client_ip)
     raise HTTPException(
         status_code=401,

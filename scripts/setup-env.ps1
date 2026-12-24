@@ -90,8 +90,8 @@ Sync-SessionPath
 $EffectiveProxy = Get-DetectedProxy $Proxy
 if (-not [string]::IsNullOrWhiteSpace($EffectiveProxy)) {
     Write-Step "使用网络代理: $EffectiveProxy"
-    if ([string]::IsNullOrWhiteSpace($env:HTTPS_PROXY)) { $env:HTTPS_PROXY = $EffectiveProxy }
-    if ([string]::IsNullOrWhiteSpace($env:HTTP_PROXY)) { $env:HTTP_PROXY = $EffectiveProxy }
+    if (-not [string]::IsNullOrWhiteSpace($Proxy) -or [string]::IsNullOrWhiteSpace($env:HTTPS_PROXY)) { $env:HTTPS_PROXY = $EffectiveProxy }
+    if (-not [string]::IsNullOrWhiteSpace($Proxy) -or [string]::IsNullOrWhiteSpace($env:HTTP_PROXY)) { $env:HTTP_PROXY = $EffectiveProxy }
 }
 
 # 1. 移除误拷贝的 Termux 专用 uv.toml
@@ -105,9 +105,10 @@ if ((Test-Path $uvToml) -and ((Get-Content $uvToml -Raw -ErrorAction SilentlyCon
 if (-not (Get-Command "uv" -ErrorAction SilentlyContinue)) {
     Write-Step "未检测到 uv，正在自动安装..."
     $uvInstalled = $false
+    # 安装脚本会直接执行，只允许官方地址，不使用第三方镜像
     foreach ($installerUrl in @(
         "https://astral.sh/uv/install.ps1",
-        "https://ghproxy.net/https://github.com/astral-sh/uv/releases/latest/download/uv-installer.ps1"
+        "https://github.com/astral-sh/uv/releases/latest/download/uv-installer.ps1"
     )) {
         try {
             $scriptBody = Invoke-RestMethod -Uri $installerUrl -TimeoutSec 30

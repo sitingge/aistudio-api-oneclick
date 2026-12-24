@@ -128,31 +128,63 @@ def normalize_client_ip(raw: str | None) -> str | None:
         return text[:64]
 
 
-_DOCKER_PRIVATE_NETS = None
+# 仅供自动化测试注入（tests/conftest.py）；正式运行恒为空，避免外部伪造 "testclient" 之类的来源名冒充本机。
+_TEST_PEER_NAMES: frozenset[str] = frozenset()
+
+_CONTAINER_NETS_TTL = 60.0
+_container_nets_cache: tuple[float, tuple[Any, ...]] = (0.0, ())
+
+
+def _parse_proc_net_route(text: str) -> tuple[Any, ...]:
+    """从 /proc/net/route 解析本容器直连的 IPv4 子网（Gateway 为 0 的非默认路由）。"""
+    import ipaddress
+
+    nets: list[Any] = []
+    for line in text.splitlines()[1:]:
+        cols = line.split()
+        if len(cols) < 8 or cols[0] == "lo" or cols[2] != "00000000":
+            continue
+        try:
+            dest = int.from_bytes(bytes.fromhex(cols[1]), "little")
+            mask = int.from_bytes(bytes.fromhex(cols[7]), "little")
+            if not mask:
+                continue
+            nets.append(
+                ipaddress.ip_network(
+                    f"{ipaddress.IPv4Address(dest)}/{ipaddress.IPv4Address(mask)}",
+                    strict=False,
+                )
+            )
+        except ValueError:
+            continue
+    return tuple(nets)
 
 
 def _is_docker_bridge_ip(addr: Any) -> bool:
-    """仅在 Docker 容器内运行（/.dockerenv 存在）时，才把容器网桥私网（RFC1918）视作可信反代。"""
-    global _DOCKER_PRIVATE_NETS
-    if not os.path.exists("/.dockerenv"):
+    """容器内运行时，只把本容器所在网桥子网视作可信反代（局域网其它设备直连时不得伪造转发头）。"""
+    global _container_nets_cache
+    # network_mode: host 时容器直接看到宿主机网卡，此时“直连子网”就是真实局域网，绝不能信任
+    if not os.path.exists("/.dockerenv") or os.path.exists("/sys/class/net/docker0"):
         return False
-    import ipaddress
-
-    if _DOCKER_PRIVATE_NETS is None:
-        _DOCKER_PRIVATE_NETS = (
-            ipaddress.ip_network("10.0.0.0/8"),
-            ipaddress.ip_network("172.16.0.0/12"),
-            ipaddress.ip_network("192.168.0.0/16"),
-            ipaddress.ip_network("fc00::/7"),
-        )
-    return any(addr.version == net.version and addr in net for net in _DOCKER_PRIVATE_NETS)
+    if not addr.is_private:
+        return False
+    now = time.monotonic()
+    stamp, nets = _container_nets_cache
+    if not stamp or now - stamp > _CONTAINER_NETS_TTL:
+        try:
+            with open("/proc/net/route", encoding="ascii", errors="ignore") as fh:
+                nets = _parse_proc_net_route(fh.read())
+        except OSError:
+            nets = ()
+        _container_nets_cache = (now, nets)
+    return any(addr.version == net.version and addr in net for net in nets)
 
 
 def _is_trusted_proxy_ip(peer_ip: str | None) -> bool:
     """判断直连 TCP 对端是否属于可信反向代理/本机隧道（防止公网/内网直连伪造 X-Forwarded-For / CF-Connecting-IP）。"""
     if not peer_ip:
         return False
-    if peer_ip == "testclient":
+    if peer_ip in _TEST_PEER_NAMES:
         return True
     import ipaddress
 
@@ -194,6 +226,39 @@ def _is_loopback_ip(ip_str: str | None) -> bool:
         return False
 
 
+def _ip_from_forward_headers(headers: Any) -> str | None:
+    """按 X-Forwarded-For → X-Real-IP → Forwarded 的顺序取真实来源（仅在直连对端可信时调用）。"""
+
+    def _pick(hops: list[str]) -> str | None:
+        # 从右向左跳过可信代理，取最右侧首个不可信 IP，防止客户端在最前面伪造 127.0.0.1
+        for hop in reversed(hops):
+            if not _is_trusted_proxy_ip(hop):
+                return hop
+        return hops[0] if hops else None
+
+    def _clean(raw: str) -> str | None:
+        norm = normalize_client_ip(raw)
+        return norm if norm and norm.lower() != "unknown" else None
+
+    xff = (headers.get("x-forwarded-for") or "").strip()
+    if xff:
+        picked = _pick([ip for part in xff.split(",") if (ip := _clean(part))])
+        if picked:
+            return picked
+
+    xri = _clean(headers.get("x-real-ip") or "")
+    if xri:
+        return xri
+
+    fwd_hops: list[str] = []
+    for item in (headers.get("forwarded") or "").split(","):
+        for kv in item.split(";"):
+            k, sep, v = kv.strip().partition("=")
+            if sep and k.strip().lower() == "for" and (ip := _clean(v)):
+                fwd_hops.append(ip)
+    return _pick(fwd_hops)
+
+
 def extract_client_ip(request: Any) -> str | None:
     """安全提取客户端真实 IP：仅当直连 TCP 对端属于可信代理/隧道时才解析转发头，杜绝公网直连伪造 127.0.0.1。"""
     if request is None:
@@ -210,63 +275,91 @@ def extract_client_ip(request: Any) -> str | None:
     if headers is None:
         return peer_ip
 
-    # 1) Cloudflare 专用头：仅在存在 CF-Ray（真实 Cloudflare 边缘必然注入）或显式开启 AISTUDIO_TRUST_CF_HEADERS=1
-    #    或测试客户端环境下采信，防止经由普通 Nginx/Caddy 反代时被攻击者伪造 CF-Connecting-IP: 127.0.0.1！
-    trust_cf = (
-        bool((headers.get("cf-ray") or "").strip())
-        or os.getenv("AISTUDIO_TRUST_CF_HEADERS", "").strip().lower() in ("1", "true", "yes")
-        or peer_ip == "testclient"
-    )
+    forwarded_ip = _ip_from_forward_headers(headers)
+    # CF-Connecting-IP 可以被任何人伪造并原样穿过普通 Nginx/Caddy，因此只在两种情况下采信：
+    # 1) 管理员确认源站只经 Cloudflare 访问并显式设置 AISTUDIO_TRUST_CF_HEADERS=1；
+    # 2) 反代没有给出任何 X-Forwarded-For / X-Real-IP，只剩这一条线索。
+    trust_cf = os.getenv("AISTUDIO_TRUST_CF_HEADERS", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    ) or (forwarded_ip is None and bool((headers.get("cf-ray") or "").strip()))
     if trust_cf:
         for hdr in ("cf-connecting-ip", "true-client-ip"):
-            val = (headers.get(hdr) or "").strip()
-            if val:
-                norm = normalize_client_ip(val)
-                if norm and not (
-                    _is_loopback_ip(norm)
-                    and (headers.get("x-forwarded-for") or headers.get("x-real-ip"))
-                ):
-                    return norm
+            norm = normalize_client_ip(headers.get(hdr) or "")
+            if norm and not _is_loopback_ip(norm):
+                return norm
 
-    # 2) X-Forwarded-For：从右向左跳过可信代理跳数，取最右侧首个不可信 IP，防止客户端前置伪造 127.0.0.1
-    xff = (headers.get("x-forwarded-for") or "").strip()
-    if xff:
-        hops = [
-            norm
-            for part in xff.split(",")
-            if (norm := normalize_client_ip(part)) and norm.lower() != "unknown"
-        ]
-        if hops:
-            for hop in reversed(hops):
-                if not _is_trusted_proxy_ip(hop):
-                    return hop
-            return hops[0]
+    return forwarded_ip or peer_ip
 
-    # 3) X-Real-IP
-    xri = (headers.get("x-real-ip") or "").strip()
-    if xri:
-        norm = normalize_client_ip(xri)
-        if norm and norm.lower() != "unknown":
-            return norm
 
-    # 4) 标准 RFC 7239 Forwarded
-    fwd = (headers.get("forwarded") or "").strip()
-    if fwd:
-        fwd_hops: list[str] = []
-        for item in fwd.split(","):
-            for kv in item.split(";"):
-                k, sep, v = kv.strip().partition("=")
-                if sep and k.strip().lower() == "for":
-                    norm = normalize_client_ip(v)
-                    if norm and norm.lower() != "unknown":
-                        fwd_hops.append(norm)
-        if fwd_hops:
-            for hop in reversed(fwd_hops):
-                if not _is_trusted_proxy_ip(hop):
-                    return hop
-            return fwd_hops[0]
+# 出现以下任一请求头，说明请求经过了反向代理 / 隧道 / CDN，而不是本机浏览器直接访问
+_PROXY_HINT_HEADERS: tuple[str, ...] = (
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-forwarded-port",
+    "x-forwarded-server",
+    "x-real-ip",
+    "x-client-ip",
+    "x-original-host",
+    "forwarded",
+    "via",
+    "cdn-loop",
+    "cf-ray",
+    "cf-connecting-ip",
+    "true-client-ip",
+)
+# 无法辨认真实来源（经过反代但没有可用的转发头）时使用的占位值；它不是合法 IP，永远不会命中白名单
+UNKNOWN_CLIENT_IP = "unknown"
 
-    return peer_ip
+
+def is_local_hostname(host_header: str | None) -> bool:
+    """Host 头是否指向本机地址（挡住 DNS 重绑定，以及透传域名的反向代理）。"""
+    text = str(host_header or "").strip().lower()
+    if not text:
+        return False
+    if text.startswith("["):
+        host = text[1:].partition("]")[0]
+    else:
+        host = text.rsplit(":", 1)[0] if text.count(":") == 1 else text
+    host = host.rstrip(".")
+    if host in ("localhost", "0.0.0.0") or host.endswith(".localhost"):
+        return True
+    extra = os.getenv("AISTUDIO_LOCAL_HOSTNAMES", "")
+    if host in {x.strip().lower() for x in extra.split(",") if x.strip()}:
+        return True
+    return _is_loopback_ip(host)
+
+
+def is_direct_local_request(request: Any) -> bool:
+    """是否为“本机程序直接访问本机地址”。
+
+    免密模式只对这种请求开放。仅凭对端是 127.0.0.1 并不够：同机的 Nginx / frp / 隧道转发外网请求时，
+    对端同样是 127.0.0.1；恶意网页也能通过 DNS 重绑定让浏览器访问 127.0.0.1。
+    """
+    client = getattr(request, "client", None)
+    peer = str(getattr(client, "host", None) or "")
+    if peer not in _TEST_PEER_NAMES and not _is_loopback_ip(normalize_client_ip(peer)):
+        return False
+    headers = getattr(request, "headers", None)
+    if headers is None:
+        return False
+    if any(headers.get(name) for name in _PROXY_HINT_HEADERS):
+        return False
+    # 浏览器与常见 SDK 只用 HTTP/1.1 及以上；Nginx 的 proxy_pass 默认用 HTTP/1.0 且不带任何来源头
+    scope = getattr(request, "scope", None)
+    if isinstance(scope, dict) and str(scope.get("http_version") or "") == "1.0":
+        return False
+    return is_local_hostname(headers.get("host"))
+
+
+def resolve_access_ip(request: Any) -> str:
+    """权限判断专用的来源 IP：看起来是本机、但其实经过了代理的请求一律视为来源不明。"""
+    client_ip = extract_client_ip(request) or UNKNOWN_CLIENT_IP
+    if _is_loopback_ip(client_ip) and not is_direct_local_request(request):
+        return UNKNOWN_CLIENT_IP
+    return client_ip
 
 
 def _safe_utf8_str(value: Any) -> str | None:

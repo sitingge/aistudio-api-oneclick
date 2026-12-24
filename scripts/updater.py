@@ -6,7 +6,8 @@ third-party dependencies beyond Python stdlib (plus optional ``git`` detection):
 - ``check``: query upstream GitHub repository (default ``sitingge/aistudio-api-oneclick``),
   compare against local state (``.git`` HEAD > ``data/update_state.json`` > ``VERSION.txt``),
   and print structured JSON with ``has_update``, commits, and changed files.
-- ``apply``: download the upstream branch zip (with proxy + mirror fallback),
+- ``apply``: download the upstream release zip (proxy supported; mirrors only when the
+  official SHA-256 is known and matches), or the branch zip directly from GitHub,
   safely copy updated files while preserving user ``data/``, ``config.yaml``,
   ``.venv/``, ``dumps/``, and ``waa-signer/.deps/``, and record the applied commit.
 """
@@ -15,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import html
 import io
 import json
@@ -37,6 +39,8 @@ DEFAULT_BRANCH = "save"
 DEFAULT_CHANNEL = "stable"
 UPDATER_PROTOCOL_VERSION = 4
 USER_AGENT = "aistudio-api-oneclick-updater/4.0"
+# 第三方镜像只用来加速：查询更新信息，以及下载「已知官方 SHA-256」的发布包（下载后必须比对一致）。
+# 没有官方校验值时一律只走 GitHub 官方地址，避免镜像站被劫持或替换后把恶意代码装进来。
 GITHUB_MIRRORS: tuple[str, ...] = (
     "",
     "https://ghfast.top/",
@@ -684,6 +688,32 @@ def _http_download_bytes(
         return resp.read()
 
 
+def _normalize_sha256_digest(value: Any) -> str:
+    """把 GitHub 资产的 ``sha256:<hex>`` 统一成 64 位小写十六进制；格式不对时返回空串。"""
+    text = str(value or "").strip().lower()
+    if text.startswith("sha256:"):
+        text = text[len("sha256:"):]
+    return text if re.fullmatch(r"[0-9a-f]{64}", text) else ""
+
+
+def _is_official_repo_url(url: str, repo_name: str) -> bool:
+    """只认本仓库在 GitHub 官方域名下的地址（更新信息可能来自第三方镜像，不能照单全收）。"""
+    text = str(url or "").strip()
+    if any(token in text for token in ("..", "\\", "%", "@", "#")):
+        return False
+    return text.lower().startswith(
+        (
+            f"https://github.com/{repo_name}/".lower(),
+            f"https://api.github.com/repos/{repo_name}/".lower(),
+            f"https://codeload.github.com/{repo_name}/".lower(),
+        )
+    )
+
+
+def _is_safe_tag_name(tag_name: str) -> bool:
+    return bool(re.fullmatch(r"[\w][\w.+\-]*", tag_name)) and ".." not in tag_name
+
+
 def _is_prerelease_tag(tag_name: str, title: str = "") -> bool:
     combined = f"{tag_name} {title}".lower()
     return any(
@@ -727,6 +757,7 @@ def _normalize_release_record(raw: dict[str, Any]) -> dict[str, Any] | None:
                     "size": int(asset.get("size") or 0),
                     "updated_at": a_upd,
                     "browser_download_url": a_url,
+                    "digest": _normalize_sha256_digest(asset.get("digest")),
                 }
             )
     return {
@@ -774,7 +805,7 @@ def _parse_github_releases_atom(xml_text: str, repo_name: str) -> list[dict[str,
         m = re.search(r"/releases/tag/([^/?#]+)", link_href)
         if m:
             tag_name = m.group(1).strip()
-        if not tag_name and entry_id:
+        if not tag_name and ":Repository/" in entry_id:
             tag_name = entry_id.rsplit("/", 1)[-1].strip()
         if not tag_name:
             continue
@@ -919,36 +950,38 @@ def select_release_for_channel(
     return target, latest_stable, latest_beta
 
 
-def _scrape_release_zip_urls(
+def _scrape_release_zip_assets(
     repo_name: str,
     tag_name: str,
     *,
     timeout: float = 10.0,
     proxy_url: str | None = None,
-) -> list[str]:
-    """当走 Atom 兜底未拿到 API assets 列表时，从 expanded_assets 页面解析真实 .zip 资产直链。"""
+) -> list[tuple[str, str]]:
+    """走 Atom 兜底拿不到 API 资产列表时，从 GitHub 官方页面解析 .zip 直链与其 SHA-256。
+
+    校验值的作用就是防镜像篡改，所以这里只访问官方域名，不走镜像。
+    """
     raw_url = f"https://github.com/{repo_name}/releases/expanded_assets/{tag_name}"
-    for prefix in GITHUB_MIRRORS:
-        target = f"{prefix}{raw_url}" if prefix else raw_url
-        try:
-            page = (
-                _http_get_text(target, timeout=timeout, proxy_url=proxy_url)
-                if proxy_url is not None
-                else _http_get_text(target, timeout=timeout)
-            )
-            matches = re.findall(
-                r'href="(/[^"]+/releases/download/[^"]+\.zip)"', page, flags=re.I
-            )
-            if matches:
-                urls: list[str] = []
-                for m in matches:
-                    full = f"https://github.com{m}"
-                    if full not in urls:
-                        urls.append(full)
-                return urls
-        except Exception:
+    try:
+        page = (
+            _http_get_text(raw_url, timeout=timeout, proxy_url=proxy_url)
+            if proxy_url is not None
+            else _http_get_text(raw_url, timeout=timeout)
+        )
+    except Exception:
+        return []
+    links = list(
+        re.finditer(r'href="(/[^"]+/releases/download/[^"]+\.zip)"', page, flags=re.I)
+    )
+    assets: list[tuple[str, str]] = []
+    for index, match in enumerate(links):
+        url = f"https://github.com{match.group(1)}"
+        if any(url == known for known, _ in assets):
             continue
-    return []
+        end = links[index + 1].start() if index + 1 < len(links) else len(page)
+        digest = re.search(r"sha256:[0-9a-fA-F]{64}", page[match.end():end])
+        assets.append((url, _normalize_sha256_digest(digest.group(0)) if digest else ""))
+    return assets
 
 
 def _download_release_archive(
@@ -958,43 +991,52 @@ def _download_release_archive(
     timeout: float = 120.0,
     proxy_url: str | None = None,
 ) -> bytes:
-    """下载指定 Release 的 ZIP 更新包（优先 Release 资产包，自动支持镜像加速与回退）。"""
+    """下载指定 Release 的 ZIP 更新包，并核对 GitHub 官方公布的 SHA-256。
+
+    镜像只在已知官方校验值时启用；没有校验值的备用地址只允许直连 GitHub。
+    """
     tag_name = str(remote.get("tag_name") or "").strip()
+    if tag_name and not _is_safe_tag_name(tag_name):
+        raise RuntimeError(f"Release 标签名格式异常，已中止更新: {tag_name[:80]!r}")
     is_pre = bool(remote.get("prerelease"))
-    base_urls: list[str] = []
+    candidates: dict[str, str] = {}
 
     asset_url = str(remote.get("asset_url") or "").strip()
-    if asset_url.startswith("http"):
-        base_urls.append(asset_url)
+    if asset_url:
+        if not _is_official_repo_url(asset_url, repo_name):
+            raise RuntimeError("更新包地址不属于上游仓库，已中止更新")
+        candidates[asset_url] = _normalize_sha256_digest(remote.get("asset_digest"))
 
-    if not base_urls and tag_name:
-        scraped = _scrape_release_zip_urls(
+    if tag_name and not any(candidates.values()):
+        for url, digest in _scrape_release_zip_assets(
             repo_name, tag_name, timeout=10.0, proxy_url=proxy_url
-        )
-        base_urls.extend(scraped)
+        ):
+            if _is_official_repo_url(url, repo_name) and (not asset_url or url == asset_url):
+                candidates[url] = digest
 
-    if tag_name:
+    if tag_name and not asset_url:
         std_names = (
             ("aistudio-api-oneclick-beta.zip", "aistudio-api-oneclick-stable.zip")
             if is_pre
             else ("aistudio-api-oneclick-stable.zip", "aistudio-api-oneclick.zip")
         )
         for name in std_names:
-            cand = f"https://github.com/{repo_name}/releases/download/{tag_name}/{name}"
-            if cand not in base_urls:
-                base_urls.append(cand)
-        tag_zip = f"https://github.com/{repo_name}/archive/refs/tags/{tag_name}.zip"
-        if tag_zip not in base_urls:
-            base_urls.append(tag_zip)
+            candidates.setdefault(
+                f"https://github.com/{repo_name}/releases/download/{tag_name}/{name}", ""
+            )
+    if tag_name:
+        candidates.setdefault(
+            f"https://github.com/{repo_name}/archive/refs/tags/{tag_name}.zip", ""
+        )
 
     zipball_url = str(remote.get("zipball_url") or "").strip()
-    if zipball_url.startswith("http") and zipball_url not in base_urls:
-        base_urls.append(zipball_url)
+    if zipball_url and _is_official_repo_url(zipball_url, repo_name):
+        candidates.setdefault(zipball_url, "")
 
     errors: list[str] = []
     for mirror in GITHUB_MIRRORS:
-        for base_url in base_urls:
-            if mirror and ("api.github.com" in base_url or "codeload.github.com" in base_url):
+        for base_url, digest in candidates.items():
+            if mirror and not digest:
                 continue
             url = f"{mirror}{base_url}"
             try:
@@ -1003,12 +1045,18 @@ def _download_release_archive(
                     if proxy_url is not None
                     else _http_download_bytes(url, timeout=timeout)
                 )
-                if data and data[:2] == b"PK":
-                    return data
-                errors.append(f"{url}: 响应不是有效的 ZIP 包")
+                if not data or data[:2] != b"PK":
+                    errors.append(f"{url}: 响应不是有效的 ZIP 包")
+                    continue
+                if digest and hashlib.sha256(data).hexdigest() != digest:
+                    errors.append(f"{url}: 文件与 GitHub 官方 SHA-256 不一致，已丢弃")
+                    continue
+                return data
             except Exception as exc:
                 errors.append(f"{url}: {exc}")
-    raise RuntimeError("下载 Release 更新包失败: " + " | ".join(errors[:3]))
+    raise RuntimeError(
+        "下载 Release 更新包失败（无法直连 GitHub 时请先开启代理再试）: " + " | ".join(errors[:3])
+    )
 
 
 def _summarize_release_channel_item(rel: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -1087,9 +1135,11 @@ def _check_release_update(
     target_ts = float(target.get("published_ts") or _parse_iso_ts(target_date_iso) or 0.0)
     asset_url, asset_name, asset_size = _select_release_zip_asset(target)
     asset_id = ""
+    asset_digest = ""
     for a in target.get("assets") or []:
         if isinstance(a, dict) and str(a.get("browser_download_url") or "") == asset_url:
             asset_id = str(a.get("id") or "").strip()
+            asset_digest = str(a.get("digest") or "")
             break
     target_html_url = str(target.get("html_url") or f"{releases_url}/tag/{target_tag}")
 
@@ -1188,6 +1238,7 @@ def _check_release_update(
             "asset_name": asset_name,
             "asset_size": asset_size,
             "asset_url": asset_url,
+            "asset_digest": asset_digest,
             "zipball_url": str(target.get("zipball_url") or ""),
             "html_url": target_html_url,
         },
@@ -1469,24 +1520,23 @@ def _download_archive(
             f"https://codeload.github.com/{repo_name}/zip/refs/heads/{branch_name}",
         ]
     )
+    # 分支压缩包没有官方校验值，镜像站给的内容无从核对，因此只直连 GitHub
     errors: list[str] = []
-    for mirror in GITHUB_MIRRORS:
-        for base_url in base_urls:
-            if mirror and "codeload.github.com" in base_url:
-                continue
-            url = f"{mirror}{base_url}"
-            try:
-                data = (
-                    _http_download_bytes(url, timeout=timeout, proxy_url=proxy_url)
-                    if proxy_url is not None
-                    else _http_download_bytes(url, timeout=timeout)
-                )
-                if data and data[:2] == b"PK":
-                    return data
-                errors.append(f"{url}: 响应不是有效的 ZIP 包")
-            except Exception as exc:
-                errors.append(f"{url}: {exc}")
-    raise RuntimeError("下载上游更新包失败: " + " | ".join(errors[:3]))
+    for url in base_urls:
+        try:
+            data = (
+                _http_download_bytes(url, timeout=timeout, proxy_url=proxy_url)
+                if proxy_url is not None
+                else _http_download_bytes(url, timeout=timeout)
+            )
+            if data and data[:2] == b"PK":
+                return data
+            errors.append(f"{url}: 响应不是有效的 ZIP 包")
+        except Exception as exc:
+            errors.append(f"{url}: {exc}")
+    raise RuntimeError(
+        "下载上游更新包失败（无法直连 GitHub 时请先开启代理再试）: " + " | ".join(errors[:3])
+    )
 
 
 def _save_update_state(

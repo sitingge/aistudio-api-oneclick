@@ -5,17 +5,21 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import logging
 import os
 import re
 import secrets
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import MutableHeaders
 
 from aistudio_api.application.api_service_gemini import classify_gemini_error_payload
 from aistudio_api.config import settings
@@ -474,12 +478,40 @@ def _is_dump_excluded_path(path: str) -> bool:
     return path in _DUMP_EXCLUDED_EXACT or path.startswith(_DUMP_EXCLUDED_PREFIXES)
 
 
+_AUTH_NOISE_SECONDS = 300.0
+_auth_noise_seen: dict[tuple[str, str, int], float] = {}
+
+
+def _is_auth_noise(request: Request, status: int) -> bool:
+    """后台轮询（浏览器扩展、旧标签页）反复鉴权失败时，同一来源同一接口 5 分钟只记一次，
+    避免日志刷屏，也避免把「错误日志」里真正的报错挤掉。"""
+    path = request.url.path
+    if status not in (401, 403, 429) or path.startswith(("/v1/", "/v1beta/")):
+        return False
+    cached = getattr(request.state, "auth_noise", None)
+    if cached is not None:
+        return cached
+    key = (str(getattr(request.state, "activity_client_ip", None) or ""), path, status)
+    now = time.monotonic()
+    last = _auth_noise_seen.get(key)
+    noisy = last is not None and now - last < _AUTH_NOISE_SECONDS
+    if not noisy:
+        if len(_auth_noise_seen) > 1000:
+            _auth_noise_seen.clear()
+        _auth_noise_seen[key] = now
+    request.state.auth_noise = noisy
+    return noisy
+
+
 def _log_request_line(request: Request, path: str, response, elapsed_ms: float) -> None:
     """轮询类接口的 2xx 只记 debug，避免日志被前端刷新刷屏；出错照常 info/warning。"""
     status = response.status_code
-    if status < 400 and (
-        path.startswith(_QUIET_PATHS)
-        or (request.method == "GET" and path == "/config/proxy")
+    if _is_auth_noise(request, status) or (
+        status < 400
+        and (
+            path.startswith(_QUIET_PATHS)
+            or (request.method == "GET" and path == "/config/proxy")
+        )
     ):
         logger.debug(
             "HTTP %s %s -> %d (%.1fms)", request.method, path, status, elapsed_ms
@@ -680,7 +712,8 @@ async def http_exception_handler(_request: Request, exc: HTTPException) -> JSONR
         if looked_up is not None:
             resolved_email = looked_up.email
             resolved_auth_user = resolved_auth_user or looked_up.auth_user
-    record = record_error(
+    noisy = _is_auth_noise(_request, code)
+    record = {"id": f"err_{secrets.token_hex(6)}"} if noisy else record_error(
         path=_request.url.path,
         method=_request.method,
         status=code,
@@ -704,9 +737,11 @@ async def http_exception_handler(_request: Request, exc: HTTPException) -> JSONR
             record["id"],
         )
     elif code in (401, 403, 429):
-        logger.warning(
-            "HTTP %d: path=%s, message=%s, error_id=%s",
+        logger.log(
+            logging.DEBUG if noisy else logging.WARNING,
+            "HTTP %d: 客户端=%s, path=%s, message=%s, error_id=%s",
             code,
+            getattr(_request.state, "activity_client_ip", None) or "-",
             _request.url.path,
             msg,
             record["id"],
@@ -1045,39 +1080,13 @@ async def auth_check(request: Request):
     from aistudio_api.application.admin_access import (
         admin_access_store,
         get_web_auth_source,
-        is_localhost_ip,
-        is_web_auth_enabled,
     )
-    from aistudio_api.infrastructure.utils.activity_log import extract_client_ip
+    from aistudio_api.infrastructure.utils.activity_log import resolve_access_ip
 
-    client_ip = extract_client_ip(request) or ""
-    raw_peer = (request.client.host if request.client else "") or ""
-    auth_enabled = is_web_auth_enabled()
-    decision = admin_access_store.evaluate(client_ip)
+    from .dependencies import evaluate_admin_access
 
-    # 公网/VPS 默认关闭防扫端口保护：未设管理密码且未在白名单中显式放行的远程 IP，禁止免密进入管理后台
-    if (
-        decision["allowed"]
-        and not auth_enabled
-        and not is_localhost_ip(client_ip)
-        and raw_peer != "testclient"
-        and decision.get("reason") != "whitelisted"
-    ):
-        return {
-            "auth_enabled": False,
-            "auth_source": get_web_auth_source(),
-            "client_ip": decision["client_ip"],
-            "admin_access_allowed": False,
-            "admin_access_mode": decision["mode"],
-            "admin_access_code": "remote_admin_requires_password",
-            "admin_access_message": (
-                "出于 VPS/公网防扫端口保护，远程访问管理后台必须先设置 Web 管理密码"
-                "（请设置环境变量 AISTUDIO_WEB_PASSWORD 后重启，或从本机 127.0.0.1 进入控制台设置密码/添加您的 IP 白名单）。"
-            ),
-            "can_request_approval": False,
-            "approval_pending": False,
-        }
-
+    client_ip = resolve_access_ip(request)
+    decision = evaluate_admin_access(request)
     is_pending = bool(decision["is_pending"])
     if not decision["allowed"] and decision["can_request_approval"]:
         recorded = admin_access_store.record_pending_request(
@@ -1089,7 +1098,7 @@ async def auth_check(request: Request):
             is_pending = True
 
     return {
-        "auth_enabled": auth_enabled,
+        "auth_enabled": bool(decision["auth_enabled"]),
         "auth_source": get_web_auth_source(),
         "client_ip": decision["client_ip"],
         "admin_access_allowed": bool(decision["allowed"]),
@@ -1108,7 +1117,7 @@ async def auth_request_access(request: Request):
         admin_access_store,
         auth_rate_limiter,
     )
-    from aistudio_api.infrastructure.utils.activity_log import extract_client_ip
+    from aistudio_api.infrastructure.utils.activity_log import resolve_access_ip
 
     note = ""
     try:
@@ -1118,7 +1127,7 @@ async def auth_request_access(request: Request):
     except Exception:
         note = ""
 
-    client_ip = extract_client_ip(request) or ""
+    client_ip = resolve_access_ip(request)
     req_ok, retry_after = auth_rate_limiter.allow_request_access(client_ip)
     if not req_ok:
         raise HTTPException(
@@ -1262,7 +1271,112 @@ class _RawDisconnectTrackerMiddleware:
         await self.app(scope, receive, send)
 
 
+_SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    # 禁止其它网站把后台页面嵌进 iframe 诱导点击
+    "X-Frame-Options": "SAMEORIGIN",
+    "Content-Security-Policy": "frame-ancestors 'self'",
+    "Referrer-Policy": "same-origin",
+}
+# 带附件的正常请求可以很大；没通过鉴权的请求没有理由让服务器先收下几百 MB 再拒绝
+_PRE_AUTH_BODY_LIMIT = 1024 * 1024
+
+
+class _SecurityGateMiddleware:
+    """纯 ASGI 中间件（不影响流式输出）：补安全响应头；大请求体先鉴权再接收。
+
+    FastAPI 默认先读完整个 body 才执行鉴权依赖，没有 Key 的人也能借此耗尽服务器内存。
+    """
+
+    def __init__(self, asgi_app):
+        self.app = asgi_app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_headers(message):
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                for name, value in _SECURITY_HEADERS.items():
+                    headers.setdefault(name, value)
+            await send(message)
+
+        rejected = await self._reject_large_unauthorized(Request(scope))
+        if rejected is not None:
+            await rejected(scope, receive, send_with_headers)
+            return
+        await self.app(scope, receive, send_with_headers)
+
+    @staticmethod
+    async def _reject_large_unauthorized(request: Request) -> Response | None:
+        if request.method not in ("POST", "PUT", "PATCH", "DELETE"):
+            return None
+        length = request.headers.get("content-length") or ""
+        chunked = "chunked" in (request.headers.get("transfer-encoding") or "").lower()
+        if not chunked and not (length.isdigit() and int(length) > _PRE_AUTH_BODY_LIMIT):
+            return None
+        is_model_api = re.sub(r"/{2,}", "/", request.url.path).startswith(("/v1/", "/v1beta/"))
+        try:
+            await run_in_threadpool(
+                require_api_key if is_model_api else require_web_auth, request
+            )
+        except HTTPException as exc:
+            response = await http_exception_handler(request, exc)
+            if is_model_api:
+                response.headers["Access-Control-Allow-Origin"] = "*"
+            return response
+        return None
+
+
+app.add_middleware(_SecurityGateMiddleware)
 app.add_middleware(_RawDisconnectTrackerMiddleware)
+
+
+def _announce_admin_password(port: int) -> None:
+    """服务器首次启动时生成初始密码并显示一次；仍在使用初始密码时提醒修改。"""
+    from aistudio_api.application.admin_access import (
+        INITIAL_PASSWORD_FILENAME,
+        MIN_PASSWORD_LENGTH,
+        ensure_initial_password,
+        is_web_auth_enabled,
+    )
+
+    try:
+        password = ensure_initial_password()
+    except (OSError, ValueError) as exc:
+        logger.error("自动生成后台初始密码失败，请设置环境变量 AISTUDIO_WEB_PASSWORD 后重启: %s", exc)
+        return
+    if password:
+        # 直接打印而不走日志系统：避免密码进入 gateway.log 和控制台的「运行日志」页面
+        notice = (
+            "\n"
+            "==================================================================\n"
+            "  首次启动：已自动生成后台登录密码（请登录后尽快修改）\n"
+            f"    登录地址: http://<服务器地址>:{port}\n"
+            f"    初始密码: {password}\n"
+            f"  密码同时保存在 data/{INITIAL_PASSWORD_FILENAME}，修改密码后该文件会自动删除\n"
+            "  浏览器扩展弹窗里的「管理密码」也要填同一个密码\n"
+            "==================================================================\n"
+        )
+        try:
+            print(notice, flush=True)
+        except (OSError, UnicodeEncodeError):
+            # 终端编码不支持中文或输出已关闭时不能影响启动；密码仍可在上述文件里查看
+            logger.warning("已自动生成后台初始密码，见 data/%s", INITIAL_PASSWORD_FILENAME)
+        return
+    if (Path(settings.data_dir) / INITIAL_PASSWORD_FILENAME).is_file():
+        logger.warning(
+            "后台仍在使用自动生成的初始密码（见 data/%s），建议登录后修改",
+            INITIAL_PASSWORD_FILENAME,
+        )
+    elif not is_web_auth_enabled():
+        logger.warning(
+            "尚未设置后台登录密码：现在只能在本机用 http://127.0.0.1:%d 打开后台，远程访问会被拒绝", port
+        )
+    elif 0 < len((settings.web_password or "").strip()) < MIN_PASSWORD_LENGTH:
+        logger.warning("AISTUDIO_WEB_PASSWORD 太短，容易被猜中，建议至少 %d 位", MIN_PASSWORD_LENGTH)
 
 
 def main():
@@ -1292,6 +1406,7 @@ def main():
         listen_port,
         get_log_level(),
     )
+    _announce_admin_password(listen_port)
     config = uvicorn.Config(
         app,
         host=listen_host,
