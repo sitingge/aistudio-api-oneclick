@@ -58,6 +58,7 @@ export interface ApiKeyConfigItem {
   name?: string
   key: string
   created_at?: string
+  created_by_ip?: string
 }
 
 export interface TierQuotaRule {

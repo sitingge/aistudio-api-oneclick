@@ -548,6 +548,7 @@ class ApiKeyItemModel(BaseModel):
     name: str = "API Key"
     key: str = ""
     created_at: str | None = None
+    created_by_ip: str | None = None
     expires_at: str | None = None
     enabled: bool = True
     allowed_models: list[str] = Field(default_factory=list)
@@ -706,6 +707,7 @@ def _build_api_key_item_model(record: dict[str, Any]) -> ApiKeyItemModel:
         name=str(record.get("name") or "API Key"),
         key=key_val,
         created_at=str(record.get("created_at") or "") or None,
+        created_by_ip=str(record.get("created_by_ip") or "") or None,
         expires_at=str(record.get("expires_at") or "") or None,
         enabled=bool(record.get("enabled", True)),
         allowed_models=list(record.get("allowed_models") or []),
@@ -1012,6 +1014,7 @@ async def delete_api_key_template(template_id: str) -> dict[str, bool]:
 @protected_router.post("/api-keys/batch", response_model=BatchCreateApiKeysResponse)
 async def batch_create_api_keys(
     req: BatchCreateApiKeysRequest,
+    request: Request,
 ) -> BatchCreateApiKeysResponse:
     """按配置模板或自定义规则一次性批量创建多把同配置 API Key（支持统一设置过期时间）。"""
     import re
@@ -1024,6 +1027,9 @@ async def batch_create_api_keys(
         purge_expired_api_keys,
         serialize_api_key_record_for_yaml,
     )
+    from aistudio_api.infrastructure.utils.activity_log import extract_client_ip
+
+    creator_ip = extract_client_ip(request) or ""
 
     purge_expired_api_keys()
     config_path = _resolve_config_path(None)
@@ -1108,6 +1114,7 @@ async def batch_create_api_keys(
                 "name": item_name,
                 "key": new_key,
                 "created_at": created_at,
+                "created_by_ip": creator_ip,
                 "expires_at": expires_at_val,
                 "enabled": enabled_val,
                 "allowed_models": allowed_models_val,
@@ -1127,11 +1134,12 @@ async def batch_create_api_keys(
     )
     invalidate_config_cache()
     logger.info(
-        "批量创建 API Key: count=%d, prefix=%s, template=%s, expires_at=%s",
+        "批量创建 API Key: count=%d, prefix=%s, template=%s, expires_at=%s, creator_ip=%s",
         len(created_records),
         name_prefix,
         tpl["name"] if tpl else "自定义",
         expires_at_val or "永不过期",
+        creator_ip or "-",
     )
     return BatchCreateApiKeysResponse(
         ok=True,
@@ -1183,7 +1191,10 @@ async def purge_expired_api_keys_endpoint() -> dict[str, object]:
 
 
 @protected_router.post("/api-keys", response_model=ApiKeyItemModel)
-async def create_api_key(req: CreateApiKeyRequest) -> ApiKeyItemModel:
+async def create_api_key(
+    req: CreateApiKeyRequest,
+    request: Request,
+) -> ApiKeyItemModel:
     """在 config.yaml 中添加新的 API Key（支持可选模板、规则与过期时间，默认不限制且永不过期）。"""
     import secrets
     from datetime import UTC, datetime
@@ -1194,6 +1205,9 @@ async def create_api_key(req: CreateApiKeyRequest) -> ApiKeyItemModel:
         purge_expired_api_keys,
         serialize_api_key_record_for_yaml,
     )
+    from aistudio_api.infrastructure.utils.activity_log import extract_client_ip
+
+    creator_ip = extract_client_ip(request) or ""
 
     purge_expired_api_keys()
     new_key = (
@@ -1241,6 +1255,7 @@ async def create_api_key(req: CreateApiKeyRequest) -> ApiKeyItemModel:
         "name": name,
         "key": new_key,
         "created_at": created_at,
+        "created_by_ip": creator_ip,
         "expires_at": expires_at_val,
         "enabled": (
             bool(req.enabled)
@@ -1285,10 +1300,11 @@ async def create_api_key(req: CreateApiKeyRequest) -> ApiKeyItemModel:
     invalidate_config_cache()
 
     logger.info(
-        "创建 API Key: 备注=%s, 前缀=%s, 过期=%s",
+        "创建 API Key: 备注=%s, 前缀=%s, 过期=%s, 创建者IP=%s",
         name,
         new_key[:8] + "...",
         expires_at_val or "永不过期",
+        creator_ip or "-",
     )
     return _build_api_key_item_model(norm_new)
 

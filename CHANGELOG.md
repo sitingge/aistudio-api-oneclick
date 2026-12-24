@@ -9,6 +9,7 @@
 
 | 日期 | 版本标签 / 提交 | 适用通道 | 重点更新与修复摘要 |
 |---|---|---|---|
+| **2026-12-24** | `v2026.12.24.1` | 稳定版 / 测试版 | **API Key 新增创建者 IP 溯源展示**（单个与批量创建密钥自动记录并持久化 `created_by_ip`，支持 `CF-Connecting-IP` / `True-Client-IP` / `X-Forwarded-For` / `X-Real-IP` / `Forwarded` 隧道与反代头识别，本机 `::1`/`::ffff:127.0.0.1`/`localhost` 统一归一化为 `127.0.0.1`，编辑续期自动保留，前端密钥列表直观展示「本机 / 局域网 / 外网·隧道」来源标签与 IP） |
 | **2026-12-23** | `v2026.12.23.9` | 稳定版 / 测试版 | **断连缓存回放（Cache Replay）12 项全链路重构与实机修复**（指纹纳入思考强度/画幅/抗截断防 `-low`/`-high` 撞键；命中回放免重复扣单 Key 限额但仍严查过期/禁用/白名单；真 16 MiB 滑动内存止损与非流式体积上限；先同步占位防并发双发；绕开 Starlette `BaseHTTPMiddleware` 吞断连缺陷实现非流式真实断连检测与 499 静默收尾；补齐 `/v1/responses` 与 `/v1/completions` 全模式接入；取消流与空回答不入缓存；关开关收尾自清；去除正常在线流误报日志；打通实时调用记录 `cache_replay_hit` 与前端「回放命中」徽章） |
 | **2026-12-23** | `v2026.12.23.8` | 稳定版 / 测试版 | **19 项核心修复 + 7 处全仓同类补漏 + CORS 204 协议修正**（全链路续期/导入/启用/激活彻底保留 429 额度冷却；OpenAI/Gemini 全入口按真实解析模型执行单 Key 限额防伪造模型名绕过；截断 JSPB 正文不再误判登录页 401；`/v1/responses` 真流式 `output_text` 与工具普通 JSON 数组修复；多账号探测遇 403 跳过不漏后续槽位；过期刷新指令出队不重发；假流式子任务账号回传；Docker 单文件挂载原子写降级；并发 401/429 不叠加升级；设置页 `yaml_hash` 乐观锁防覆盖新 Key；损坏 `config.yaml` 回退上次有效配置；重导保留人工验证标记；工具 `anyOf:[T,null]` 转 `nullable`；`/v1`/`/v1beta` CORS 放行 SDK 头且 204 空响应体；流式报错记真实状态码不重复记录；`/v1/images/generations` 接入调用记录） |
 | **2026-12-23** | `v2026.12.23.7` | 稳定版 / 测试版 | **32 项深度稳定性、协议兼容与容错修复**（回复含登录网址防误 401、400 工具名 captcha 防误封、同步保活保留 429 额度冷却、`registry.json` 损坏自动重建、部分档位拉模型失败保留旧缓存、原生假流式 15s 保活与缓存命中统计、工具图片拆 `inlineData`、真流式文图工具排序、`Responses` 工具后新开消息、别名防绕过单 Key 限额、Docker 更新前置检查、Netscape `#HttpOnly_` 与注释头处理、`config.yaml` 全量原子写入等） |
@@ -36,6 +37,14 @@
 ---
 
 ## 详细更新与修复记录
+
+### 2026-12-24 · `v2026.12.24.1`（稳定版 / 测试版）
+- **API Key 创建者 IP 记录与前端展示**（`activity_log.py`、`api_key_policy.py`、`routes_system.py`、`ApiKeyManagerCard.vue`）：
+  - 增强 `extract_client_ip()` 并新增 `normalize_client_ip()`：按 `CF-Connecting-IP` → `True-Client-IP` → `X-Forwarded-For` → `X-Real-IP` → `Forwarded` → `client.host` 提取真实来源 IP，本机回环（`::1`、`::ffff:127.0.0.1`、`localhost`）统一归一化为 `127.0.0.1`，局域网双栈地址自动剥离 `::ffff:` 前缀。
+  - 单个新建（`POST /api-keys`）与批量新建（`POST /api-keys/batch`）均持久化 `created_by_ip` 到 `config.yaml` 并记入后端日志；后续编辑或续期自动保留原始创建者 IP，历史旧 Key 兼容显示「创建IP: 未记录」。
+  - 前端密钥管理列表在「有效期 / 创建信息」列展示来源标签（**本机** / **局域网** / **外网/隧道**）与完整创建者 IP。
+
+---
 
 ### 2026-12-23 · `v2026.12.23.9`（稳定版 / 测试版）
 

@@ -91,26 +91,78 @@ def current_request_context() -> dict[str, Any]:
     return dict(_request_meta.get() or {})
 
 
+def normalize_client_ip(raw: str | None) -> str | None:
+    """规范化客户端 IP：剥离端口与 IPv6 映射前缀，本地回环统一归一化为 127.0.0.1。"""
+    if not raw:
+        return None
+    text = str(raw).strip().strip('"').strip("'")
+    if not text:
+        return None
+    # 处理 [IPv6]:port 或 [IPv6]
+    if text.startswith("["):
+        end = text.find("]")
+        if end > 1:
+            text = text[1:end].strip()
+    elif text.count(":") == 1 and "." in text:
+        # IPv4:port
+        host_part, port_part = text.rsplit(":", 1)
+        if port_part.isdigit():
+            text = host_part.strip()
+    if text.lower() == "localhost":
+        return "127.0.0.1"
+    # 剥离 IPv6 zone id（如 fe80::1%eth0）
+    zone_stripped = text.split("%", 1)[0]
+    try:
+        import ipaddress
+
+        ip_obj = ipaddress.ip_address(zone_stripped)
+        if isinstance(ip_obj, ipaddress.IPv6Address):
+            if ip_obj.ipv4_mapped is not None:
+                ip_obj = ip_obj.ipv4_mapped
+            elif ip_obj.is_loopback:
+                return "127.0.0.1"
+        if isinstance(ip_obj, ipaddress.IPv4Address) and str(ip_obj) == "127.0.0.1":
+            return "127.0.0.1"
+        return str(ip_obj)[:64]
+    except ValueError:
+        return text[:64]
+
+
 def extract_client_ip(request: Any) -> str | None:
-    """从 FastAPI/Starlette Request 中提取客户端 IP（优先反代/CF 头）。"""
+    """从 FastAPI/Starlette Request 中提取客户端真实 IP（优先隧道/反代头，本地统一为 127.0.0.1）。"""
     if request is None:
         return None
     headers = getattr(request, "headers", None)
     if headers is not None:
-        cf_ip = (headers.get("cf-connecting-ip") or "").strip()
-        if cf_ip:
-            return cf_ip[:64]
+        for hdr in ("cf-connecting-ip", "true-client-ip"):
+            val = (headers.get(hdr) or "").strip()
+            if val:
+                norm = normalize_client_ip(val)
+                if norm:
+                    return norm
         xff = (headers.get("x-forwarded-for") or "").strip()
         if xff:
-            first = xff.split(",", 1)[0].strip()
-            if first:
-                return first[:64]
+            for part in xff.split(","):
+                norm = normalize_client_ip(part)
+                if norm and norm.lower() != "unknown":
+                    return norm
         xri = (headers.get("x-real-ip") or "").strip()
         if xri:
-            return xri[:64]
+            norm = normalize_client_ip(xri)
+            if norm:
+                return norm
+        fwd = (headers.get("forwarded") or "").strip()
+        if fwd:
+            for item in fwd.split(","):
+                for kv in item.split(";"):
+                    k, sep, v = kv.strip().partition("=")
+                    if sep and k.strip().lower() == "for":
+                        norm = normalize_client_ip(v)
+                        if norm and norm.lower() != "unknown":
+                            return norm
     client = getattr(request, "client", None)
     host = getattr(client, "host", None) if client is not None else None
-    return str(host)[:64] if host else None
+    return normalize_client_ip(str(host)) if host else None
 
 
 def set_request_context(

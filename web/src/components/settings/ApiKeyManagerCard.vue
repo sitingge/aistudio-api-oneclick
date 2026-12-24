@@ -350,6 +350,34 @@ async function handleCreateKey() {
   }
 }
 
+function creatorIpMeta(ip?: string | null): { label: string; cls: string } | null {
+  const raw = (ip || '').trim()
+  if (!raw) return null
+  if (raw === '127.0.0.1' || raw === '::1' || raw.toLowerCase() === 'localhost') {
+    return {
+      label: '本机',
+      cls: 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700',
+    }
+  }
+  const isLan =
+    /^10\./.test(raw) ||
+    /^192\.168\./.test(raw) ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(raw) ||
+    /^169\.254\./.test(raw) ||
+    /^100\.(6[4-9]|[7-9]\d|1[0-1]\d|12[0-7])\./.test(raw) ||
+    /^(fc|fd|fe80:)/i.test(raw)
+  if (isLan) {
+    return {
+      label: '局域网',
+      cls: 'bg-sky-50 dark:bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-200/80 dark:border-sky-500/30',
+    }
+  }
+  return {
+    label: '外网/隧道',
+    cls: 'bg-violet-50 dark:bg-violet-500/15 text-violet-700 dark:text-violet-300 border-violet-200/80 dark:border-violet-500/30',
+  }
+}
+
 async function handleDeleteKey(item: ApiKeyItem) {
   if (confirm(`确定要删除 API Key "${item.name}" 吗？删除后使用该 Key 的客户端将无法访问。`)) {
     try {
@@ -590,7 +618,7 @@ async function handleDeleteKey(item: ApiKeyItem) {
               权限与限额 / 已用
             </th>
             <th class="py-3 px-3 whitespace-nowrap">
-              有效期 / 创建时间
+              有效期 / 创建信息
             </th>
             <th class="py-3 px-4 text-right whitespace-nowrap">
               操作
@@ -743,6 +771,25 @@ async function handleDeleteKey(item: ApiKeyItem) {
                 </div>
                 <div class="text-[10px] text-gray-400 font-mono">
                   {{ item.created_at || '配置文件导入' }}
+                </div>
+                <div
+                  v-if="item.created_by_ip"
+                  class="flex items-center gap-1 text-[10px] text-slate-500 dark:text-slate-400 font-mono"
+                  :title="`创建者 IP: ${item.created_by_ip}`"
+                >
+                  <span
+                    v-if="creatorIpMeta(item.created_by_ip)"
+                    :class="[
+                      'inline-flex items-center rounded border px-1 py-0 text-[9px] font-sans font-medium leading-4',
+                      creatorIpMeta(item.created_by_ip)!.cls,
+                    ]"
+                  >
+                    {{ creatorIpMeta(item.created_by_ip)!.label }}
+                  </span>
+                  <span>{{ item.created_by_ip }}</span>
+                </div>
+                <div v-else class="text-[10px] text-slate-400/70">
+                  创建IP: 未记录
                 </div>
               </div>
             </td>

@@ -193,6 +193,7 @@ def normalize_api_key_record(raw: Any) -> dict[str, Any] | None:
             "key": key_val,
             "name": "API Key",
             "created_at": "",
+            "created_by_ip": "",
             "expires_at": None,
             "enabled": True,
             "expired": False,
@@ -209,6 +210,7 @@ def normalize_api_key_record(raw: Any) -> dict[str, Any] | None:
         return None
     name_val = str(raw.get("name") or "API Key").strip() or "API Key"
     created_val = str(raw.get("created_at") or "").strip()
+    created_by_ip_val = str(raw.get("created_by_ip") or "").strip()[:64]
     expires_val = normalize_expires_at(raw.get("expires_at"))
     currently_expired = is_api_key_expired({"expires_at": expires_val})
     # 以到期时间为准：若未到期（含已续期或已改为永不过期），强制忽略历史残留的 expired 标记
@@ -250,6 +252,7 @@ def normalize_api_key_record(raw: Any) -> dict[str, Any] | None:
         "key": key_val,
         "name": name_val,
         "created_at": created_val,
+        "created_by_ip": created_by_ip_val,
         "expires_at": expires_val,
         "enabled": enabled_val,
         "expired": expired_val,
@@ -268,6 +271,9 @@ def serialize_api_key_record_for_yaml(record: dict[str, Any]) -> dict[str, Any]:
         "key": str(record.get("key") or ""),
         "created_at": str(record.get("created_at") or ""),
     }
+    created_by_ip_val = str(record.get("created_by_ip") or "").strip()
+    if created_by_ip_val:
+        out["created_by_ip"] = created_by_ip_val
     expires_val = normalize_expires_at(record.get("expires_at"))
     if expires_val:
         out["expires_at"] = expires_val

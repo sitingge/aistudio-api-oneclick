@@ -72,6 +72,7 @@ export interface ApiKeyItem {
   name: string
   key: string
   created_at?: string | null
+  created_by_ip?: string | null
   expires_at?: string | null
   enabled?: boolean
   allowed_models?: string[]
