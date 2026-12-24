@@ -74,6 +74,13 @@ router.beforeEach(async (to, _from, next) => {
 
   const isPublic = to.meta.public === true
 
+  if (!authStore.adminAccessAllowed) {
+    if (!isPublic) {
+      return next({ name: 'login', query: { redirect: to.fullPath } })
+    }
+    return next()
+  }
+
   if (authStore.authEnabled) {
     if (!authStore.token) {
       if (!isPublic) {

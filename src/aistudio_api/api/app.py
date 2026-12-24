@@ -628,16 +628,22 @@ async def http_exception_handler(_request: Request, exc: HTTPException) -> JSONR
             },
             headers=getattr(exc, "headers", None),
         )
+    error_body: dict[str, Any] = {
+        "code": code,
+        "message": msg,
+        "status": status_str,
+        "error_id": record["id"],
+    }
+    response_content: dict[str, Any] = {"error": error_body}
+    if isinstance(exc.detail, dict) and not _request.url.path.startswith("/v1beta/"):
+        if isinstance(exc.detail.get("message"), str) and exc.detail["message"].strip():
+            error_body["message"] = exc.detail["message"]
+        if isinstance(exc.detail.get("code"), str) and exc.detail["code"].strip():
+            error_body["reason"] = exc.detail["code"]
+        response_content["detail"] = exc.detail
     return JSONResponse(
         status_code=code,
-        content={
-            "error": {
-                "code": code,
-                "message": msg,
-                "status": status_str,
-                "error_id": record["id"],
-            }
-        },
+        content=response_content,
         headers=getattr(exc, "headers", None),
     )
 
@@ -927,11 +933,81 @@ if static_dir.is_dir():
 
 
 @app.get("/auth/check")
-async def auth_check():
-    """检查认证状态，用于前端判断是否需要登录。"""
+async def auth_check(request: Request):
+    """检查认证状态与后台 IP 黑白名单准入状态，供前端判断是否需要登录或申请访问。"""
+    from aistudio_api.application.admin_access import admin_access_store
     from aistudio_api.config import settings
+    from aistudio_api.infrastructure.utils.activity_log import extract_client_ip
 
-    return {"auth_enabled": settings.auth_enabled}
+    client_ip = extract_client_ip(request) or ""
+    decision = admin_access_store.evaluate(client_ip)
+    is_pending = bool(decision["is_pending"])
+    if not decision["allowed"] and decision["can_request_approval"]:
+        recorded = admin_access_store.record_pending_request(
+            client_ip,
+            user_agent=request.headers.get("user-agent") or "",
+            path="/auth/check",
+        )
+        if recorded is not None:
+            is_pending = True
+
+    return {
+        "auth_enabled": settings.auth_enabled,
+        "client_ip": decision["client_ip"],
+        "admin_access_allowed": bool(decision["allowed"]),
+        "admin_access_mode": decision["mode"],
+        "admin_access_code": decision["code"],
+        "admin_access_message": decision["message"],
+        "can_request_approval": bool(decision["can_request_approval"]),
+        "approval_pending": is_pending,
+    }
+
+
+@app.post("/auth/request-access")
+async def auth_request_access(request: Request):
+    """未在白名单中的访客提交后台访问申请（附带可选备注），等待管理员审批。"""
+    from aistudio_api.application.admin_access import admin_access_store
+    from aistudio_api.infrastructure.utils.activity_log import extract_client_ip
+
+    note = ""
+    try:
+        body = await request.json()
+        if isinstance(body, dict):
+            note = str(body.get("note") or "").strip()[:120]
+    except Exception:
+        note = ""
+
+    client_ip = extract_client_ip(request) or ""
+    decision = admin_access_store.evaluate(client_ip)
+    if decision["allowed"]:
+        return {
+            "ok": True,
+            "status": "allowed",
+            "client_ip": decision["client_ip"],
+            "message": "当前 IP 已有后台访问权限，请直接进入控制台",
+        }
+    if not decision["can_request_approval"]:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "message": decision["message"],
+                "code": decision["code"],
+                "client_ip": decision["client_ip"],
+                "can_request_approval": False,
+            },
+        )
+    admin_access_store.record_pending_request(
+        client_ip,
+        note=note,
+        user_agent=request.headers.get("user-agent") or "",
+        path="/auth/request-access",
+    )
+    return {
+        "ok": True,
+        "status": "pending",
+        "client_ip": decision["client_ip"],
+        "message": "已提交访问申请，请联系管理员在后台点击「同意」后刷新页面",
+    }
 
 
 @app.middleware("http")

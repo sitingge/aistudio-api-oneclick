@@ -5,6 +5,7 @@ import { systemApi } from '@/api/system.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import type { EnhancementsConfig, LiveModel } from '@/types/pool.ts'
 import type { SystemConfig } from '@/types/system.ts'
+import AdminAccessControlCard from '@/components/settings/AdminAccessControlCard.vue'
 import ApiKeyManagerCard from '@/components/settings/ApiKeyManagerCard.vue'
 import LogConfigCard from '@/components/settings/LogConfigCard.vue'
 import NetworkAccessCard from '@/components/settings/NetworkAccessCard.vue'
@@ -196,6 +197,7 @@ onMounted(() => {
 
     <!-- 分页 1：API 密钥与客户端接入 -->
     <div v-show="activeTab === 'access'" class="space-y-5">
+      <AdminAccessControlCard />
       <ApiKeyManagerCard />
       <NetworkAccessCard />
       <QuickApiExamples />

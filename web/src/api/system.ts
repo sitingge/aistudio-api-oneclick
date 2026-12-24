@@ -1,5 +1,7 @@
 import { request } from './client.ts'
 import type {
+  AdminAccessMode,
+  AdminAccessSnapshot,
   StatsResponse,
   RotationStatusResponse,
   ClearCooldownRequest,
@@ -191,6 +193,52 @@ export const systemApi = {
     const qs = channel ? `?channel=${encodeURIComponent(channel)}` : ''
     return request<SystemUpdateApplyResponse>(`/system/update/apply${qs}`, {
       method: 'POST',
+    })
+  },
+
+  getAdminAccess(): Promise<AdminAccessSnapshot> {
+    return request<AdminAccessSnapshot>('/admin/access')
+  },
+
+  updateAdminAccessSettings(payload: {
+    mode?: AdminAccessMode
+    always_allow_localhost?: boolean
+  }): Promise<AdminAccessSnapshot> {
+    return request<AdminAccessSnapshot>('/admin/access/settings', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    })
+  },
+
+  addAdminAccessRule(payload: {
+    list_type: 'whitelist' | 'blacklist'
+    ip: string
+    note?: string
+  }): Promise<AdminAccessSnapshot> {
+    return request<AdminAccessSnapshot>('/admin/access/rules', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+  },
+
+  removeAdminAccessRule(payload: {
+    list_type: 'whitelist' | 'blacklist'
+    ip: string
+  }): Promise<AdminAccessSnapshot> {
+    return request<AdminAccessSnapshot>('/admin/access/rules/remove', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+  },
+
+  decideAdminAccessPending(payload: {
+    ip: string
+    action: 'approve' | 'blacklist' | 'dismiss'
+    note?: string
+  }): Promise<AdminAccessSnapshot> {
+    return request<AdminAccessSnapshot>('/admin/access/pending/decide', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     })
   },
 }

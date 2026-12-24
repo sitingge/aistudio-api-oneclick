@@ -820,6 +820,111 @@ def _resolve_requested_expires_at(
     return None
 
 
+class AdminAccessSettingsRequest(BaseModel):
+    mode: Literal["off", "whitelist", "blacklist"] | None = None
+    always_allow_localhost: bool | None = None
+
+
+class AdminAccessRuleRequest(BaseModel):
+    list_type: Literal["whitelist", "blacklist"]
+    ip: str
+    note: str = ""
+
+
+class AdminAccessPendingDecideRequest(BaseModel):
+    ip: str
+    action: Literal["approve", "blacklist", "dismiss"]
+    note: str | None = None
+
+
+@protected_router.get("/admin/access")
+async def get_admin_access(request: Request) -> dict[str, Any]:
+    """读取后台访问黑白名单、模式与待审批访客列表。"""
+    from aistudio_api.application.admin_access import admin_access_store
+    from aistudio_api.infrastructure.utils.activity_log import extract_client_ip
+
+    return admin_access_store.get_snapshot(current_ip=extract_client_ip(request))
+
+
+@protected_router.put("/admin/access/settings")
+async def update_admin_access_settings(
+    req: AdminAccessSettingsRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """切换后台 IP 访问控制模式（关闭 / 仅白名单 / 黑名单拦截）及本机防锁死保护。"""
+    from aistudio_api.application.admin_access import admin_access_store
+    from aistudio_api.infrastructure.utils.activity_log import extract_client_ip
+
+    try:
+        return admin_access_store.update_settings(
+            mode=req.mode,
+            always_allow_localhost=req.always_allow_localhost,
+            operator_ip=extract_client_ip(request),
+        )
+    except ValueError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
+
+
+@protected_router.post("/admin/access/rules")
+async def add_admin_access_rule(
+    req: AdminAccessRuleRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """向后台白名单或黑名单添加精确 IP 或 CIDR 网段。"""
+    from aistudio_api.application.admin_access import admin_access_store
+    from aistudio_api.infrastructure.utils.activity_log import extract_client_ip
+
+    try:
+        return admin_access_store.add_rule(
+            list_type=req.list_type,
+            ip_or_cidr=req.ip,
+            note=req.note,
+            operator_ip=extract_client_ip(request),
+        )
+    except ValueError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
+
+
+@protected_router.post("/admin/access/rules/remove")
+@protected_router.delete("/admin/access/rules")
+async def remove_admin_access_rule(
+    request: Request,
+    req: AdminAccessRuleRequest = Body(...),
+) -> dict[str, Any]:
+    """从后台白名单或黑名单移除指定 IP 或网段。"""
+    from aistudio_api.application.admin_access import admin_access_store
+    from aistudio_api.infrastructure.utils.activity_log import extract_client_ip
+
+    try:
+        return admin_access_store.remove_rule(
+            list_type=req.list_type,
+            ip_or_cidr=req.ip,
+            operator_ip=extract_client_ip(request),
+        )
+    except ValueError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
+
+
+@protected_router.post("/admin/access/pending/decide")
+async def decide_admin_access_pending(
+    req: AdminAccessPendingDecideRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """审批待处理访客 IP：同意进白名单 / 拒绝并拉黑 / 忽略。"""
+    from aistudio_api.application.admin_access import admin_access_store
+    from aistudio_api.infrastructure.utils.activity_log import extract_client_ip
+
+    try:
+        return admin_access_store.decide_pending(
+            ip=req.ip,
+            action=req.action,
+            note=req.note,
+            operator_ip=extract_client_ip(request),
+        )
+    except ValueError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
+
+
 @protected_router.get("/api-keys", response_model=list[ApiKeyItemModel])
 async def list_api_keys() -> list[ApiKeyItemModel]:
     """获取 config.yaml 中配置的 API Keys 列表（先自动清理已过期 Key，返回含权限、限额、过期时间与实时用量）。"""

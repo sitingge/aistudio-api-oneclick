@@ -75,6 +75,29 @@ export async function request<T>(url: string, options: RequestInit = {}): Promis
   })
 
   if (!response.ok) {
+    let errorDetail = `请求失败 (${response.status})`
+    let errorCode = ''
+    try {
+      const errJson = await response.json()
+      if (errJson && typeof errJson.detail === 'string') {
+        errorDetail = errJson.detail
+      } else if (errJson && typeof errJson.detail === 'object' && errJson.detail !== null) {
+        if (typeof errJson.detail.message === 'string') {
+          errorDetail = errJson.detail.message
+        }
+        if (typeof errJson.detail.code === 'string') {
+          errorCode = errJson.detail.code
+        }
+      } else if (errJson && typeof errJson.error?.message === 'string') {
+        errorDetail = errJson.error.message
+      }
+      if (!errorCode && errJson && typeof errJson.error?.reason === 'string') {
+        errorCode = errJson.error.reason
+      }
+    } catch {
+      // ignore json parse error
+    }
+
     if (response.status === 401) {
       clearToken()
       if (onUnauthorizedHandler) {
@@ -83,19 +106,16 @@ export async function request<T>(url: string, options: RequestInit = {}): Promis
         const redirect = encodeURIComponent(window.location.pathname + window.location.search)
         window.location.href = `/login?redirect=${redirect}`
       }
+    } else if (
+      response.status === 403 &&
+      (errorCode === 'admin_ip_not_whitelisted' || errorCode === 'admin_ip_blacklisted')
+    ) {
+      if (typeof window !== 'undefined' && !window.location.pathname.startsWith('/login')) {
+        const redirect = encodeURIComponent(window.location.pathname + window.location.search)
+        window.location.href = `/login?redirect=${redirect}`
+      }
     }
 
-    let errorDetail = `请求失败 (${response.status})`
-    try {
-      const errJson = await response.json()
-      if (errJson && typeof errJson.detail === 'string') {
-        errorDetail = errJson.detail
-      } else if (errJson && typeof errJson.error?.message === 'string') {
-        errorDetail = errJson.error.message
-      }
-    } catch {
-      // ignore json parse error
-    }
     throw new ApiError(response.status, errorDetail)
   }
 

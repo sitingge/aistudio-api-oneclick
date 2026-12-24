@@ -61,7 +61,38 @@ def _safe_compare_digest(a: str, b: str) -> bool:
 
 
 def require_web_auth(request: Request) -> None:
-    """保护管理控制台路由 (通过环境变量 AISTUDIO_WEB_PASSWORD 配置密码)。"""
+    """保护管理控制台与密钥管理路由（IP 黑白名单 + 环境变量 AISTUDIO_WEB_PASSWORD）。"""
+    from aistudio_api.application.admin_access import admin_access_store
+    from aistudio_api.infrastructure.utils.activity_log import extract_client_ip
+
+    client_ip = extract_client_ip(request) or (
+        request.client.host if request.client else "unknown"
+    )
+    decision = admin_access_store.evaluate(client_ip)
+    if not decision["allowed"]:
+        if decision["can_request_approval"]:
+            admin_access_store.record_pending_request(
+                client_ip,
+                user_agent=request.headers.get("user-agent") or "",
+                path=request.url.path,
+            )
+        logger.warning(
+            "管理控制台 IP 访问被拦截: ip=%s, code=%s, path=%s",
+            client_ip,
+            decision["code"],
+            request.url.path,
+        )
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "message": decision["message"],
+                "code": decision["code"],
+                "client_ip": decision["client_ip"],
+                "can_request_approval": decision["can_request_approval"],
+                "pending": True if decision["can_request_approval"] else False,
+            },
+        )
+
     if not settings.auth_enabled:
         return
 
@@ -73,7 +104,6 @@ def require_web_auth(request: Request) -> None:
         and _safe_compare_digest(token, settings.web_password)
     ):
         return
-    client_ip = request.client.host if request.client else "unknown"
     logger.warning("管理控制台鉴权失败: 客户端=%s", client_ip)
     raise HTTPException(
         status_code=401,
