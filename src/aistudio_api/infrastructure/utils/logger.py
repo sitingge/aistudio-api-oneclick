@@ -77,6 +77,10 @@ class _RingLogHandler(logging.Handler):
             msg = record.getMessage()
             if record.exc_info:
                 msg = f"{msg}\n{logging.Formatter().formatException(record.exc_info)}"
+            try:
+                msg.encode("utf-8")
+            except UnicodeEncodeError:
+                msg = msg.encode("utf-8", errors="replace").decode("utf-8")
             ts = record.created or time.time()
             entry = {
                 "ts": ts,
@@ -158,20 +162,37 @@ def set_dump_to_file(enabled: bool | None) -> None:
     settings.dump_to_file = enabled if enabled is not None else _load_dump_to_file_env()
 
 
-def get_dump_dir() -> Path:
-    """获取或创建请求转储文件存放目录。"""
-    global _dump_dir_override
-    if _dump_dir_override:
-        p = Path(_dump_dir_override)
-        p.mkdir(parents=True, exist_ok=True)
-        return p
+def validate_safe_dump_dir(raw_dir: str | Path) -> Path:
+    """校验 dump_dir 必须位于 data 目录或项目 dumps 子目录内，严禁指向 static/ 或系统任意目录。"""
+    from aistudio_api.config import _PROJECT_ROOT, resolve_data_dir
 
+    candidate = Path(str(raw_dir).strip()).expanduser().resolve()
+    allowed_roots = (
+        resolve_data_dir().resolve(),
+        (_PROJECT_ROOT / "dumps").resolve(),
+    )
+    if not any(
+        candidate == root or candidate.is_relative_to(root)
+        for root in allowed_roots
+    ):
+        raise ValueError(
+            "dump_dir 仅允许位于 data/ 或 dumps/ 目录内（防止误写 static 静态目录或任意系统路径）"
+        )
+    return candidate
+
+
+def get_dump_dir() -> Path:
+    """获取或创建请求转储文件存放目录（强制约束在安全目录边界内）。"""
+    global _dump_dir_override
+    from aistudio_api.config import _PROJECT_ROOT, settings
+
+    default_dir = (_PROJECT_ROOT / "dumps").resolve()
+    candidates: list[str] = []
+    if _dump_dir_override:
+        candidates.append(_dump_dir_override)
     val = os.getenv("AISTUDIO_DUMP_DIR")
     if val and val.strip():
-        p = Path(val.strip())
-        p.mkdir(parents=True, exist_ok=True)
-        return p
-
+        candidates.append(val.strip())
     try:
         from aistudio_api.infrastructure.gateway.model_defaults import (
             get_configured_logging_settings,
@@ -180,36 +201,37 @@ def get_dump_dir() -> Path:
         cfg = get_configured_logging_settings()
         custom_dir = str(cfg.get("dump_dir") or "").strip()
         if custom_dir:
-            p = Path(custom_dir)
-            p.mkdir(parents=True, exist_ok=True)
-            return p
+            candidates.append(custom_dir)
     except Exception:
         pass
-
-    from aistudio_api.config import settings
-
     cfg_dir = getattr(settings, "dump_dir", None)
     if cfg_dir and str(cfg_dir).strip():
-        p = Path(str(cfg_dir).strip())
-        p.mkdir(parents=True, exist_ok=True)
-        return p
+        candidates.append(str(cfg_dir).strip())
 
-    default_dir = Path(__file__).resolve().parents[3] / "dumps"
+    for cand in candidates:
+        try:
+            safe_p = validate_safe_dump_dir(cand)
+            safe_p.mkdir(parents=True, exist_ok=True)
+            return safe_p
+        except Exception:
+            continue
+
     default_dir.mkdir(parents=True, exist_ok=True)
     return default_dir
 
 
 def set_dump_dir(dump_dir: str | Path | None) -> None:
-    """动态设置转储文件存放目录。"""
+    """动态设置转储文件存放目录（拒绝越界目录）。"""
     global _dump_dir_override
-    _dump_dir_override = str(dump_dir) if dump_dir is not None else None
     from aistudio_api.config import _PROJECT_ROOT, settings
 
-    settings.dump_dir = (
-        str(dump_dir)
-        if dump_dir is not None
-        else os.getenv("AISTUDIO_DUMP_DIR", str(_PROJECT_ROOT / "dumps"))
-    )
+    if dump_dir is not None and str(dump_dir).strip():
+        safe_p = validate_safe_dump_dir(dump_dir)
+        _dump_dir_override = str(safe_p)
+        settings.dump_dir = str(safe_p)
+    else:
+        _dump_dir_override = None
+        settings.dump_dir = os.getenv("AISTUDIO_DUMP_DIR", str(_PROJECT_ROOT / "dumps"))
 
 
 def is_debug_env_active() -> bool:
@@ -408,8 +430,15 @@ def get_logger(name: str = "aistudio") -> logging.Logger:
 dump_logger = get_logger("dump")
 
 _SENSITIVE_FIELD_RE = re.compile(
-    r"(?i)(authorization|api[_-]?key|cookie|set-cookie|token|secret|password|auth)"
+    r"(?i)(authorization|api[_-]?key|^key$|cookie|set-cookie|token|secret|password|auth)"
 )
+_URL_KEY_RE = re.compile(r"(?i)([?&](?:key|api_key|token)=)([^&#]+)")
+
+
+def _mask_url_secrets(raw_url: str) -> str:
+    if not raw_url:
+        return raw_url
+    return _URL_KEY_RE.sub(lambda m: f"{m.group(1)}***", raw_url)
 
 
 def _mask_sensitive_value(key: str, val: str) -> str:
@@ -460,6 +489,7 @@ def dump_request_exchange(
     """转储单次完整请求与响应详细信息。"""
     timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
 
+    safe_url = _mask_url_secrets(url)
     safe_headers = _mask_headers(headers)
     safe_query_params = _mask_query_params(query_params)
     header_lines = "\n".join(f"    {k}: {v}" for k, v in safe_headers.items())
@@ -529,21 +559,22 @@ def dump_request_exchange(
                 "timestamp": timestamp,
                 "iso_timestamp": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "method": method,
-                "url": url,
+                "url": safe_url,
                 "client": client,
                 "model": model,
                 "account_id": account_id,
                 "auth_user": auth_user,
-                "headers": headers,
+                # 仅落盘脱敏后的请求/响应头与查询参数，严禁把 Authorization / Cookie / API Key 明文写入磁盘
+                "headers": safe_headers,
                 "safe_headers": safe_headers,
-                "query_params": query_params,
+                "query_params": safe_query_params,
                 "safe_query_params": safe_query_params,
                 "body": parsed_body,
                 "raw_body": body_text,
                 "status_code": status_code,
                 "elapsed_ms": elapsed_ms,
                 "is_stream": is_stream,
-                "response_headers": response_headers if response_headers else {},
+                "response_headers": safe_resp_headers if response_headers else {},
                 "safe_response_headers": safe_resp_headers if response_headers else {},
                 "response_body": parsed_resp,
                 "raw_response_body": response_text,

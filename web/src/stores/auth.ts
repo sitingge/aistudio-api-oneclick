@@ -1,14 +1,16 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { authApi } from '@/api/auth.ts'
-import { getToken, setToken, clearToken } from '@/api/client.ts'
-import type { AdminAccessMode } from '@/types'
+import { ApiError, getToken, setToken, clearToken } from '@/api/client.ts'
+import type { AdminAccessMode, AdminAuthSource } from '@/types'
 
 export const useAuthStore = defineStore('auth', () => {
   const authEnabled = ref(false)
+  const authSource = ref<AdminAuthSource>('none')
   const token = ref(getToken())
   const checking = ref(false)
   const initialized = ref(false)
+  const networkUnavailable = ref(false)
 
   const clientIp = ref('')
   const adminAccessAllowed = ref(true)
@@ -22,7 +24,9 @@ export const useAuthStore = defineStore('auth', () => {
     checking.value = true
     try {
       const res = await authApi.checkAuth()
+      networkUnavailable.value = false
       authEnabled.value = res.auth_enabled
+      authSource.value = res.auth_source || (res.auth_enabled ? 'env' : 'none')
       clientIp.value = res.client_ip || ''
       adminAccessAllowed.value = res.admin_access_allowed !== false
       adminAccessMode.value = res.admin_access_mode || 'off'
@@ -30,6 +34,7 @@ export const useAuthStore = defineStore('auth', () => {
       adminAccessMessage.value = res.admin_access_message || ''
       canRequestApproval.value = Boolean(res.can_request_approval)
       approvalPending.value = Boolean(res.approval_pending)
+      initialized.value = true
 
       if (!adminAccessAllowed.value) {
         return false
@@ -46,16 +51,26 @@ export const useAuthStore = defineStore('auth', () => {
       try {
         await authApi.verifyToken(token.value)
         return true
-      } catch {
-        clearToken()
-        token.value = ''
-        return false
+      } catch (err: unknown) {
+        // 仅明确收到 HTTP 401 才判定密码失效并清除登录态；
+        // 断网 / 服务重启（fetch TypeError 或 502/503/504）保留本地 token，绝不把管理员踢回登录页！
+        if (err instanceof ApiError && err.status === 401) {
+          clearToken()
+          token.value = ''
+          return false
+        }
+        if (err instanceof ApiError && err.status === 403) {
+          return false
+        }
+        networkUnavailable.value = true
+        return true
       }
     } catch {
-      return false
+      // /auth/check 本身因断网或服务重启失败：保持既有登录态且不把 initialized 误锁为免密
+      networkUnavailable.value = true
+      return Boolean(token.value) || !authEnabled.value
     } finally {
       checking.value = false
-      initialized.value = true
     }
   }
 
@@ -67,9 +82,14 @@ export const useAuthStore = defineStore('auth', () => {
       await authApi.verifyToken(trimmed)
       setToken(trimmed)
       token.value = trimmed
+      networkUnavailable.value = false
       return true
-    } catch {
-      return false
+    } catch (err: unknown) {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        return false
+      }
+      // 网络断开或 5xx 重启异常向上抛出，让登录页给出准确的网络异常提示而非误报密码错误
+      throw err
     }
   }
 
@@ -86,9 +106,11 @@ export const useAuthStore = defineStore('auth', () => {
 
   return {
     authEnabled,
+    authSource,
     token,
     checking,
     initialized,
+    networkUnavailable,
     clientIp,
     adminAccessAllowed,
     adminAccessMode,

@@ -168,9 +168,18 @@ async def refresh_account(
     if not before:
         record_account(account_id, ok=False, error="Cookie 为空")
         return {"ok": False, "error": "Cookie 为空"}
+    expected_cookie_id = account.cookie_id or None
 
     session = runtime_state.client.session if runtime_state.client else None
     result = await account_service.rotate_account_cookies(account_id, session)
+    if result.get("stale") or not account_service.is_cookie_generation_current(
+        account_id, expected_cookie_id
+    ):
+        logger.info(
+            "续期过程中检测到账号凭据已重新导入（cookie_id 变化），放弃旧 Cookie 回写: account=%s",
+            account_id,
+        )
+        return {"ok": True, "stale": True, "changed": False, "note": "检测到新导入凭证，已跳过旧续期回写"}
     status = int(result.get("status") or 0)
     changed = bool(result.get("updated"))
     ok = bool(result.get("ok"))
@@ -184,12 +193,19 @@ async def refresh_account(
 
     refreshed = load_cookies_from_auth_file(auth_path) if auth_path else {}
     warm = await warmup_aistudio_session(refreshed or before)
+    if not account_service.is_cookie_generation_current(account_id, expected_cookie_id):
+        logger.info(
+            "预热探活期间检测到账号凭据已重新导入，放弃旧 Cookie 合并回写: account=%s",
+            account_id,
+        )
+        return {"ok": True, "stale": True, "changed": False, "note": "检测到新导入凭证，已跳过旧续期回写"}
     warm_updated = list(warm.get("updated") or [])
     if warm_updated:
         account_service.update_account_cookies(
             account_id=account_id,
             new_cookies={k: (refreshed or before).get(k, "") for k in warm_updated},
             rotated_at=time.time(),
+            expected_cookie_id=expected_cookie_id,
         )
         changed = True
     if warm.get("alive") is False:
@@ -199,13 +215,21 @@ async def refresh_account(
     note = None
     if not ok:
         # 轮换失败时用一次轻量探活确认会话是不是真的死了
-        alive, probe_note = await probe_aistudio_session(before)
+        alive, probe_note = await probe_aistudio_session(refreshed or before)
         note = probe_note
-        if alive:
+        probe_failed_network = bool(
+            isinstance(probe_note, str) and probe_note.startswith("probe_error:")
+        )
+        if alive and not probe_failed_network:
             # 某些无 LSID 的导入格式 RotateCookies 会跳过，但 aistudio 会话本身依然存活
             ok = True
             status = int(warm.get("status") or 200)
             note = f"轮换跳过/返回 {result.get('skipped') or status}，但页面会话探活正常"
+        elif probe_failed_network:
+            # 断网或代理不通时探活本身失败，绝不能误判成续期成功！
+            ok = False
+            status = 0
+            note = f"网络异常，无法连接 Google 验证会话：{probe_note}"
         else:
             ok = False
             note = f"会话已失效：{probe_note or '探活失败'}"
@@ -218,9 +242,7 @@ async def refresh_account(
             if extension_bridge.is_connected():
                 rec = await recover_session_on_401(
                     account_id=account_id,
-                    cookie_id=getattr(acc_meta, "cookie_id", None)
-                    if "acc_meta" in locals() and acc_meta is not None
-                    else None,
+                    cookie_id=expected_cookie_id,
                     local_reason=f"keepalive_{reason}",
                     tab_reason=f"keepalive_{reason}_tab",
                     allow_tab_fallback=bool(force or reason != "startup"),
@@ -245,12 +267,13 @@ async def refresh_account(
         st = runtime_state.rotator.get_account_stats(account_id)
         if st is not None and st.session_expired:
             runtime_state.rotator.clear_cooldown(account_id, preserve_drip=True)
-    if ok:
-        # 刷新账号的 last_rotated_at，避免 Age 显示一直变老
+    if ok and account_service.is_cookie_generation_current(account_id, expected_cookie_id):
+        # 刷新账号的 last_rotated_at，避免 Age 显示一直变老（仅在代际未变更时回写）
         account_service.update_account_cookies(
             account_id=account_id,
             new_cookies=load_cookies_from_auth_file(auth_path) or before,
             rotated_at=time.time(),
+            expected_cookie_id=expected_cookie_id,
         )
     # 如果账号停在被标记失效状态，续期成功时同时记入日志与解除冷却
     record_account(
@@ -403,7 +426,15 @@ async def refresh_all(
             _state["changed"],
             _state["last_duration_ms"],
         )
-        return {"ok": True, "results": results, "summary": snapshot()["last_run_text"]}
+        overall_ok = not (_state["failed"] > 0 and _state["ok"] == 0)
+        return {
+            "ok": overall_ok,
+            "ok_count": _state["ok"],
+            "skipped_count": _state["skipped"],
+            "failed_count": _state["failed"],
+            "results": results,
+            "summary": snapshot()["last_run_text"],
+        }
     finally:
         with _lock:
             _state["running"] = False
@@ -419,20 +450,39 @@ def allow_browser_attempt(account_id: str) -> bool:
     return True
 
 
+def _safe_interval_minutes(raw: Any, default: float, minimum: float) -> float:
+    import math
+
+    if isinstance(raw, bool) or raw is None:
+        return max(minimum, default)
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return max(minimum, default)
+    if not math.isfinite(val) or val <= 0:
+        return max(minimum, default)
+    return max(minimum, val)
+
+
 async def silent_browser_keepalive_loop() -> None:
     """真实浏览器扩展静默保活：定时通知扩展在后台无感知刷新一次 PG，并只更新号池已有账号。"""
+    import contextlib
+
     from aistudio_api.infrastructure.browser import extension_bridge
     from aistudio_api.infrastructure.gateway.model_defaults import (
         get_configured_cookie_keepalive,
     )
 
     await asyncio.sleep(30.0)
+    wake = _get_keepalive_wake()
     while True:
         cfg = get_configured_cookie_keepalive()
-        mode = str(cfg.get("browser_mode") or "hidden")
-        interval = max(3.0, float(cfg.get("browser_interval_minutes", 10) or 10))
+        raw_mode = cfg.get("browser_mode")
+        mode = "off" if raw_mode is False else str(raw_mode or "off").strip().lower()
+        interval = _safe_interval_minutes(cfg.get("browser_interval_minutes"), 60.0, 3.0)
         if not cfg.get("enabled", True) or mode == "off":
-            await asyncio.sleep(120.0)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(wake.wait(), timeout=120.0)
             continue
         try:
             if extension_bridge.is_connected():
@@ -451,7 +501,8 @@ async def silent_browser_keepalive_loop() -> None:
             raise
         except Exception as exc:
             logger.warning("扩展无感知保活异常: %s", exc)
-        await asyncio.sleep(interval * 60.0)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(wake.wait(), timeout=interval * 60.0)
 
 
 async def bootstrap_browser_cookies_on_startup() -> dict[str, Any]:
@@ -545,7 +596,7 @@ async def keepalive_loop() -> None:
 
     cfg = get_configured_cookie_keepalive()
     if cfg.get("enabled", True):
-        interval = max(60.0, float(cfg.get("interval_minutes", 5)) * 60.0)
+        interval = _safe_interval_minutes(cfg.get("interval_minutes"), 60.0, 1.0) * 60.0
         logger.info("Cookie 自动保活已启动: 每 %.0f 分钟续期一次", interval / 60)
         await asyncio.sleep(3.0)
         try:
@@ -566,7 +617,7 @@ async def keepalive_loop() -> None:
     while True:
         cfg = get_configured_cookie_keepalive()
         enabled = bool(cfg.get("enabled", True))
-        interval = max(60.0, float(cfg.get("interval_minutes", 5)) * 60.0)
+        interval = _safe_interval_minutes(cfg.get("interval_minutes"), 60.0, 1.0) * 60.0
         wake.clear()
         woken = False
         with contextlib.suppress(TimeoutError):

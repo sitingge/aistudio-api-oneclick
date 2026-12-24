@@ -48,6 +48,7 @@ class RuntimeState:
     _save_task: object | None = field(default=None, repr=False)
     uvicorn_server: object | None = field(default=None, repr=False)
     listen_port: int | None = None
+    listen_host: str | None = None
 
     def __post_init__(self) -> None:
         self.load_stats()
@@ -137,7 +138,12 @@ class RuntimeState:
         usage: dict[str, object] | None = None,
         finish_reason: str | None = None,
     ) -> None:
-        stats = self.model_stats[model]
+        clean_model = str(model or "unknown")
+        try:
+            clean_model.encode("utf-8")
+        except UnicodeEncodeError:
+            clean_model = clean_model.encode("utf-8", errors="replace").decode("utf-8")
+        stats = self.model_stats[clean_model]
         stats.requests += 1
         stats.last_used = datetime.now(UTC).isoformat()
 

@@ -6,7 +6,8 @@ set -euo pipefail
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 cd "$PROJECT_ROOT"
 
-PORT="${AISTUDIO_PORT:-8080}"
+PORT="${AISTUDIO_PORT:-}"
+HOST="${AISTUDIO_HOST:-}"
 ACTION="server"
 CHANNEL=""
 PROXY_ARGS=()
@@ -15,6 +16,10 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --port)
       PORT="$2"
+      shift 2
+      ;;
+    --host)
+      HOST="$2"
       shift 2
       ;;
     --proxy)
@@ -37,7 +42,8 @@ while [ "$#" -gt 0 ]; do
     -h|--help)
       cat <<'EOF'
 用法: bash start.sh [选项]
-  --port <端口>          指定监听端口 (默认 8080，也可通过 AISTUDIO_PORT 设置)
+  --port <端口>          指定监听端口 (默认读取 config.yaml server.port 或 8080，也可通过 AISTUDIO_PORT 设置)
+  --host <地址>          指定监听地址 (默认读取 config.yaml server.host 或 0.0.0.0，公网反代推荐 127.0.0.1)
   --proxy <URL>          指定代理地址 (如 http://127.0.0.1:7897)
   --channel <通道>       配合更新命令指定通道: stable (稳定版) 或 beta (测试版)
   --check-update         检查 GitHub Releases 上游是否有新版本
@@ -108,8 +114,41 @@ if [ ! -f "${PROJECT_ROOT}/config.yaml" ] && [ -f "${PROJECT_ROOT}/defaults/conf
   echo "[start] 已初始化默认配置: config.yaml"
 fi
 
-echo "[start] 正在启动 aistudio-api (端口: ${PORT}, 管理面板: http://localhost:${PORT})..."
-if [ -x "$VENV_PY" ]; then
-  exec "$VENV_PY" main.py server --port "${PORT}"
+# 若未通过命令行或环境变量指定端口/地址，从 config.yaml 的 server 段读取自定义配置
+CFG_FILE="${AISTUDIO_CONFIG_FILE:-${PROJECT_ROOT}/config.yaml}"
+if [ -f "$CFG_FILE" ] && { [ -z "$PORT" ] || [ -z "$HOST" ]; }; then
+  PY_CFG="$VENV_PY"
+  if [ ! -x "$PY_CFG" ]; then
+    PY_CFG="$(command -v python3 || command -v python || true)"
+  fi
+  if [ -n "$PY_CFG" ]; then
+    PARSED_LISTEN="$("$PY_CFG" - "$CFG_FILE" <<'PYEOF' 2>/dev/null || true
+import sys
+try:
+    import yaml
+    with open(sys.argv[1], "r", encoding="utf-8") as f:
+        data = yaml.safe_load(f) or {}
+    srv = data.get("server") if isinstance(data, dict) else {}
+    if isinstance(srv, dict):
+        p = srv.get("port")
+        h = srv.get("host")
+        print(f"{p if p is not None else ''}|{h if h is not None else ''}")
+except Exception:
+    pass
+PYEOF
+)"
+    CFG_PORT="${PARSED_LISTEN%%|*}"
+    CFG_HOST="${PARSED_LISTEN#*|}"
+    if [ -z "$PORT" ] && [ -n "$CFG_PORT" ]; then PORT="$CFG_PORT"; fi
+    if [ -z "$HOST" ] && [ -n "$CFG_HOST" ]; then HOST="$CFG_HOST"; fi
+  fi
 fi
-exec uv run --no-sync python main.py server --port "${PORT}"
+
+PORT="${PORT:-8080}"
+HOST="${HOST:-0.0.0.0}"
+
+echo "[start] 正在启动 aistudio-api (监听: ${HOST}:${PORT}, 管理面板: http://localhost:${PORT})..."
+if [ -x "$VENV_PY" ]; then
+  exec "$VENV_PY" main.py server --host "${HOST}" --port "${PORT}"
+fi
+exec uv run --no-sync python main.py server --host "${HOST}" --port "${PORT}"

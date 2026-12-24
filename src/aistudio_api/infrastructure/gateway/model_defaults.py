@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
+import threading
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -721,24 +724,64 @@ def _default_config() -> dict[str, object]:
     }
 
 
+CONFIG_FILE_LOCK = threading.RLock()
 _CONFIG_CACHE: dict[str, tuple[float, dict[str, object]]] = {}
 _LAST_GOOD_CONFIG: dict[str, dict[str, object]] = {}
+_CONFIG_LOAD_ERROR: dict[str, str] = {}
 _API_KEYS_CACHE: dict[str, tuple[float, frozenset[str], list[dict[str, Any]]]] = {}
+
+
+def is_config_corrupted(
+    config_path: str | os.PathLike[str] | None = None,
+) -> tuple[bool, str | None]:
+    """检查 config.yaml 是否处于启动损坏且无有效回退配置的状态（用于防止 Fail-Open 免密）。"""
+    resolved = _resolve_config_path(config_path)
+    path_key = str(resolved.resolve())
+    _load_yaml_config(resolved)
+    err = _CONFIG_LOAD_ERROR.get(path_key)
+    return (True, err) if err else (False, None)
+
+
+def load_yaml_dict_for_write(
+    config_path: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """写回 config.yaml 前严格解析原文件：若磁盘文件存在但语法损坏或顶层非字典，拒绝覆盖以防清空原配置。"""
+    resolved = _resolve_config_path(config_path)
+    if not resolved.exists():
+        return {}
+    raw_text = resolved.read_text(encoding="utf-8")
+    if not raw_text.strip():
+        return {}
+    try:
+        parsed = yaml.safe_load(raw_text)
+    except yaml.YAMLError as exc:
+        raise ValueError(
+            f"config.yaml 存在 YAML 语法错误，已中止写入以防清空原配置，请先在 YAML 源码页修复: {exc}"
+        ) from exc
+    if parsed is None:
+        return {}
+    if not isinstance(parsed, dict):
+        raise ValueError(
+            f"config.yaml 顶层结构非法（应为字典，实际为 {type(parsed).__name__}），已中止写入以防覆盖原配置"
+        )
+    return dict(parsed)
 
 
 def invalidate_config_cache() -> None:
     """Clear in-memory configuration and API keys cache."""
     _CONFIG_CACHE.clear()
     _API_KEYS_CACHE.clear()
+    _CONFIG_LOAD_ERROR.clear()
     _compiled_profiles.cache_clear()
     _compiled_model_overrides.cache_clear()
 
 
 def _load_yaml_config(config_path: Path) -> dict[str, object]:
+    path_key = str(config_path.resolve())
     if not config_path.exists():
+        _CONFIG_LOAD_ERROR.pop(path_key, None)
         return _default_config()
 
-    path_key = str(config_path.resolve())
     try:
         mtime = config_path.stat().st_mtime
     except OSError:
@@ -761,7 +804,9 @@ def _load_yaml_config(config_path: Path) -> dict[str, object]:
         )
         fallback = _LAST_GOOD_CONFIG.get(path_key)
         if fallback is not None:
+            _CONFIG_LOAD_ERROR.pop(path_key, None)
             return dict(fallback)
+        _CONFIG_LOAD_ERROR[path_key] = f"YAML 语法解析失败: {exc}"
         return _default_config()
 
     if loaded is None:
@@ -776,7 +821,9 @@ def _load_yaml_config(config_path: Path) -> dict[str, object]:
         )
         fallback = _LAST_GOOD_CONFIG.get(path_key)
         if fallback is not None:
+            _CONFIG_LOAD_ERROR.pop(path_key, None)
             return dict(fallback)
+        _CONFIG_LOAD_ERROR[path_key] = f"顶层结构非法: {type(loaded).__name__}"
         return _default_config()
 
     merged: dict[str, object] = _default_config()
@@ -791,23 +838,42 @@ def _load_yaml_config(config_path: Path) -> dict[str, object]:
         merged["model_defaults"] = merged_model_defaults
     _CONFIG_CACHE[path_key] = (mtime, merged)
     _LAST_GOOD_CONFIG[path_key] = merged
+    _CONFIG_LOAD_ERROR.pop(path_key, None)
+    # 文件 mtime 变更重载时同步清理已编译模型规则缓存，保证手工修改 config.yaml 立即热生效无需重启
+    _compiled_profiles.cache_clear()
+    _compiled_model_overrides.cache_clear()
     return merged
 
 
 @lru_cache(maxsize=8)
 def _compiled_profiles(config_path: str) -> tuple[ModelProfile, ...]:
+    import logging
+
     config = _load_yaml_config(Path(config_path))
     raw_md = config.get("model_defaults")
     model_defaults = raw_md if isinstance(raw_md, dict) else {}
     raw_profiles = model_defaults.get("profiles")
     profiles_list = raw_profiles if isinstance(raw_profiles, list) else []
-    return tuple(
-        _profile_from_mapping(item) for item in profiles_list if isinstance(item, dict)
-    )
+    compiled: list[ModelProfile] = []
+    for idx, item in enumerate(profiles_list):
+        if not isinstance(item, dict):
+            continue
+        try:
+            compiled.append(_profile_from_mapping(item))
+        except Exception as exc:
+            logging.getLogger("aistudio.model_defaults").warning(
+                "忽略格式非法的 model_defaults.profiles[%d] (%s): %s",
+                idx,
+                item.get("name"),
+                exc,
+            )
+    return tuple(compiled)
 
 
 @lru_cache(maxsize=8)
 def _compiled_model_overrides(config_path: str) -> dict[str, ModelDefaults]:
+    import logging
+
     config = _load_yaml_config(Path(config_path))
     raw_md = config.get("model_defaults")
     model_defaults = raw_md if isinstance(raw_md, dict) else {}
@@ -815,9 +881,18 @@ def _compiled_model_overrides(config_path: str) -> dict[str, ModelDefaults]:
     models_dict = raw_models if isinstance(raw_models, dict) else {}
     overrides: dict[str, ModelDefaults] = {}
     for model_name, raw_defaults in models_dict.items():
-        overrides[_normalize_model_name(str(model_name))] = _defaults_from_mapping(
-            raw_defaults if isinstance(raw_defaults, dict) else {}
-        )
+        if not isinstance(raw_defaults, dict):
+            continue
+        try:
+            overrides[_normalize_model_name(str(model_name))] = _defaults_from_mapping(
+                raw_defaults
+            )
+        except Exception as exc:
+            logging.getLogger("aistudio.model_defaults").warning(
+                "忽略格式非法的 model_defaults.models.%s: %s",
+                model_name,
+                exc,
+            )
     return overrides
 
 
@@ -875,14 +950,25 @@ def get_configured_api_key_items(
     raw_keys = config.get("api_keys")
     items: list[dict[str, Any]] = []
     if isinstance(raw_keys, list):
-        for k in raw_keys:
-            norm = normalize_api_key_record(k)
+        for idx, k in enumerate(raw_keys):
+            try:
+                norm = normalize_api_key_record(k)
+            except Exception as exc:
+                import logging
+
+                logging.getLogger("aistudio.model_defaults").warning(
+                    "跳过解析异常的 api_keys[%d]: %s", idx, exc
+                )
+                continue
             if norm is not None:
                 items.append(norm)
     elif isinstance(raw_keys, str):
         for line in raw_keys.splitlines():
             for part in line.split(","):
-                norm = normalize_api_key_record(part)
+                try:
+                    norm = normalize_api_key_record(part)
+                except Exception:
+                    continue
                 if norm is not None:
                     items.append(norm)
 
@@ -895,7 +981,8 @@ def get_configured_api_key_items(
         and item.get("enabled", True) is not False
         and not is_api_key_expired(item)
     )
-    _API_KEYS_CACHE[path_key] = (mtime, keys_set, items)
+    if not _CONFIG_LOAD_ERROR.get(path_key):
+        _API_KEYS_CACHE[path_key] = (mtime, keys_set, items)
     return items
 
 
@@ -948,33 +1035,28 @@ def update_configured_logging_settings(
 ) -> dict[str, object]:
     """更新 config.yaml 中的 logging 设置并刷新缓存。"""
     resolved_path = _resolve_config_path(config_path)
-    content = (
-        resolved_path.read_text(encoding="utf-8") if resolved_path.exists() else ""
-    )
-    parsed = yaml.safe_load(content) or {}
-    if not isinstance(parsed, dict):
-        parsed = {}
+    with CONFIG_FILE_LOCK:
+        parsed = load_yaml_dict_for_write(resolved_path)
+        raw_logging = parsed.get("logging")
+        logging_dict = dict(raw_logging) if isinstance(raw_logging, dict) else {}
+        if level is not None:
+            logging_dict["level"] = level.strip().upper()
+        if dump_requests is not None:
+            logging_dict["dump_requests"] = dump_requests
+        if dump_to_file is not None:
+            logging_dict["dump_to_file"] = dump_to_file
+        if dump_dir is not None:
+            logging_dict["dump_dir"] = dump_dir
 
-    raw_logging = parsed.get("logging")
-    logging_dict = dict(raw_logging) if isinstance(raw_logging, dict) else {}
-    if level is not None:
-        logging_dict["level"] = level.strip().upper()
-    if dump_requests is not None:
-        logging_dict["dump_requests"] = dump_requests
-    if dump_to_file is not None:
-        logging_dict["dump_to_file"] = dump_to_file
-    if dump_dir is not None:
-        logging_dict["dump_dir"] = dump_dir
+        parsed["logging"] = logging_dict
+        from aistudio_api.infrastructure.utils.common import atomic_write_text
 
-    parsed["logging"] = logging_dict
-    from aistudio_api.infrastructure.utils.common import atomic_write_text
-
-    atomic_write_text(
-        resolved_path,
-        yaml.dump(parsed, allow_unicode=True, sort_keys=False),
-    )
-    invalidate_config_cache()
-    return logging_dict
+        atomic_write_text(
+            resolved_path,
+            yaml.dump(parsed, allow_unicode=True, sort_keys=False),
+        )
+        invalidate_config_cache()
+        return logging_dict
 
 
 # ─── 订阅层级每日软额度 (Tier Quotas) 与预设方案 (Presets) ───
@@ -1024,20 +1106,23 @@ def resolve_tier_quota_limits(
     normalized_model = _normalize_model_name(model) if model else ""
     quotas = get_configured_tier_quotas(config_path)
 
-    # 1. 解析层级基础规则
-    clean_tier = (tier or "Free").strip()
+    # 1. 解析层级基础规则（兼容 YAML 未加引号数字档位名，避免 .lower() 报错）
+    clean_tier = str(tier or "Free").strip()
     if clean_tier not in quotas or clean_tier == "overrides":
         matched_key = None
         for k in quotas:
-            if k != "overrides" and k.lower() == clean_tier.lower():
+            k_str = str(k).strip()
+            if k_str != "overrides" and k_str.lower() == clean_tier.lower():
                 matched_key = k
                 break
-        if matched_key:
+        if matched_key is not None:
             clean_tier = matched_key
         elif "Free" in quotas:
             clean_tier = "Free"
         else:
-            clean_tier = next((k for k in quotas if k != "overrides"), "Free")
+            clean_tier = next(
+                (k for k in quotas if str(k).strip() != "overrides"), "Free"
+            )
 
     tier_rules = quotas.get(clean_tier)
     base_limits = TierQuotaLimits(daily_limit=20, daily_token_limit=None)
@@ -1466,6 +1551,147 @@ def validate_config_sections(parsed: dict[str, object]) -> None:
                         f"enhancements.model_catalog.{dict_key} 必须是字典结构"
                     )
 
+    # 校验 model_defaults（防止把无法编译的错误规则保存进 config.yaml 导致后续全部调用失败）
+    if "model_defaults" in parsed and parsed["model_defaults"] is not None:
+        md = parsed["model_defaults"]
+        if not isinstance(md, dict):
+            raise ValueError("model_defaults 必须是字典结构")
+        raw_profiles = md.get("profiles")
+        if raw_profiles is not None:
+            if not isinstance(raw_profiles, list):
+                raise ValueError("model_defaults.profiles 必须是列表结构")
+            for idx, item in enumerate(raw_profiles):
+                if not isinstance(item, dict):
+                    raise ValueError(f"model_defaults.profiles[{idx}] 必须是字典对象（不能留空）")
+                raw_match = item.get("match")
+                if raw_match is not None:
+                    if not isinstance(raw_match, dict):
+                        raise ValueError(f"model_defaults.profiles[{idx}].match 必须是字典结构")
+                    for mk in ("contains", "prefixes", "exact"):
+                        mv = raw_match.get(mk)
+                        if mv is not None and (
+                            not isinstance(mv, list)
+                            or not all(isinstance(x, str) for x in mv)
+                        ):
+                            raise ValueError(
+                                f"model_defaults.profiles[{idx}].match.{mk} 必须是字符串列表"
+                            )
+                try:
+                    _profile_from_mapping(item)
+                except Exception as exc:
+                    raise ValueError(
+                        f"model_defaults.profiles[{idx}] ({item.get('name') or '未命名'}) 规则无效: {exc}"
+                    ) from exc
+        raw_models = md.get("models")
+        if raw_models is not None:
+            if not isinstance(raw_models, dict):
+                raise ValueError("model_defaults.models 必须是字典结构")
+            for m_key, m_val in raw_models.items():
+                if m_val is None:
+                    continue
+                if not isinstance(m_val, dict):
+                    raise ValueError(f"model_defaults.models.{m_key} 必须是字典对象")
+                try:
+                    _defaults_from_mapping(m_val)
+                except Exception as exc:
+                    raise ValueError(
+                        f"model_defaults.models.{m_key} 规则无效: {exc}"
+                    ) from exc
+
+    # 校验 cookie_keepalive（防止把保活间隔写成文字导致后台续期任务崩溃）
+    if "cookie_keepalive" in parsed and parsed["cookie_keepalive"] is not None:
+        ck = parsed["cookie_keepalive"]
+        if not isinstance(ck, dict):
+            raise ValueError("cookie_keepalive 必须是字典结构")
+        for num_key, lo, hi in (
+            ("interval_minutes", 1.0, 240.0),
+            ("browser_interval_minutes", 3.0, 720.0),
+            ("extension_interval_minutes", 1.0, 240.0),
+        ):
+            if num_key in ck and ck[num_key] is not None:
+                v = ck[num_key]
+                if (
+                    isinstance(v, bool)
+                    or not isinstance(v, (int, float))
+                    or not math.isfinite(float(v))
+                    or float(v) < lo
+                    or float(v) > hi
+                ):
+                    raise ValueError(
+                        f"cookie_keepalive.{num_key} 必须是 {lo:g}~{hi:g} 之间的数字"
+                    )
+        if "browser_mode" in ck and ck["browser_mode"] is not None:
+            bm = ck["browser_mode"]
+            if bm is not False and (
+                not isinstance(bm, str)
+                or bm.strip() not in ("off", "hidden", "headless")
+            ):
+                raise ValueError(
+                    "cookie_keepalive.browser_mode 必须是 'off'、'hidden' 或 'headless'"
+                )
+
+    # 校验 api_keys 与 api_key_templates 限额与过期时间（禁止写错静默变成不限制或时间戳溢出）
+    from aistudio_api.application.api_key_policy import (
+        parse_expires_at,
+        validate_strict_non_negative_int,
+    )
+
+    if "api_keys" in parsed and parsed["api_keys"] is not None:
+        raw_ak = parsed["api_keys"]
+        if not isinstance(raw_ak, (list, str)):
+            raise ValueError("api_keys 必须是列表或字符串")
+        if isinstance(raw_ak, list):
+            for idx, entry in enumerate(raw_ak):
+                if isinstance(entry, str):
+                    continue
+                if not isinstance(entry, dict):
+                    raise ValueError(f"api_keys[{idx}] 必须是字符串或字典对象")
+                for lf in ("rpm_limit", "daily_limit", "total_limit"):
+                    if lf in entry and entry[lf] is not None:
+                        validate_strict_non_negative_int(entry[lf], f"api_keys[{idx}].{lf}")
+                if "model_limits" in entry and entry["model_limits"] is not None:
+                    ml = entry["model_limits"]
+                    if not isinstance(ml, dict):
+                        raise ValueError(f"api_keys[{idx}].model_limits 必须是字典结构")
+                    for mk, mv in ml.items():
+                        if not isinstance(mv, dict):
+                            raise ValueError(
+                                f"api_keys[{idx}].model_limits.{mk} 必须是字典对象"
+                            )
+                        for lf in ("rpm_limit", "daily_limit", "total_limit"):
+                            if lf in mv and mv[lf] is not None:
+                                validate_strict_non_negative_int(
+                                    mv[lf], f"api_keys[{idx}].model_limits.{mk}.{lf}"
+                                )
+                if "expires_at" in entry and entry["expires_at"] is not None and str(entry["expires_at"]).strip():
+                    parse_expires_at(entry["expires_at"], strict=True)
+
+    if "api_key_templates" in parsed and parsed["api_key_templates"] is not None:
+        raw_tpls = parsed["api_key_templates"]
+        if not isinstance(raw_tpls, list):
+            raise ValueError("api_key_templates 必须是列表结构")
+        for idx, tpl in enumerate(raw_tpls):
+            if not isinstance(tpl, dict):
+                raise ValueError(f"api_key_templates[{idx}] 必须是字典对象")
+            for lf in ("rpm_limit", "daily_limit", "total_limit", "default_expire_value"):
+                if lf in tpl and tpl[lf] is not None:
+                    validate_strict_non_negative_int(tpl[lf], f"api_key_templates[{idx}].{lf}")
+
+    # 校验 server 监听地址与端口
+    if "server" in parsed and parsed["server"] is not None:
+        srv = parsed["server"]
+        if not isinstance(srv, dict):
+            raise ValueError("server 必须是字典结构")
+        normalize_server_settings(srv, strict=True)
+
+    # 校验 logging.dump_dir 安全边界（禁止指向 static/ 或越权路径）
+    if "logging" in parsed and isinstance(parsed["logging"], dict):
+        raw_dd = parsed["logging"].get("dump_dir")
+        if raw_dd is not None and str(raw_dd).strip():
+            from aistudio_api.infrastructure.utils.logger import validate_safe_dump_dir
+
+            validate_safe_dump_dir(str(raw_dd).strip())
+
 
 def get_configured_presets(
     config_path: str | os.PathLike[str] | None = None,
@@ -1735,33 +1961,80 @@ def get_configured_cookie_keepalive(
         override = {}
     if not isinstance(raw, dict):
         raw = {}
-    merged = {**default_cfg, **{k: v for k, v in raw.items() if v is not None}}
+
+    def _safe_clamped_float(val: object, default: float, lo: float, hi: float) -> float:
+        if isinstance(val, bool) or val is None:
+            return default
+        try:
+            num = float(val)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return default
+        if not math.isfinite(num):
+            return default
+        return max(lo, min(hi, num))
+
+    def _normalize_browser_mode(val: object, default: str) -> str:
+        # PyYAML (YAML 1.1) 会把未加引号的 browser_mode: off 解析为布尔值 False
+        if val is False:
+            return "off"
+        if isinstance(val, str) and val.strip().lower() in ("hidden", "headless", "off"):
+            return val.strip().lower()
+        return default
+
+    merged = dict(default_cfg)
     if isinstance(raw.get("enabled"), bool):
         merged["enabled"] = raw["enabled"]
     if isinstance(raw.get("refresh_on_expired"), bool):
         merged["refresh_on_expired"] = raw["refresh_on_expired"]
-    interval = raw.get("interval_minutes")
-    if isinstance(interval, (int, float)) and not isinstance(interval, bool):
-        merged["interval_minutes"] = max(1.0, min(240.0, float(interval)))
+    if isinstance(raw.get("allow_direct_rotate"), bool):
+        merged["allow_direct_rotate"] = raw["allow_direct_rotate"]
+    merged["interval_minutes"] = _safe_clamped_float(
+        raw.get("interval_minutes"), float(default_cfg["interval_minutes"]), 1.0, 240.0
+    )
+    merged["browser_interval_minutes"] = _safe_clamped_float(
+        raw.get("browser_interval_minutes"),
+        float(default_cfg["browser_interval_minutes"]),
+        3.0,
+        720.0,
+    )
+    merged["extension_interval_minutes"] = _safe_clamped_float(
+        raw.get("extension_interval_minutes"),
+        float(default_cfg["extension_interval_minutes"]),
+        1.0,
+        240.0,
+    )
+    merged["browser_mode"] = _normalize_browser_mode(
+        raw.get("browser_mode"), str(default_cfg["browser_mode"])
+    )
     # 控制台保存的覆盖值优先级最高
     if isinstance(override.get("enabled"), bool):
         merged["enabled"] = override["enabled"]
     if isinstance(override.get("refresh_on_expired"), bool):
         merged["refresh_on_expired"] = override["refresh_on_expired"]
-    ov_interval = override.get("interval_minutes")
-    if isinstance(ov_interval, (int, float)) and not isinstance(ov_interval, bool):
-        merged["interval_minutes"] = max(1.0, min(240.0, float(ov_interval)))
-    ov_b_interval = override.get("browser_interval_minutes")
-    if isinstance(ov_b_interval, (int, float)) and not isinstance(
-        ov_b_interval, bool
-    ):
-        merged["browser_interval_minutes"] = max(3.0, min(720.0, float(ov_b_interval)))
-    ov_mode = override.get("browser_mode")
-    if isinstance(ov_mode, str) and ov_mode.strip() in ("hidden", "headless", "off"):
-        merged["browser_mode"] = ov_mode.strip()
-    ov_e = override.get("extension_interval_minutes")
-    if isinstance(ov_e, (int, float)) and not isinstance(ov_e, bool):
-        merged["extension_interval_minutes"] = max(1.0, min(240.0, float(ov_e)))
+    if isinstance(override.get("allow_direct_rotate"), bool):
+        merged["allow_direct_rotate"] = override["allow_direct_rotate"]
+    if "interval_minutes" in override:
+        merged["interval_minutes"] = _safe_clamped_float(
+            override.get("interval_minutes"), float(merged["interval_minutes"]), 1.0, 240.0
+        )
+    if "browser_interval_minutes" in override:
+        merged["browser_interval_minutes"] = _safe_clamped_float(
+            override.get("browser_interval_minutes"),
+            float(merged["browser_interval_minutes"]),
+            3.0,
+            720.0,
+        )
+    if "browser_mode" in override:
+        merged["browser_mode"] = _normalize_browser_mode(
+            override.get("browser_mode"), str(merged["browser_mode"])
+        )
+    if "extension_interval_minutes" in override:
+        merged["extension_interval_minutes"] = _safe_clamped_float(
+            override.get("extension_interval_minutes"),
+            float(merged["extension_interval_minutes"]),
+            1.0,
+            240.0,
+        )
     return merged
 
 def get_configured_enhancements(
@@ -2064,37 +2337,35 @@ def update_configured_model_catalog(
 ) -> dict[str, object]:
     """更新并持久化 enhancements.model_catalog 到 config.yaml，随后热重载配置缓存。"""
     target = _resolve_config_path(config_path)
-    raw_text = target.read_text(encoding="utf-8") if target.exists() else ""
-    parsed: object = yaml.safe_load(raw_text) if raw_text.strip() else {}
-    if not isinstance(parsed, dict):
-        parsed = {}
+    with CONFIG_FILE_LOCK:
+        parsed = load_yaml_dict_for_write(target)
 
-    enh = parsed.get("enhancements")
-    enh_dict = dict(enh) if isinstance(enh, dict) else {}
-    current = get_configured_model_catalog(config_path=target)
-    merged = dict(current)
-    for key in (
-        "disabled_categories",
-        "disabled_models",
-        "disabled_variants",
-        "enabled_thinking_variants",
-        "image_defaults",
-        "enabled_image_variants",
-    ):
-        if key in payload and payload[key] is not None:
-            merged[key] = payload[key]
-    normalized = normalize_model_catalog(merged)
-    enh_dict["model_catalog"] = normalized
-    parsed["enhancements"] = enh_dict
-    validate_config_sections(parsed)
+        enh = parsed.get("enhancements")
+        enh_dict = dict(enh) if isinstance(enh, dict) else {}
+        current = get_configured_model_catalog(config_path=target)
+        merged = dict(current)
+        for key in (
+            "disabled_categories",
+            "disabled_models",
+            "disabled_variants",
+            "enabled_thinking_variants",
+            "image_defaults",
+            "enabled_image_variants",
+        ):
+            if key in payload and payload[key] is not None:
+                merged[key] = payload[key]
+        normalized = normalize_model_catalog(merged)
+        enh_dict["model_catalog"] = normalized
+        parsed["enhancements"] = enh_dict
+        validate_config_sections(parsed)
 
-    from aistudio_api.infrastructure.utils.common import atomic_write_text
+        from aistudio_api.infrastructure.utils.common import atomic_write_text
 
-    atomic_write_text(
-        target, yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False)
-    )
-    invalidate_config_cache()
-    return normalized
+        atomic_write_text(
+            target, yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False)
+        )
+        invalidate_config_cache()
+        return normalized
 
 
 def get_configured_paid_model_rules(
@@ -2143,25 +2414,85 @@ def update_configured_network_access(
     """持久化保存公网 IP / 域名调用设置到 config.yaml。"""
     target = _resolve_config_path(config_path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    if target.exists():
-        raw_text = target.read_text(encoding="utf-8")
-        parsed = yaml.safe_load(raw_text) or {}
-    else:
-        parsed = _default_config()
-    if not isinstance(parsed, dict):
-        parsed = {}
+    with CONFIG_FILE_LOCK:
+        if target.exists():
+            parsed = load_yaml_dict_for_write(target)
+        else:
+            parsed = _default_config()
 
-    current = normalize_network_access_settings(parsed.get("network_access"))
-    merged: dict[str, object] = dict(current)
-    for key in ("mode", "public_host", "custom_domain"):
-        if key in payload and payload[key] is not None:
-            merged[key] = payload[key]
-    normalized = normalize_network_access_settings(merged)
-    parsed["network_access"] = normalized
-    from aistudio_api.infrastructure.utils.common import atomic_write_text
+        current = normalize_network_access_settings(parsed.get("network_access"))
+        merged: dict[str, object] = dict(current)
+        for key in ("mode", "public_host", "custom_domain"):
+            if key in payload and payload[key] is not None:
+                merged[key] = payload[key]
+        normalized = normalize_network_access_settings(merged)
+        parsed["network_access"] = normalized
+        from aistudio_api.infrastructure.utils.common import atomic_write_text
 
-    atomic_write_text(
-        target, yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False)
+        atomic_write_text(
+            target, yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False)
+        )
+        invalidate_config_cache()
+        return normalized
+
+
+def normalize_server_settings(
+    raw: object, *, strict: bool = False
+) -> dict[str, object]:
+    """规范化并校验服务监听地址与端口配置（server.host / server.port）。"""
+    from aistudio_api.config import normalize_listen_host, normalize_listen_port
+
+    src = raw if isinstance(raw, dict) else {}
+    host = (
+        normalize_listen_host(src.get("host"), strict=strict)
+        if src.get("host") is not None
+        else "0.0.0.0"
     )
-    invalidate_config_cache()
-    return normalized
+    port = (
+        normalize_listen_port(src.get("port"), strict=strict)
+        if src.get("port") is not None
+        else 8080
+    )
+    return {"host": host, "port": port}
+
+
+def get_configured_server_settings(
+    config_path: str | os.PathLike[str] | None = None,
+) -> dict[str, object]:
+    """读取 config.yaml 中持久化保存的服务监听地址与端口配置。"""
+    resolved_path = _resolve_config_path(config_path)
+    config = _load_yaml_config(resolved_path)
+    return normalize_server_settings(config.get("server"), strict=False)
+
+
+def update_configured_server_settings(
+    *,
+    host: str | None = None,
+    port: int | None = None,
+    config_path: str | os.PathLike[str] | None = None,
+) -> dict[str, object]:
+    """持久化保存服务监听地址与端口到 config.yaml（仅修改 server 段，保留其余配置）。"""
+    target = _resolve_config_path(config_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with CONFIG_FILE_LOCK:
+        if target.exists():
+            parsed = load_yaml_dict_for_write(target)
+        else:
+            parsed = _default_config()
+
+        current = normalize_server_settings(parsed.get("server"), strict=False)
+        merged: dict[str, object] = dict(current)
+        if host is not None:
+            merged["host"] = host
+        if port is not None:
+            merged["port"] = port
+        normalized = normalize_server_settings(merged, strict=True)
+        parsed["server"] = normalized
+
+        from aistudio_api.infrastructure.utils.common import atomic_write_text
+
+        atomic_write_text(
+            target, yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False)
+        )
+        invalidate_config_cache()
+        return normalized

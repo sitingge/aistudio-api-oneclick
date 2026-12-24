@@ -305,6 +305,18 @@ async def get_system_config() -> dict[str, object]:
         with contextlib.suppress(Exception):
             yaml_content = config_yaml_path.read_text(encoding="utf-8")
     yaml_hash = hashlib.sha256(yaml_content.encode("utf-8")).hexdigest()
+    yaml_valid = True
+    yaml_error: str | None = None
+    if yaml_content.strip():
+        try:
+            _parsed_check = yaml.safe_load(yaml_content)
+            if _parsed_check is not None and not isinstance(_parsed_check, dict):
+                yaml_valid = False
+                yaml_error = f"YAML 顶层必须是字典结构（当前为 {type(_parsed_check).__name__}）"
+        except yaml.YAMLError as exc:
+            yaml_valid = False
+            yaml_error = str(exc)
+    from aistudio_api.application.admin_access import get_web_auth_source
     from aistudio_api.infrastructure.waa.daemon import (
         get_signer_process,
         is_signer_binary_ready,
@@ -323,8 +335,11 @@ async def get_system_config() -> dict[str, object]:
         "proxy_source_label": proxy["source_label"],
         "proxy": proxy,
         "auth_enabled": settings.auth_enabled,
+        "auth_source": get_web_auth_source(),
         "yaml_content": yaml_content,
         "yaml_hash": yaml_hash,
+        "yaml_valid": yaml_valid,
+        "yaml_error": yaml_error,
         "log_level": get_log_level(),
         "dump_requests": is_dump_requests_enabled(),
         "debug_env_active": is_debug_env_active(),
@@ -373,6 +388,12 @@ async def get_system_config_defaults() -> dict[str, object]:
 @protected_router.put("/config/yaml")
 async def update_config_yaml(req: ConfigYamlUpdateRequest) -> dict[str, object]:
     """更新 config.yaml 文件内容并热重载默认配置。"""
+    import hashlib
+
+    from aistudio_api.infrastructure.gateway.model_defaults import (
+        CONFIG_FILE_LOCK,
+        validate_config_sections,
+    )
 
     try:
         parsed = yaml.safe_load(req.yaml_content)
@@ -381,87 +402,99 @@ async def update_config_yaml(req: ConfigYamlUpdateRequest) -> dict[str, object]:
     except yaml.YAMLError as e:
         raise HTTPException(400, detail=f"YAML 语法格式错误: {e}") from e
     if isinstance(parsed, dict):
-        from aistudio_api.infrastructure.gateway.model_defaults import (
-            validate_config_sections,
-        )
-
         try:
             validate_config_sections(parsed)
         except ValueError as e:
             raise HTTPException(400, detail=f"配置校验失败: {e}") from e
     config_yaml_path = _resolve_config_path(None)
-    # 乐观锁防并发覆盖：若调用方传入 expected_hash 或 base_yaml，校验磁盘文件是否已被其他操作（如新建 API Key）更新
-    if req.expected_hash is not None or req.base_yaml is not None:
-        import hashlib
-
+    with CONFIG_FILE_LOCK:
         current_disk_text = ""
         if config_yaml_path.exists():
             with contextlib.suppress(Exception):
                 current_disk_text = config_yaml_path.read_text(encoding="utf-8")
-        current_disk_hash = hashlib.sha256(
-            current_disk_text.encode("utf-8")
-        ).hexdigest()
-        expected_hash = (
-            req.expected_hash.strip()
-            if isinstance(req.expected_hash, str) and req.expected_hash.strip()
-            else (
-                hashlib.sha256(req.base_yaml.encode("utf-8")).hexdigest()
-                if req.base_yaml is not None
-                else None
+
+        # 防误清空保护：原磁盘文件非空但已损坏时，禁止用空对象 {} 静默覆写清空整份配置
+        if current_disk_text.strip() and (parsed is None or parsed == {}):
+            disk_broken = False
+            try:
+                disk_parsed = yaml.safe_load(current_disk_text)
+                if disk_parsed is not None and not isinstance(disk_parsed, dict):
+                    disk_broken = True
+            except yaml.YAMLError:
+                disk_broken = True
+            if disk_broken:
+                raise HTTPException(
+                    400,
+                    detail="检测到磁盘上的 config.yaml 存在语法错误，已拦截空配置覆盖。请切换到「YAML 源码」修复错误后再保存。",
+                )
+
+        # 乐观锁防并发覆盖：若调用方传入 expected_hash 或 base_yaml，校验磁盘文件是否已被其他操作（如新建 API Key）更新
+        if req.expected_hash is not None or req.base_yaml is not None:
+            current_disk_hash = hashlib.sha256(
+                current_disk_text.encode("utf-8")
+            ).hexdigest()
+            expected_hash = (
+                req.expected_hash.strip()
+                if isinstance(req.expected_hash, str) and req.expected_hash.strip()
+                else (
+                    hashlib.sha256(req.base_yaml.encode("utf-8")).hexdigest()
+                    if req.base_yaml is not None
+                    else None
+                )
             )
+            if expected_hash and expected_hash != current_disk_hash:
+                raise HTTPException(
+                    409,
+                    detail="配置文件在您打开后已被其他操作更新（例如新建/修改了 API Key 或开关），请先刷新最新配置再保存。",
+                )
+        try:
+            atomic_write_text(config_yaml_path, req.yaml_content)
+            invalidate_config_cache()
+        except Exception as e:
+            raise HTTPException(500, detail=f"写入配置文件失败: {e}") from e
+
+    if isinstance(parsed, dict):
+        from aistudio_api.infrastructure.gateway.model_defaults import (
+            get_configured_logging_settings,
         )
-        if expected_hash and expected_hash != current_disk_hash:
-            raise HTTPException(
-                409,
-                detail="配置文件在您打开后已被其他操作更新（例如新建/修改了 API Key 或开关），请先刷新最新配置再保存。",
-            )
-    try:
-        atomic_write_text(config_yaml_path, req.yaml_content)
-        invalidate_config_cache()
+        from aistudio_api.infrastructure.utils.logger import (
+            set_dump_dir,
+            set_dump_requests,
+            set_dump_to_file,
+            set_log_level,
+        )
 
-        if isinstance(parsed, dict):
-            from aistudio_api.infrastructure.gateway.model_defaults import (
-                get_configured_logging_settings,
-            )
-            from aistudio_api.infrastructure.utils.logger import (
-                set_dump_dir,
-                set_dump_requests,
-                set_dump_to_file,
-                set_log_level,
-            )
-
-            log_cfg = get_configured_logging_settings()
-            raw_logging = (
-                parsed["logging"] if isinstance(parsed.get("logging"), dict) else {}
-            )
-            set_log_level(str(log_cfg.get("level", "INFO")))
-            set_dump_requests(
-                bool(raw_logging["dump_requests"])
-                if "dump_requests" in raw_logging
-                else None
-            )
-            set_dump_to_file(
-                bool(raw_logging["dump_to_file"])
-                if "dump_to_file" in raw_logging
-                else None
-            )
-            raw_dump_dir = raw_logging.get("dump_dir")
-            clean_dump_dir = (
-                str(raw_dump_dir).strip() or None
-                if raw_dump_dir is not None
-                else None
-            )
+        log_cfg = get_configured_logging_settings()
+        raw_logging = (
+            parsed["logging"] if isinstance(parsed.get("logging"), dict) else {}
+        )
+        set_log_level(str(log_cfg.get("level", "INFO")))
+        set_dump_requests(
+            bool(raw_logging["dump_requests"])
+            if "dump_requests" in raw_logging
+            else None
+        )
+        set_dump_to_file(
+            bool(raw_logging["dump_to_file"])
+            if "dump_to_file" in raw_logging
+            else None
+        )
+        raw_dump_dir = raw_logging.get("dump_dir")
+        clean_dump_dir = (
+            str(raw_dump_dir).strip() or None
+            if raw_dump_dir is not None
+            else None
+        )
+        try:
             set_dump_dir(clean_dump_dir)
-        logger.info("已更新并重载 config.yaml")
-        import hashlib
-
-        return {
-            "ok": True,
-            "message": "配置已保存并重载",
-            "yaml_hash": hashlib.sha256(req.yaml_content.encode("utf-8")).hexdigest(),
-        }
-    except Exception as e:
-        raise HTTPException(500, detail=f"写入配置文件失败: {e}") from e
+        except ValueError as e:
+            raise HTTPException(400, detail=str(e)) from e
+    logger.info("已更新并重载 config.yaml")
+    return {
+        "ok": True,
+        "message": "配置已保存并重载",
+        "yaml_hash": hashlib.sha256(req.yaml_content.encode("utf-8")).hexdigest(),
+    }
 
 
 class LoggingConfigRequest(BaseModel):
@@ -496,7 +529,10 @@ async def update_logging_config(req: LoggingConfigRequest) -> dict[str, object]:
     if req.dump_to_file is not None:
         set_dump_to_file(req.dump_to_file)
     if req.dump_dir is not None:
-        set_dump_dir(req.dump_dir.strip() or None)
+        try:
+            set_dump_dir(req.dump_dir.strip() or None)
+        except ValueError as e:
+            raise HTTPException(400, detail=str(e)) from e
 
     update_configured_logging_settings(
         level=req.level,
@@ -525,9 +561,9 @@ async def update_logging_config(req: LoggingConfigRequest) -> dict[str, object]:
 
 
 class ApiKeyModelLimitConfig(BaseModel):
-    rpm_limit: int = 0
-    daily_limit: int = 0
-    total_limit: int = 0
+    rpm_limit: int = Field(default=0, ge=0)
+    daily_limit: int = Field(default=0, ge=0)
+    total_limit: int = Field(default=0, ge=0)
 
 
 class ApiKeyModelUsage(BaseModel):
@@ -565,14 +601,14 @@ class CreateApiKeyRequest(BaseModel):
     template_id: str | None = None
     enabled: bool | None = None
     allowed_models: list[str] | None = None
-    rpm_limit: int | None = None
-    daily_limit: int | None = None
-    total_limit: int | None = None
+    rpm_limit: int | None = Field(default=None, ge=0)
+    daily_limit: int | None = Field(default=None, ge=0)
+    total_limit: int | None = Field(default=None, ge=0)
     model_limits: dict[str, ApiKeyModelLimitConfig] | None = None
     expires_at: str | None = None
-    expires_in_minutes: int | None = None
-    expires_in_hours: int | None = None
-    expires_in_days: int | None = None
+    expires_in_minutes: int | None = Field(default=None, ge=0, le=52560000)
+    expires_in_hours: int | None = Field(default=None, ge=0, le=876000)
+    expires_in_days: int | None = Field(default=None, ge=0, le=36500)
     never_expire: bool = False
 
 
@@ -580,14 +616,14 @@ class UpdateApiKeyRequest(BaseModel):
     name: str | None = None
     enabled: bool | None = None
     allowed_models: list[str] | None = None
-    rpm_limit: int | None = None
-    daily_limit: int | None = None
-    total_limit: int | None = None
+    rpm_limit: int | None = Field(default=None, ge=0)
+    daily_limit: int | None = Field(default=None, ge=0)
+    total_limit: int | None = Field(default=None, ge=0)
     model_limits: dict[str, ApiKeyModelLimitConfig] | None = None
     expires_at: str | None = None
-    expires_in_minutes: int | None = None
-    expires_in_hours: int | None = None
-    expires_in_days: int | None = None
+    expires_in_minutes: int | None = Field(default=None, ge=0, le=52560000)
+    expires_in_hours: int | None = Field(default=None, ge=0, le=876000)
+    expires_in_days: int | None = Field(default=None, ge=0, le=36500)
     clear_expires_at: bool = False
 
 
@@ -614,11 +650,11 @@ class CreateApiKeyTemplateRequest(BaseModel):
     key_name_prefix: str = ""
     enabled: bool = True
     allowed_models: list[str] = Field(default_factory=list)
-    rpm_limit: int = 0
-    daily_limit: int = 0
-    total_limit: int = 0
+    rpm_limit: int = Field(default=0, ge=0)
+    daily_limit: int = Field(default=0, ge=0)
+    total_limit: int = Field(default=0, ge=0)
     model_limits: dict[str, ApiKeyModelLimitConfig] = Field(default_factory=dict)
-    default_expire_value: int = 0
+    default_expire_value: int = Field(default=0, ge=0, le=52560000)
     default_expire_unit: str = "none"
 
 
@@ -628,11 +664,11 @@ class UpdateApiKeyTemplateRequest(BaseModel):
     key_name_prefix: str | None = None
     enabled: bool | None = None
     allowed_models: list[str] | None = None
-    rpm_limit: int | None = None
-    daily_limit: int | None = None
-    total_limit: int | None = None
+    rpm_limit: int | None = Field(default=None, ge=0)
+    daily_limit: int | None = Field(default=None, ge=0)
+    total_limit: int | None = Field(default=None, ge=0)
     model_limits: dict[str, ApiKeyModelLimitConfig] | None = None
-    default_expire_value: int | None = None
+    default_expire_value: int | None = Field(default=None, ge=0, le=52560000)
     default_expire_unit: str | None = None
 
 
@@ -643,14 +679,14 @@ class BatchCreateApiKeysRequest(BaseModel):
     key_prefix: str = "sk-aistudio-"
     enabled: bool | None = None
     allowed_models: list[str] | None = None
-    rpm_limit: int | None = None
-    daily_limit: int | None = None
-    total_limit: int | None = None
+    rpm_limit: int | None = Field(default=None, ge=0)
+    daily_limit: int | None = Field(default=None, ge=0)
+    total_limit: int | None = Field(default=None, ge=0)
     model_limits: dict[str, ApiKeyModelLimitConfig] | None = None
     expires_at: str | None = None
-    expires_in_minutes: int | None = None
-    expires_in_hours: int | None = None
-    expires_in_days: int | None = None
+    expires_in_minutes: int | None = Field(default=None, ge=0, le=52560000)
+    expires_in_hours: int | None = Field(default=None, ge=0, le=876000)
+    expires_in_days: int | None = Field(default=None, ge=0, le=36500)
     never_expire: bool = False
 
 
@@ -806,17 +842,23 @@ def _resolve_requested_expires_at(
         for v in (expires_in_minutes, expires_in_hours, expires_in_days)
     )
     if has_explicit_time or has_relative:
-        resolved = compute_expires_at(
-            expires_at=expires_at if has_explicit_time else None,
-            expires_in_minutes=expires_in_minutes,
-            expires_in_hours=expires_in_hours,
-            expires_in_days=expires_in_days,
-        )
+        try:
+            resolved = compute_expires_at(
+                expires_at=expires_at if has_explicit_time else None,
+                expires_in_minutes=expires_in_minutes,
+                expires_in_hours=expires_in_hours,
+                expires_in_days=expires_in_days,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, detail=str(exc)) from exc
         if resolved is None:
             raise HTTPException(400, detail="过期时间格式无效，请重新选择")
         return resolved
     if template is not None:
-        return compute_expires_at_from_template(template)
+        try:
+            return compute_expires_at_from_template(template)
+        except ValueError as exc:
+            raise HTTPException(400, detail=str(exc)) from exc
     return None
 
 
@@ -835,6 +877,39 @@ class AdminAccessPendingDecideRequest(BaseModel):
     ip: str
     action: Literal["approve", "blacklist", "dismiss"]
     note: str | None = None
+
+
+class AdminPasswordUpdateRequest(BaseModel):
+    new_password: str = ""
+    current_password: str | None = None
+
+
+@protected_router.put("/admin/access/password")
+async def update_admin_password(
+    req: AdminPasswordUpdateRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """在网页端设置、修改或清除后台登录密码（new_password 为空表示清除并恢复免密）。"""
+    from aistudio_api.application.admin_access import admin_access_store
+    from aistudio_api.infrastructure.utils.activity_log import extract_client_ip
+
+    try:
+        status = admin_access_store.set_ui_password(
+            new_password=req.new_password,
+            current_password=req.current_password,
+            operator_ip=extract_client_ip(request),
+        )
+        return {
+            "ok": True,
+            "password_status": status,
+            "snapshot": admin_access_store.get_snapshot(
+                current_ip=extract_client_ip(request)
+            ),
+        }
+    except PermissionError as exc:
+        raise HTTPException(403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
 
 
 @protected_router.get("/admin/access")
@@ -938,12 +1013,27 @@ async def list_api_keys() -> list[ApiKeyItemModel]:
     return [_build_api_key_item_model(item) for item in items]
 
 
+def _load_config_dict_for_write_http(config_path: Path) -> dict[str, Any]:
+    """在持有 CONFIG_FILE_LOCK 时严格读取 config.yaml，防止损坏文件被静默清空覆盖。"""
+    from aistudio_api.infrastructure.gateway.model_defaults import (
+        load_yaml_dict_for_write,
+    )
+
+    try:
+        return load_yaml_dict_for_write(config_path)
+    except ValueError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
+
+
 @protected_router.get("/api-keys/templates", response_model=list[ApiKeyTemplateModel])
 async def list_api_key_templates() -> list[ApiKeyTemplateModel]:
     """列出 config.yaml 中保存的 API Key 配置模板。"""
     config_path = _resolve_config_path(None)
     content = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
-    parsed = yaml.safe_load(content) or {}
+    try:
+        parsed = yaml.safe_load(content) or {}
+    except yaml.YAMLError:
+        return []
     if not isinstance(parsed, dict):
         return []
     templates = _load_normalized_api_key_templates_from_yaml(parsed)
@@ -962,6 +1052,7 @@ async def create_api_key_template(
         normalize_api_key_template,
         serialize_api_key_template_for_yaml,
     )
+    from aistudio_api.infrastructure.gateway.model_defaults import CONFIG_FILE_LOCK
 
     tpl_name = req.name.strip()
     if not tpl_name:
@@ -969,40 +1060,38 @@ async def create_api_key_template(
 
     now_str = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S")
     config_path = _resolve_config_path(None)
-    content = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
-    parsed = yaml.safe_load(content) or {}
-    if not isinstance(parsed, dict):
-        parsed = {}
+    with CONFIG_FILE_LOCK:
+        parsed = _load_config_dict_for_write_http(config_path)
 
-    templates = _load_normalized_api_key_templates_from_yaml(parsed)
-    raw_new: dict[str, Any] = {
-        "id": f"tpl_{secrets.token_hex(6)}",
-        "name": tpl_name,
-        "description": req.description.strip(),
-        "key_name_prefix": req.key_name_prefix.strip() or tpl_name,
-        "enabled": req.enabled,
-        "allowed_models": list(req.allowed_models or []),
-        "rpm_limit": req.rpm_limit,
-        "daily_limit": req.daily_limit,
-        "total_limit": req.total_limit,
-        "model_limits": {k: v.model_dump() for k, v in (req.model_limits or {}).items()},
-        "default_expire_value": req.default_expire_value,
-        "default_expire_unit": req.default_expire_unit,
-        "created_at": now_str,
-        "updated_at": now_str,
-    }
-    norm_tpl = normalize_api_key_template(raw_new)
-    if norm_tpl is None:
-        raise HTTPException(400, detail="模板参数无效")
-    templates.append(norm_tpl)
+        templates = _load_normalized_api_key_templates_from_yaml(parsed)
+        raw_new: dict[str, Any] = {
+            "id": f"tpl_{secrets.token_hex(6)}",
+            "name": tpl_name,
+            "description": req.description.strip(),
+            "key_name_prefix": req.key_name_prefix.strip() or tpl_name,
+            "enabled": req.enabled,
+            "allowed_models": list(req.allowed_models or []),
+            "rpm_limit": req.rpm_limit,
+            "daily_limit": req.daily_limit,
+            "total_limit": req.total_limit,
+            "model_limits": {k: v.model_dump() for k, v in (req.model_limits or {}).items()},
+            "default_expire_value": req.default_expire_value,
+            "default_expire_unit": req.default_expire_unit,
+            "created_at": now_str,
+            "updated_at": now_str,
+        }
+        norm_tpl = normalize_api_key_template(raw_new)
+        if norm_tpl is None:
+            raise HTTPException(400, detail="模板参数无效")
+        templates.append(norm_tpl)
 
-    parsed["api_key_templates"] = [
-        serialize_api_key_template_for_yaml(t) for t in templates
-    ]
-    atomic_write_text(
-        config_path, yaml.dump(parsed, allow_unicode=True, sort_keys=False)
-    )
-    invalidate_config_cache()
+        parsed["api_key_templates"] = [
+            serialize_api_key_template_for_yaml(t) for t in templates
+        ]
+        atomic_write_text(
+            config_path, yaml.dump(parsed, allow_unicode=True, sort_keys=False)
+        )
+        invalidate_config_cache()
     logger.info("创建 API Key 配置模板: id=%s, name=%s", norm_tpl["id"], norm_tpl["name"])
     return _build_api_key_template_model(norm_tpl)
 
@@ -1020,69 +1109,68 @@ async def update_api_key_template(
         normalize_api_key_template,
         serialize_api_key_template_for_yaml,
     )
+    from aistudio_api.infrastructure.gateway.model_defaults import CONFIG_FILE_LOCK
 
     config_path = _resolve_config_path(None)
-    content = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
-    parsed = yaml.safe_load(content) or {}
-    if not isinstance(parsed, dict):
-        raise HTTPException(404, detail="未找到配置模板")
+    with CONFIG_FILE_LOCK:
+        parsed = _load_config_dict_for_write_http(config_path)
 
-    templates = _load_normalized_api_key_templates_from_yaml(parsed)
-    updated_tpl: dict[str, Any] | None = None
-    new_templates: list[dict[str, Any]] = []
-    now_str = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S")
+        templates = _load_normalized_api_key_templates_from_yaml(parsed)
+        updated_tpl: dict[str, Any] | None = None
+        new_templates: list[dict[str, Any]] = []
+        now_str = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S")
 
-    for tpl in templates:
-        if tpl["id"] == template_id:
-            merged = dict(tpl)
-            if req.name is not None:
-                cleaned = req.name.strip()
-                if not cleaned:
-                    raise HTTPException(400, detail="模板名称不能为空")
-                merged["name"] = cleaned
-            if req.description is not None:
-                merged["description"] = req.description.strip()
-            if req.key_name_prefix is not None:
-                merged["key_name_prefix"] = (
-                    req.key_name_prefix.strip() or merged["name"]
-                )
-            if req.enabled is not None:
-                merged["enabled"] = bool(req.enabled)
-            if req.allowed_models is not None:
-                merged["allowed_models"] = list(req.allowed_models)
-            if req.rpm_limit is not None:
-                merged["rpm_limit"] = max(0, int(req.rpm_limit))
-            if req.daily_limit is not None:
-                merged["daily_limit"] = max(0, int(req.daily_limit))
-            if req.total_limit is not None:
-                merged["total_limit"] = max(0, int(req.total_limit))
-            if req.model_limits is not None:
-                merged["model_limits"] = {
-                    k: v.model_dump() for k, v in req.model_limits.items()
-                }
-            if req.default_expire_value is not None:
-                merged["default_expire_value"] = max(0, int(req.default_expire_value))
-            if req.default_expire_unit is not None:
-                merged["default_expire_unit"] = req.default_expire_unit
-            merged["updated_at"] = now_str
-            norm = normalize_api_key_template(merged)
-            if norm is None:
-                raise HTTPException(400, detail="模板配置校验失败")
-            updated_tpl = norm
-            new_templates.append(norm)
-        else:
-            new_templates.append(tpl)
+        for tpl in templates:
+            if tpl["id"] == template_id:
+                merged = dict(tpl)
+                if req.name is not None:
+                    cleaned = req.name.strip()
+                    if not cleaned:
+                        raise HTTPException(400, detail="模板名称不能为空")
+                    merged["name"] = cleaned
+                if req.description is not None:
+                    merged["description"] = req.description.strip()
+                if req.key_name_prefix is not None:
+                    merged["key_name_prefix"] = (
+                        req.key_name_prefix.strip() or merged["name"]
+                    )
+                if req.enabled is not None:
+                    merged["enabled"] = bool(req.enabled)
+                if req.allowed_models is not None:
+                    merged["allowed_models"] = list(req.allowed_models)
+                if req.rpm_limit is not None:
+                    merged["rpm_limit"] = int(req.rpm_limit)
+                if req.daily_limit is not None:
+                    merged["daily_limit"] = int(req.daily_limit)
+                if req.total_limit is not None:
+                    merged["total_limit"] = int(req.total_limit)
+                if req.model_limits is not None:
+                    merged["model_limits"] = {
+                        k: v.model_dump() for k, v in req.model_limits.items()
+                    }
+                if req.default_expire_value is not None:
+                    merged["default_expire_value"] = int(req.default_expire_value)
+                if req.default_expire_unit is not None:
+                    merged["default_expire_unit"] = req.default_expire_unit
+                merged["updated_at"] = now_str
+                norm = normalize_api_key_template(merged)
+                if norm is None:
+                    raise HTTPException(400, detail="模板配置校验失败")
+                updated_tpl = norm
+                new_templates.append(norm)
+            else:
+                new_templates.append(tpl)
 
-    if updated_tpl is None:
-        raise HTTPException(404, detail="未找到该配置模板")
+        if updated_tpl is None:
+            raise HTTPException(404, detail="未找到该配置模板")
 
-    parsed["api_key_templates"] = [
-        serialize_api_key_template_for_yaml(t) for t in new_templates
-    ]
-    atomic_write_text(
-        config_path, yaml.dump(parsed, allow_unicode=True, sort_keys=False)
-    )
-    invalidate_config_cache()
+        parsed["api_key_templates"] = [
+            serialize_api_key_template_for_yaml(t) for t in new_templates
+        ]
+        atomic_write_text(
+            config_path, yaml.dump(parsed, allow_unicode=True, sort_keys=False)
+        )
+        invalidate_config_cache()
     logger.info("更新 API Key 配置模板: id=%s, name=%s", template_id, updated_tpl["name"])
     return _build_api_key_template_model(updated_tpl)
 
@@ -1093,25 +1181,24 @@ async def delete_api_key_template(template_id: str) -> dict[str, bool]:
     from aistudio_api.application.api_key_policy import (
         serialize_api_key_template_for_yaml,
     )
+    from aistudio_api.infrastructure.gateway.model_defaults import CONFIG_FILE_LOCK
 
     config_path = _resolve_config_path(None)
-    content = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
-    parsed = yaml.safe_load(content) or {}
-    if not isinstance(parsed, dict):
-        raise HTTPException(404, detail="未找到配置模板")
+    with CONFIG_FILE_LOCK:
+        parsed = _load_config_dict_for_write_http(config_path)
 
-    templates = _load_normalized_api_key_templates_from_yaml(parsed)
-    remaining = [t for t in templates if t["id"] != template_id]
-    if len(remaining) == len(templates):
-        raise HTTPException(404, detail="未找到该配置模板")
+        templates = _load_normalized_api_key_templates_from_yaml(parsed)
+        remaining = [t for t in templates if t["id"] != template_id]
+        if len(remaining) == len(templates):
+            raise HTTPException(404, detail="未找到该配置模板")
 
-    parsed["api_key_templates"] = [
-        serialize_api_key_template_for_yaml(t) for t in remaining
-    ]
-    atomic_write_text(
-        config_path, yaml.dump(parsed, allow_unicode=True, sort_keys=False)
-    )
-    invalidate_config_cache()
+        parsed["api_key_templates"] = [
+            serialize_api_key_template_for_yaml(t) for t in remaining
+        ]
+        atomic_write_text(
+            config_path, yaml.dump(parsed, allow_unicode=True, sort_keys=False)
+        )
+        invalidate_config_cache()
     logger.info("删除 API Key 配置模板: id=%s", template_id)
     return {"ok": True}
 
@@ -1132,112 +1219,111 @@ async def batch_create_api_keys(
         purge_expired_api_keys,
         serialize_api_key_record_for_yaml,
     )
+    from aistudio_api.infrastructure.gateway.model_defaults import CONFIG_FILE_LOCK
     from aistudio_api.infrastructure.utils.activity_log import extract_client_ip
 
     creator_ip = extract_client_ip(request) or ""
 
-    purge_expired_api_keys()
     config_path = _resolve_config_path(None)
-    content = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
-    parsed = yaml.safe_load(content) or {}
-    if not isinstance(parsed, dict):
-        parsed = {}
+    with CONFIG_FILE_LOCK:
+        purge_expired_api_keys()
+        parsed = _load_config_dict_for_write_http(config_path)
 
-    tpl: dict[str, Any] | None = None
-    if req.template_id:
-        templates = _load_normalized_api_key_templates_from_yaml(parsed)
-        tpl = next((t for t in templates if t["id"] == req.template_id), None)
-        if tpl is None:
-            raise HTTPException(404, detail="指定的配置模板不存在")
+        tpl: dict[str, Any] | None = None
+        if req.template_id:
+            templates = _load_normalized_api_key_templates_from_yaml(parsed)
+            tpl = next((t for t in templates if t["id"] == req.template_id), None)
+            if tpl is None:
+                raise HTTPException(404, detail="指定的配置模板不存在")
 
-    expires_at_val = _resolve_requested_expires_at(
-        expires_at=req.expires_at,
-        expires_in_minutes=req.expires_in_minutes,
-        expires_in_hours=req.expires_in_hours,
-        expires_in_days=req.expires_in_days,
-        never_expire=req.never_expire,
-        template=tpl,
-    )
-    if expires_at_val and is_api_key_expired({"expires_at": expires_at_val}):
-        raise HTTPException(400, detail="过期时间不能早于当前时间")
-
-    raw_prefix = (req.key_prefix or "sk-aistudio-").strip()
-    safe_prefix = re.sub(r"[^a-zA-Z0-9_\-]", "", raw_prefix) or "sk-aistudio-"
-    if len(safe_prefix) > 32:
-        safe_prefix = safe_prefix[:32]
-
-    name_prefix = (
-        req.name_prefix.strip()
-        if req.name_prefix and req.name_prefix.strip()
-        else (str(tpl.get("key_name_prefix") or tpl.get("name")) if tpl else "API Key")
-    )
-    enabled_val = (
-        bool(req.enabled)
-        if req.enabled is not None
-        else (bool(tpl.get("enabled", True)) if tpl else True)
-    )
-    allowed_models_val = (
-        list(req.allowed_models)
-        if req.allowed_models is not None
-        else (list(tpl.get("allowed_models") or []) if tpl else [])
-    )
-    rpm_val = (
-        max(0, int(req.rpm_limit))
-        if req.rpm_limit is not None
-        else (int(tpl.get("rpm_limit") or 0) if tpl else 0)
-    )
-    daily_val = (
-        max(0, int(req.daily_limit))
-        if req.daily_limit is not None
-        else (int(tpl.get("daily_limit") or 0) if tpl else 0)
-    )
-    total_val = (
-        max(0, int(req.total_limit))
-        if req.total_limit is not None
-        else (int(tpl.get("total_limit") or 0) if tpl else 0)
-    )
-    model_limits_val = (
-        {k: v.model_dump() for k, v in req.model_limits.items()}
-        if req.model_limits is not None
-        else (dict(tpl.get("model_limits") or {}) if tpl else {})
-    )
-
-    records = _load_normalized_api_keys_from_yaml(parsed)
-    existing_keys = {r["key"] for r in records}
-    created_at = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S")
-    created_records: list[dict[str, Any]] = []
-
-    for idx in range(1, req.count + 1):
-        new_key = f"{safe_prefix}{secrets.token_hex(16)}"
-        while new_key in existing_keys:
-            new_key = f"{safe_prefix}{secrets.token_hex(16)}"
-        existing_keys.add(new_key)
-
-        item_name = f"{name_prefix} #{idx}" if req.count > 1 else name_prefix
-        norm = normalize_api_key_record(
-            {
-                "name": item_name,
-                "key": new_key,
-                "created_at": created_at,
-                "created_by_ip": creator_ip,
-                "expires_at": expires_at_val,
-                "enabled": enabled_val,
-                "allowed_models": allowed_models_val,
-                "rpm_limit": rpm_val,
-                "daily_limit": daily_val,
-                "total_limit": total_val,
-                "model_limits": model_limits_val,
-            }
+        expires_at_val = _resolve_requested_expires_at(
+            expires_at=req.expires_at,
+            expires_in_minutes=req.expires_in_minutes,
+            expires_in_hours=req.expires_in_hours,
+            expires_in_days=req.expires_in_days,
+            never_expire=req.never_expire,
+            template=tpl,
         )
-        if norm is not None:
-            records.append(norm)
-            created_records.append(norm)
+        if expires_at_val and is_api_key_expired({"expires_at": expires_at_val}):
+            raise HTTPException(400, detail="过期时间不能早于当前时间")
 
-    parsed["api_keys"] = [serialize_api_key_record_for_yaml(r) for r in records]
-    atomic_write_text(
-        config_path, yaml.dump(parsed, allow_unicode=True, sort_keys=False)
-    )
-    invalidate_config_cache()
+        raw_prefix = (req.key_prefix or "sk-aistudio-").strip()
+        safe_prefix = re.sub(r"[^a-zA-Z0-9_\-]", "", raw_prefix) or "sk-aistudio-"
+        if len(safe_prefix) > 32:
+            safe_prefix = safe_prefix[:32]
+
+        name_prefix = (
+            req.name_prefix.strip()
+            if req.name_prefix and req.name_prefix.strip()
+            else (str(tpl.get("key_name_prefix") or tpl.get("name")) if tpl else "API Key")
+        )
+        enabled_val = (
+            bool(req.enabled)
+            if req.enabled is not None
+            else (bool(tpl.get("enabled", True)) if tpl else True)
+        )
+        allowed_models_val = (
+            list(req.allowed_models)
+            if req.allowed_models is not None
+            else (list(tpl.get("allowed_models") or []) if tpl else [])
+        )
+        rpm_val = (
+            int(req.rpm_limit)
+            if req.rpm_limit is not None
+            else (int(tpl.get("rpm_limit") or 0) if tpl else 0)
+        )
+        daily_val = (
+            int(req.daily_limit)
+            if req.daily_limit is not None
+            else (int(tpl.get("daily_limit") or 0) if tpl else 0)
+        )
+        total_val = (
+            int(req.total_limit)
+            if req.total_limit is not None
+            else (int(tpl.get("total_limit") or 0) if tpl else 0)
+        )
+        model_limits_val = (
+            {k: v.model_dump() for k, v in req.model_limits.items()}
+            if req.model_limits is not None
+            else (dict(tpl.get("model_limits") or {}) if tpl else {})
+        )
+
+        records = _load_normalized_api_keys_from_yaml(parsed)
+        existing_keys = {r["key"] for r in records}
+        created_at = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S")
+        created_records: list[dict[str, Any]] = []
+
+        for idx in range(1, req.count + 1):
+            new_key = f"{safe_prefix}{secrets.token_hex(16)}"
+            while new_key in existing_keys:
+                new_key = f"{safe_prefix}{secrets.token_hex(16)}"
+            existing_keys.add(new_key)
+
+            item_name = f"{name_prefix} #{idx}" if req.count > 1 else name_prefix
+            norm = normalize_api_key_record(
+                {
+                    "name": item_name,
+                    "key": new_key,
+                    "created_at": created_at,
+                    "created_by_ip": creator_ip,
+                    "expires_at": expires_at_val,
+                    "enabled": enabled_val,
+                    "allowed_models": allowed_models_val,
+                    "rpm_limit": rpm_val,
+                    "daily_limit": daily_val,
+                    "total_limit": total_val,
+                    "model_limits": model_limits_val,
+                }
+            )
+            if norm is not None:
+                records.append(norm)
+                created_records.append(norm)
+
+        parsed["api_keys"] = [serialize_api_key_record_for_yaml(r) for r in records]
+        atomic_write_text(
+            config_path, yaml.dump(parsed, allow_unicode=True, sort_keys=False)
+        )
+        invalidate_config_cache()
     logger.info(
         "批量创建 API Key: count=%d, prefix=%s, template=%s, expires_at=%s, creator_ip=%s",
         len(created_records),
@@ -1265,21 +1351,22 @@ async def batch_delete_api_keys(req: BatchDeleteApiKeysRequest) -> dict[str, obj
     if not target_set:
         return {"ok": True, "deleted_count": 0}
 
-    config_path = _resolve_config_path(None)
-    content = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
-    parsed = yaml.safe_load(content) or {}
-    if not isinstance(parsed, dict):
-        return {"ok": True, "deleted_count": 0}
+    from aistudio_api.infrastructure.gateway.model_defaults import CONFIG_FILE_LOCK
 
-    records = _load_normalized_api_keys_from_yaml(parsed)
-    remaining = [r for r in records if r["key"] not in target_set]
-    deleted_keys = [r["key"] for r in records if r["key"] in target_set]
+    config_path = _resolve_config_path(None)
+    with CONFIG_FILE_LOCK:
+        parsed = _load_config_dict_for_write_http(config_path)
+
+        records = _load_normalized_api_keys_from_yaml(parsed)
+        remaining = [r for r in records if r["key"] not in target_set]
+        deleted_keys = [r["key"] for r in records if r["key"] in target_set]
+        if deleted_keys:
+            parsed["api_keys"] = [serialize_api_key_record_for_yaml(r) for r in remaining]
+            atomic_write_text(
+                config_path, yaml.dump(parsed, allow_unicode=True, sort_keys=False)
+            )
+            invalidate_config_cache()
     if deleted_keys:
-        parsed["api_keys"] = [serialize_api_key_record_for_yaml(r) for r in remaining]
-        atomic_write_text(
-            config_path, yaml.dump(parsed, allow_unicode=True, sort_keys=False)
-        )
-        invalidate_config_cache()
         for k_val in deleted_keys:
             api_key_usage_store.reset_usage(k_val)
         logger.info("批量删除 API Key: count=%d", len(deleted_keys))
@@ -1310,11 +1397,11 @@ async def create_api_key(
         purge_expired_api_keys,
         serialize_api_key_record_for_yaml,
     )
+    from aistudio_api.infrastructure.gateway.model_defaults import CONFIG_FILE_LOCK
     from aistudio_api.infrastructure.utils.activity_log import extract_client_ip
 
     creator_ip = extract_client_ip(request) or ""
 
-    purge_expired_api_keys()
     new_key = (
         req.key.strip()
         if req.key and req.key.strip()
@@ -1323,86 +1410,85 @@ async def create_api_key(
     created_at = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S")
 
     config_path = _resolve_config_path(None)
-    content = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
-    parsed = yaml.safe_load(content) or {}
-    if not isinstance(parsed, dict):
-        parsed = {}
+    with CONFIG_FILE_LOCK:
+        purge_expired_api_keys()
+        parsed = _load_config_dict_for_write_http(config_path)
 
-    tpl: dict[str, Any] | None = None
-    if req.template_id:
-        templates = _load_normalized_api_key_templates_from_yaml(parsed)
-        tpl = next((t for t in templates if t["id"] == req.template_id), None)
-        if tpl is None:
-            raise HTTPException(404, detail="指定的配置模板不存在")
+        tpl: dict[str, Any] | None = None
+        if req.template_id:
+            templates = _load_normalized_api_key_templates_from_yaml(parsed)
+            tpl = next((t for t in templates if t["id"] == req.template_id), None)
+            if tpl is None:
+                raise HTTPException(404, detail="指定的配置模板不存在")
 
-    expires_at_val = _resolve_requested_expires_at(
-        expires_at=req.expires_at,
-        expires_in_minutes=req.expires_in_minutes,
-        expires_in_hours=req.expires_in_hours,
-        expires_in_days=req.expires_in_days,
-        never_expire=req.never_expire,
-        template=tpl,
-    )
-    if expires_at_val and is_api_key_expired({"expires_at": expires_at_val}):
-        raise HTTPException(400, detail="过期时间不能早于当前时间")
+        expires_at_val = _resolve_requested_expires_at(
+            expires_at=req.expires_at,
+            expires_in_minutes=req.expires_in_minutes,
+            expires_in_hours=req.expires_in_hours,
+            expires_in_days=req.expires_in_days,
+            never_expire=req.never_expire,
+            template=tpl,
+        )
+        if expires_at_val and is_api_key_expired({"expires_at": expires_at_val}):
+            raise HTTPException(400, detail="过期时间不能早于当前时间")
 
-    name = (
-        req.name.strip()
-        if req.name and req.name.strip() and req.name.strip() != "API Key"
-        else (str(tpl.get("key_name_prefix") or tpl.get("name")) if tpl else (req.name.strip() or "API Key"))
-    )
+        name = (
+            req.name.strip()
+            if req.name and req.name.strip() and req.name.strip() != "API Key"
+            else (str(tpl.get("key_name_prefix") or tpl.get("name")) if tpl else (req.name.strip() or "API Key"))
+        )
 
-    records = _load_normalized_api_keys_from_yaml(parsed)
-    if any(r["key"] == new_key for r in records):
-        raise HTTPException(409, detail="该 API Key 已存在，请更换自定义密钥")
+        records = _load_normalized_api_keys_from_yaml(parsed)
+        if any(r["key"] == new_key for r in records):
+            raise HTTPException(409, detail="该 API Key 已存在，请更换自定义密钥")
 
-    raw_new: dict[str, Any] = {
-        "name": name,
-        "key": new_key,
-        "created_at": created_at,
-        "created_by_ip": creator_ip,
-        "expires_at": expires_at_val,
-        "enabled": (
-            bool(req.enabled)
-            if req.enabled is not None
-            else (bool(tpl.get("enabled", True)) if tpl else True)
-        ),
-        "allowed_models": (
-            list(req.allowed_models)
-            if req.allowed_models is not None
-            else (list(tpl.get("allowed_models") or []) if tpl else [])
-        ),
-        "rpm_limit": (
-            max(0, int(req.rpm_limit))
-            if req.rpm_limit is not None
-            else (int(tpl.get("rpm_limit") or 0) if tpl else 0)
-        ),
-        "daily_limit": (
-            max(0, int(req.daily_limit))
-            if req.daily_limit is not None
-            else (int(tpl.get("daily_limit") or 0) if tpl else 0)
-        ),
-        "total_limit": (
-            max(0, int(req.total_limit))
-            if req.total_limit is not None
-            else (int(tpl.get("total_limit") or 0) if tpl else 0)
-        ),
-        "model_limits": (
-            {k: v.model_dump() for k, v in req.model_limits.items()}
-            if req.model_limits is not None
-            else (dict(tpl.get("model_limits") or {}) if tpl else {})
-        ),
-    }
-    norm_new = normalize_api_key_record(raw_new)
-    if norm_new is None:
-        raise HTTPException(400, detail="API Key 不能为空")
-    records.append(norm_new)
+        raw_new: dict[str, Any] = {
+            "name": name,
+            "key": new_key,
+            "created_at": created_at,
+            "created_by_ip": creator_ip,
+            "expires_at": expires_at_val,
+            "enabled": (
+                bool(req.enabled)
+                if req.enabled is not None
+                else (bool(tpl.get("enabled", True)) if tpl else True)
+            ),
+            "allowed_models": (
+                list(req.allowed_models)
+                if req.allowed_models is not None
+                else (list(tpl.get("allowed_models") or []) if tpl else [])
+            ),
+            "rpm_limit": (
+                int(req.rpm_limit)
+                if req.rpm_limit is not None
+                else (int(tpl.get("rpm_limit") or 0) if tpl else 0)
+            ),
+            "daily_limit": (
+                int(req.daily_limit)
+                if req.daily_limit is not None
+                else (int(tpl.get("daily_limit") or 0) if tpl else 0)
+            ),
+            "total_limit": (
+                int(req.total_limit)
+                if req.total_limit is not None
+                else (int(tpl.get("total_limit") or 0) if tpl else 0)
+            ),
+            "model_limits": (
+                {k: v.model_dump() for k, v in req.model_limits.items()}
+                if req.model_limits is not None
+                else (dict(tpl.get("model_limits") or {}) if tpl else {})
+            ),
+        }
+        norm_new = normalize_api_key_record(raw_new)
+        if norm_new is None:
+            raise HTTPException(400, detail="API Key 不能为空")
+        records.append(norm_new)
 
-    parsed["api_keys"] = [serialize_api_key_record_for_yaml(r) for r in records]
-    atomic_write_text(
-        config_path, yaml.dump(parsed, allow_unicode=True, sort_keys=False)
-    )
-    invalidate_config_cache()
+        parsed["api_keys"] = [serialize_api_key_record_for_yaml(r) for r in records]
+        atomic_write_text(
+            config_path, yaml.dump(parsed, allow_unicode=True, sort_keys=False)
+        )
+        invalidate_config_cache()
 
     logger.info(
         "创建 API Key: 备注=%s, 前缀=%s, 过期=%s, 创建者IP=%s",
@@ -1449,22 +1535,22 @@ async def delete_api_key(key_value: str) -> dict[str, bool]:
         serialize_api_key_record_for_yaml,
     )
 
+    from aistudio_api.infrastructure.gateway.model_defaults import CONFIG_FILE_LOCK
+
     config_path = _resolve_config_path(None)
-    content = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
-    parsed = yaml.safe_load(content) or {}
-    if not isinstance(parsed, dict):
-        raise HTTPException(404, detail="未找到 API Key")
+    with CONFIG_FILE_LOCK:
+        parsed = _load_config_dict_for_write_http(config_path)
 
-    records = _load_normalized_api_keys_from_yaml(parsed)
-    remaining = [r for r in records if r["key"] != key_value]
-    if len(remaining) == len(records):
-        raise HTTPException(404, detail="未找到该 API Key")
+        records = _load_normalized_api_keys_from_yaml(parsed)
+        remaining = [r for r in records if r["key"] != key_value]
+        if len(remaining) == len(records):
+            raise HTTPException(404, detail="未找到该 API Key")
 
-    parsed["api_keys"] = [serialize_api_key_record_for_yaml(r) for r in remaining]
-    atomic_write_text(
-        config_path, yaml.dump(parsed, allow_unicode=True, sort_keys=False)
-    )
-    invalidate_config_cache()
+        parsed["api_keys"] = [serialize_api_key_record_for_yaml(r) for r in remaining]
+        atomic_write_text(
+            config_path, yaml.dump(parsed, allow_unicode=True, sort_keys=False)
+        )
+        invalidate_config_cache()
     api_key_usage_store.reset_usage(key_value)
 
     logger.info("删除 API Key: 前缀=%s", key_value[:8] + "...")
@@ -1483,87 +1569,90 @@ async def update_api_key_name(
         serialize_api_key_record_for_yaml,
     )
 
+    from aistudio_api.infrastructure.gateway.model_defaults import CONFIG_FILE_LOCK
+
     config_path = _resolve_config_path(None)
-    content = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
-    parsed = yaml.safe_load(content) or {}
-    if not isinstance(parsed, dict):
-        raise HTTPException(404, detail="未找到 API Key")
+    with CONFIG_FILE_LOCK:
+        parsed = _load_config_dict_for_write_http(config_path)
 
-    records = _load_normalized_api_keys_from_yaml(parsed)
-    updated_record: dict[str, Any] | None = None
-    new_records: list[dict[str, Any]] = []
+        records = _load_normalized_api_keys_from_yaml(parsed)
+        updated_record: dict[str, Any] | None = None
+        new_records: list[dict[str, Any]] = []
 
-    for rec in records:
-        if rec["key"] == key_value:
-            was_expired = bool(rec.get("expired")) or is_api_key_expired(rec)
-            merged = dict(rec)
-            if req.name is not None:
-                merged["name"] = req.name.strip() or "API Key"
-            if req.enabled is not None:
-                merged["enabled"] = bool(req.enabled)
-            if req.allowed_models is not None:
-                merged["allowed_models"] = list(req.allowed_models)
-            if req.rpm_limit is not None:
-                merged["rpm_limit"] = max(0, int(req.rpm_limit))
-            if req.daily_limit is not None:
-                merged["daily_limit"] = max(0, int(req.daily_limit))
-            if req.total_limit is not None:
-                merged["total_limit"] = max(0, int(req.total_limit))
-            if req.model_limits is not None:
-                merged["model_limits"] = {
-                    k: v.model_dump() for k, v in req.model_limits.items()
-                }
-            renewed_expiry = False
-            if req.clear_expires_at or (
-                req.expires_at is not None and not req.expires_at.strip()
-            ):
-                merged["expires_at"] = None
-                renewed_expiry = True
-            elif (
-                (req.expires_at is not None and req.expires_at.strip())
-                or any(
-                    v is not None and int(v) > 0
-                    for v in (
-                        req.expires_in_minutes,
-                        req.expires_in_hours,
-                        req.expires_in_days,
+        for rec in records:
+            if rec["key"] == key_value:
+                was_expired = bool(rec.get("expired")) or is_api_key_expired(rec)
+                merged = dict(rec)
+                if req.name is not None:
+                    merged["name"] = req.name.strip() or "API Key"
+                if req.enabled is not None:
+                    merged["enabled"] = bool(req.enabled)
+                if req.allowed_models is not None:
+                    merged["allowed_models"] = list(req.allowed_models)
+                if req.rpm_limit is not None:
+                    merged["rpm_limit"] = int(req.rpm_limit)
+                if req.daily_limit is not None:
+                    merged["daily_limit"] = int(req.daily_limit)
+                if req.total_limit is not None:
+                    merged["total_limit"] = int(req.total_limit)
+                if req.model_limits is not None:
+                    merged["model_limits"] = {
+                        k: v.model_dump() for k, v in req.model_limits.items()
+                    }
+                renewed_expiry = False
+                if req.clear_expires_at or (
+                    req.expires_at is not None and not req.expires_at.strip()
+                ):
+                    merged["expires_at"] = None
+                    renewed_expiry = True
+                elif (
+                    (req.expires_at is not None and req.expires_at.strip())
+                    or any(
+                        v is not None and int(v) > 0
+                        for v in (
+                            req.expires_in_minutes,
+                            req.expires_in_hours,
+                            req.expires_in_days,
+                        )
                     )
-                )
-            ):
-                resolved_exp = compute_expires_at(
-                    expires_at=req.expires_at,
-                    expires_in_minutes=req.expires_in_minutes,
-                    expires_in_hours=req.expires_in_hours,
-                    expires_in_days=req.expires_in_days,
-                )
-                if resolved_exp is None:
-                    raise HTTPException(400, detail="过期时间格式无效")
-                if is_api_key_expired({"expires_at": resolved_exp}):
-                    raise HTTPException(400, detail="过期时间不能早于当前时间")
-                merged["expires_at"] = resolved_exp
-                renewed_expiry = True
+                ):
+                    try:
+                        resolved_exp = compute_expires_at(
+                            expires_at=req.expires_at,
+                            expires_in_minutes=req.expires_in_minutes,
+                            expires_in_hours=req.expires_in_hours,
+                            expires_in_days=req.expires_in_days,
+                        )
+                    except ValueError as exc:
+                        raise HTTPException(400, detail=str(exc)) from exc
+                    if resolved_exp is None:
+                        raise HTTPException(400, detail="过期时间格式无效")
+                    if is_api_key_expired({"expires_at": resolved_exp}):
+                        raise HTTPException(400, detail="过期时间不能早于当前时间")
+                    merged["expires_at"] = resolved_exp
+                    renewed_expiry = True
 
-            if renewed_expiry:
-                merged["expired"] = False
-                if was_expired and req.enabled is None:
-                    merged["enabled"] = True
+                if renewed_expiry:
+                    merged["expired"] = False
+                    if was_expired and req.enabled is None:
+                        merged["enabled"] = True
 
-            norm = normalize_api_key_record(merged)
-            if norm is None:
-                raise HTTPException(400, detail="API Key 规则校验失败")
-            updated_record = norm
-            new_records.append(norm)
-        else:
-            new_records.append(rec)
+                norm = normalize_api_key_record(merged)
+                if norm is None:
+                    raise HTTPException(400, detail="API Key 规则校验失败")
+                updated_record = norm
+                new_records.append(norm)
+            else:
+                new_records.append(rec)
 
-    if updated_record is None:
-        raise HTTPException(404, detail="未找到该 API Key")
+        if updated_record is None:
+            raise HTTPException(404, detail="未找到该 API Key")
 
-    parsed["api_keys"] = [serialize_api_key_record_for_yaml(r) for r in new_records]
-    atomic_write_text(
-        config_path, yaml.dump(parsed, allow_unicode=True, sort_keys=False)
-    )
-    invalidate_config_cache()
+        parsed["api_keys"] = [serialize_api_key_record_for_yaml(r) for r in new_records]
+        atomic_write_text(
+            config_path, yaml.dump(parsed, allow_unicode=True, sort_keys=False)
+        )
+        invalidate_config_cache()
     logger.info(
         "更新 API Key 配置: 前缀=%s, 备注=%s, enabled=%s, allowed_models=%d, rpm=%d, daily=%d, total=%d, model_limits=%d, expires_at=%s",
         key_value[:8] + "...",
@@ -2546,49 +2635,48 @@ async def update_pool_enhancements(
         get_replay_cache_stats,
     )
     from aistudio_api.infrastructure.gateway.model_defaults import (
+        CONFIG_FILE_LOCK,
         get_configured_enhancements,
         validate_config_sections,
     )
 
     config_path = _resolve_config_path(None)
-    raw_text = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
-    parsed: object = yaml.safe_load(raw_text) if raw_text.strip() else {}
-    if not isinstance(parsed, dict):
-        parsed = {}
-    current = get_configured_enhancements()
-    enh: dict[str, object] = {}
-    for section, base in current.items():
-        enh[section] = dict(base) if isinstance(base, dict) else base
-    if req.anti_truncation:
-        at = enh.get("anti_truncation")
-        at_dict = dict(at) if isinstance(at, dict) else {}
-        at_dict.update(req.anti_truncation)
-        enh["anti_truncation"] = at_dict
-    if req.fake_stream:
-        fs = enh.get("fake_stream")
-        fs_dict = dict(fs) if isinstance(fs, dict) else {}
-        fs_dict.update(req.fake_stream)
-        enh["fake_stream"] = fs_dict
-    if req.auto_retry is not None:
-        ar = enh.get("auto_retry")
-        ar_dict = dict(ar) if isinstance(ar, dict) else {}
-        ar_dict.update(req.auto_retry)
-        enh["auto_retry"] = ar_dict
-    if req.cache_replay is not None:
-        cr = enh.get("cache_replay")
-        cr_dict = dict(cr) if isinstance(cr, dict) else {}
-        cr_dict.update(req.cache_replay)
-        enh["cache_replay"] = cr_dict
-    parsed["enhancements"] = enh
-    try:
-        validate_config_sections(parsed)
-    except ValueError as e:
-        raise HTTPException(400, detail=f"配置校验失败: {e}") from e
+    with CONFIG_FILE_LOCK:
+        parsed = _load_config_dict_for_write_http(config_path)
+        current = get_configured_enhancements()
+        enh: dict[str, object] = {}
+        for section, base in current.items():
+            enh[section] = dict(base) if isinstance(base, dict) else base
+        if req.anti_truncation:
+            at = enh.get("anti_truncation")
+            at_dict = dict(at) if isinstance(at, dict) else {}
+            at_dict.update(req.anti_truncation)
+            enh["anti_truncation"] = at_dict
+        if req.fake_stream:
+            fs = enh.get("fake_stream")
+            fs_dict = dict(fs) if isinstance(fs, dict) else {}
+            fs_dict.update(req.fake_stream)
+            enh["fake_stream"] = fs_dict
+        if req.auto_retry is not None:
+            ar = enh.get("auto_retry")
+            ar_dict = dict(ar) if isinstance(ar, dict) else {}
+            ar_dict.update(req.auto_retry)
+            enh["auto_retry"] = ar_dict
+        if req.cache_replay is not None:
+            cr = enh.get("cache_replay")
+            cr_dict = dict(cr) if isinstance(cr, dict) else {}
+            cr_dict.update(req.cache_replay)
+            enh["cache_replay"] = cr_dict
+        parsed["enhancements"] = enh
+        try:
+            validate_config_sections(parsed)
+        except ValueError as e:
+            raise HTTPException(400, detail=f"配置校验失败: {e}") from e
 
-    atomic_write_text(
-        config_path, yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False)
-    )
-    invalidate_config_cache()
+        atomic_write_text(
+            config_path, yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False)
+        )
+        invalidate_config_cache()
     at_cfg = enh.get("anti_truncation")
     fs_cfg = enh.get("fake_stream")
     ar_cfg = enh.get("auto_retry")
@@ -2718,73 +2806,72 @@ async def update_pool_experimental_routing(
     """保存实验性智能切号与模型专号路由配置（写入 config.yaml 的 rotator.experimental_routing 并热重载）。"""
     from aistudio_api.application.enhancements import split_model_flags
     from aistudio_api.infrastructure.gateway.model_defaults import (
+        CONFIG_FILE_LOCK,
         get_configured_experimental_routing,
         normalize_model_name,
         validate_config_sections,
     )
 
     config_path = _resolve_config_path(None)
-    raw_text = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
-    parsed: object = yaml.safe_load(raw_text) if raw_text.strip() else {}
-    if not isinstance(parsed, dict):
-        parsed = {}
+    with CONFIG_FILE_LOCK:
+        parsed = _load_config_dict_for_write_http(config_path)
 
-    rot = parsed.get("rotator")
-    if not isinstance(rot, dict):
-        rot = {}
-        parsed["rotator"] = rot
+        rot = parsed.get("rotator")
+        if not isinstance(rot, dict):
+            rot = {}
+            parsed["rotator"] = rot
 
-    current = get_configured_experimental_routing()
-    merged: dict[str, object] = {
-        "enabled": bool(current.get("enabled", False))
-        if req.enabled is None
-        else bool(req.enabled),
-        "prefer_free_for_unassigned": bool(
-            current.get("prefer_free_for_unassigned", True)
+        current = get_configured_experimental_routing()
+        merged: dict[str, object] = {
+            "enabled": bool(current.get("enabled", False))
+            if req.enabled is None
+            else bool(req.enabled),
+            "prefer_free_for_unassigned": bool(
+                current.get("prefer_free_for_unassigned", True)
+            )
+            if req.prefer_free_for_unassigned is None
+            else bool(req.prefer_free_for_unassigned),
+            "same_tier_failover": bool(current.get("same_tier_failover", True))
+            if req.same_tier_failover is None
+            else bool(req.same_tier_failover),
+            "independent_model_quotas": bool(current.get("independent_model_quotas", True))
+            if req.independent_model_quotas is None
+            else bool(req.independent_model_quotas),
+        }
+        raw_am = (
+            current.get("account_models", {})
+            if req.account_models is None
+            else req.account_models
         )
-        if req.prefer_free_for_unassigned is None
-        else bool(req.prefer_free_for_unassigned),
-        "same_tier_failover": bool(current.get("same_tier_failover", True))
-        if req.same_tier_failover is None
-        else bool(req.same_tier_failover),
-        "independent_model_quotas": bool(current.get("independent_model_quotas", True))
-        if req.independent_model_quotas is None
-        else bool(req.independent_model_quotas),
-    }
-    raw_am = (
-        current.get("account_models", {})
-        if req.account_models is None
-        else req.account_models
-    )
-    cleaned_am: dict[str, list[str]] = {}
-    if isinstance(raw_am, dict):
-        for aid, mlist in raw_am.items():
-            clean_aid = str(aid or "").strip()
-            if not clean_aid or not isinstance(mlist, list):
-                continue
-            deduped: list[str] = []
-            seen: set[str] = set()
-            for item in mlist:
-                cleaned = str(item or "").strip().removeprefix("models/")
-                base_id, _, _ = split_model_flags(cleaned)
-                norm = normalize_model_name(base_id or cleaned)
-                if norm and norm not in seen:
-                    seen.add(norm)
-                    deduped.append(norm)
-            if deduped:
-                cleaned_am[clean_aid] = deduped
-    merged["account_models"] = cleaned_am
-    rot["experimental_routing"] = merged
+        cleaned_am: dict[str, list[str]] = {}
+        if isinstance(raw_am, dict):
+            for aid, mlist in raw_am.items():
+                clean_aid = str(aid or "").strip()
+                if not clean_aid or not isinstance(mlist, list):
+                    continue
+                deduped: list[str] = []
+                seen: set[str] = set()
+                for item in mlist:
+                    cleaned = str(item or "").strip().removeprefix("models/")
+                    base_id, _, _ = split_model_flags(cleaned)
+                    norm = normalize_model_name(base_id or cleaned)
+                    if norm and norm not in seen:
+                        seen.add(norm)
+                        deduped.append(norm)
+                if deduped:
+                    cleaned_am[clean_aid] = deduped
+        merged["account_models"] = cleaned_am
+        rot["experimental_routing"] = merged
 
-    try:
-        validate_config_sections(parsed)
-    except ValueError as e:
-        raise HTTPException(400, detail=f"配置校验失败: {e}") from e
+        try:
+            validate_config_sections(parsed)
+        except ValueError as e:
+            raise HTTPException(400, detail=f"配置校验失败: {e}") from e
 
-    atomic_write_text(
-        config_path, yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False)
-    )
-    invalidate_config_cache()
+        atomic_write_text(
+            config_path, yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False)
+        )
+        invalidate_config_cache()
     saved = get_configured_experimental_routing()
     logger.info(
         "已更新实验性切号配置: enabled=%s, prefer_free=%s, same_tier=%s, independent=%s, assigned_accounts=%d",
@@ -2804,6 +2891,7 @@ async def update_pool_quota_reset(req: QuotaResetUpdateRequest) -> dict[str, obj
 
     from aistudio_api.application.account_rotator import get_quota_reset_info
     from aistudio_api.infrastructure.gateway.model_defaults import (
+        CONFIG_FILE_LOCK,
         get_configured_quota_reset,
         validate_config_sections,
     )
@@ -2823,28 +2911,26 @@ async def update_pool_quota_reset(req: QuotaResetUpdateRequest) -> dict[str, obj
         raise HTTPException(400, detail="minute 必须在 0~59 之间")
 
     config_path = _resolve_config_path(None)
-    raw_text = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
-    parsed: object = yaml.safe_load(raw_text) if raw_text.strip() else {}
-    if not isinstance(parsed, dict):
-        parsed = {}
-    rotator_cfg = parsed.get("rotator")
-    if not isinstance(rotator_cfg, dict):
-        rotator_cfg = {}
-    rotator_cfg["quota_reset"] = {
-        "timezone": tz_name,
-        "hour": hour,
-        "minute": minute,
-    }
-    parsed["rotator"] = rotator_cfg
-    try:
-        validate_config_sections(parsed)
-    except ValueError as e:
-        raise HTTPException(400, detail=f"配置校验失败: {e}") from e
+    with CONFIG_FILE_LOCK:
+        parsed = _load_config_dict_for_write_http(config_path)
+        rotator_cfg = parsed.get("rotator")
+        if not isinstance(rotator_cfg, dict):
+            rotator_cfg = {}
+        rotator_cfg["quota_reset"] = {
+            "timezone": tz_name,
+            "hour": hour,
+            "minute": minute,
+        }
+        parsed["rotator"] = rotator_cfg
+        try:
+            validate_config_sections(parsed)
+        except ValueError as e:
+            raise HTTPException(400, detail=f"配置校验失败: {e}") from e
 
-    atomic_write_text(
-        config_path, yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False)
-    )
-    invalidate_config_cache()
+        atomic_write_text(
+            config_path, yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False)
+        )
+        invalidate_config_cache()
     logger.info("已更新每日额度刷新时刻: timezone=%s, %02d:%02d", tz_name, hour, minute)
     return {"ok": True, **get_quota_reset_info()}
 
@@ -3333,14 +3419,35 @@ async def pool_extension_browser_launch(
     from aistudio_api.infrastructure.browser import extension_bridge
 
     target_url = req.url or extension_bridge.PG_URL
+    try:
+        target_url = extension_bridge._validate_safe_pg_url(target_url)
+    except ValueError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
     if req.profile_key:
+        # 白名单校验 profile_key，防止伪造 CLI 标志参数注入
+        known_keys = {
+            str(p.get("profile_key") or "")
+            for p in extension_bridge.discover_extension_profiles()
+            if isinstance(p, dict)
+        }
+        if req.profile_key not in known_keys:
+            raise HTTPException(
+                400,
+                detail="未知或未授权的浏览器配置 profile_key，请先刷新已安装扩展浏览器列表",
+            )
         browser, _, pdir = req.profile_key.partition(":")
-        return extension_bridge.open_pg_in_real_browser(
+        res = extension_bridge.open_pg_in_real_browser(
             target_url,
             preferred_browser=browser or None,
             profile_dir=pdir or None,
         )
-    return extension_bridge.launch_enabled_extension_browsers(target_url)
+        if not res.get("ok") and "非法" in str(res.get("error") or ""):
+            raise HTTPException(400, detail=str(res.get("error")))
+        return res
+    res = extension_bridge.launch_enabled_extension_browsers(target_url)
+    if not res.get("ok") and "非法" in str(res.get("error") or ""):
+        raise HTTPException(400, detail=str(res.get("error")))
+    return res
 
 
 @protected_router.post("/pool/extension/trigger")
@@ -3430,14 +3537,24 @@ def _detect_lan_ipv4_addresses() -> list[str]:
 @protected_router.get("/pool/network-info")
 async def pool_network_info(request: Request) -> dict[str, object]:
     """返回局域网/公网/域名调用所需的本机网络信息与安全配置检查结果。"""
+    import os
+
+    from aistudio_api.api.state import runtime_state
     from aistudio_api.config import settings
     from aistudio_api.infrastructure.gateway.model_defaults import (
         get_configured_api_keys,
         get_configured_network_access,
+        get_configured_server_settings,
     )
 
     lan_ips = _detect_lan_ipv4_addresses()
-    port = settings.port
+    port = int(getattr(runtime_state, "listen_port", None) or settings.port)
+    listen_host = str(getattr(runtime_state, "listen_host", None) or settings.host or "0.0.0.0")
+    server_cfg = get_configured_server_settings()
+    configured_port = int(server_cfg.get("port") or port)
+    configured_host = str(server_cfg.get("host") or listen_host)
+    env_port_override = bool((os.getenv("AISTUDIO_PORT") or "").strip())
+    env_host_override = bool((os.getenv("AISTUDIO_HOST") or "").strip())
     configured_keys = get_configured_api_keys() | settings.api_keys
     host_header = (
         request.headers.get("x-forwarded-host") or request.headers.get("host") or ""
@@ -3448,9 +3565,15 @@ async def pool_network_info(request: Request) -> dict[str, object]:
         .strip()
     )
 
+    from aistudio_api.application.admin_access import get_web_auth_source
+
     return {
         "port": port,
-        "listen_host": "0.0.0.0",
+        "listen_host": listen_host,
+        "configured_port": configured_port,
+        "configured_host": configured_host,
+        "env_port_override": env_port_override,
+        "env_host_override": env_host_override,
         "lan_ips": lan_ips,
         "primary_lan_ip": lan_ips[0] if lan_ips else None,
         "current_origin": f"{scheme}://{host_header}"
@@ -3459,10 +3582,108 @@ async def pool_network_info(request: Request) -> dict[str, object]:
         "api_key_configured": bool(configured_keys),
         "api_key_count": len(configured_keys),
         "web_password_configured": bool(settings.auth_enabled),
+        "web_password_source": get_web_auth_source(),
         "network_access": get_configured_network_access(),
         "firewall_cmd_ps": (
             f'New-NetFirewallRule -DisplayName "aistudio-api-{port}" '
             f"-Direction Inbound -Protocol TCP -LocalPort {port} -Action Allow -Profile Private"
+        ),
+    }
+
+
+class ServerListenConfigRequest(BaseModel):
+    host: str | None = None
+    port: int | None = Field(default=None, ge=1, le=65535)
+    restart: bool = False
+
+
+@protected_router.get("/config/server")
+async def get_server_listen_config() -> dict[str, object]:
+    """获取当前运行中与已持久化的服务监听地址和端口设置。"""
+    import os
+    import sys
+
+    from aistudio_api.api.state import runtime_state
+    from aistudio_api.config import settings
+    from aistudio_api.infrastructure.gateway.model_defaults import (
+        get_configured_server_settings,
+    )
+
+    active_port = int(getattr(runtime_state, "listen_port", None) or settings.port)
+    active_host = str(getattr(runtime_state, "listen_host", None) or settings.host or "0.0.0.0")
+    cfg = get_configured_server_settings()
+    cfg_port = int(cfg.get("port") or 8080)
+    cfg_host = str(cfg.get("host") or "0.0.0.0")
+    can_auto_restart = bool(
+        getattr(runtime_state, "uvicorn_server", None) is not None
+        and not (sys.platform != "win32" and os.getpid() == 1)
+    )
+    return {
+        "listen_host": active_host,
+        "listen_port": active_port,
+        "configured_host": cfg_host,
+        "configured_port": cfg_port,
+        "env_port_override": bool((os.getenv("AISTUDIO_PORT") or "").strip()),
+        "env_host_override": bool((os.getenv("AISTUDIO_HOST") or "").strip()),
+        "restart_required": (active_port != cfg_port or active_host != cfg_host),
+        "can_auto_restart": can_auto_restart,
+    }
+
+
+@protected_router.put("/config/server")
+async def update_server_listen_config(
+    req: ServerListenConfigRequest,
+) -> dict[str, object]:
+    """自定义服务监听地址与端口（写入 config.yaml 的 server 段），可选立即平滑重启生效。"""
+    import os
+    from pathlib import Path
+
+    from aistudio_api.api.state import runtime_state
+    from aistudio_api.config import settings
+    from aistudio_api.infrastructure.gateway.model_defaults import (
+        update_configured_server_settings,
+    )
+
+    try:
+        saved = update_configured_server_settings(host=req.host, port=req.port)
+    except ValueError as e:
+        raise HTTPException(400, detail=str(e)) from e
+
+    new_host = str(saved["host"])
+    new_port = int(saved["port"])
+    settings.host = new_host
+    settings.port = new_port
+
+    active_port = int(getattr(runtime_state, "listen_port", None) or new_port)
+    active_host = str(getattr(runtime_state, "listen_host", None) or new_host)
+    restarting = False
+    if req.restart:
+        project_root = Path(__file__).resolve().parents[3]
+        restarting = _schedule_gateway_restart(
+            project_root, port=new_port, host=new_host, clear_env_listen=True
+        )
+
+    logger.info(
+        "服务监听配置已保存: host=%s, port=%d, restart=%s, restarting=%s",
+        new_host,
+        new_port,
+        req.restart,
+        restarting,
+    )
+    return {
+        "ok": True,
+        "configured_host": new_host,
+        "configured_port": new_port,
+        "listen_host": active_host,
+        "listen_port": active_port,
+        "env_port_override": bool((os.getenv("AISTUDIO_PORT") or "").strip()),
+        "env_host_override": bool((os.getenv("AISTUDIO_HOST") or "").strip()),
+        "restart_required": (active_port != new_port or active_host != new_host),
+        "restarting": restarting,
+        "message": (
+            f"已保存监听配置 ({new_host}:{new_port})，正在按新端口重启服务..."
+            if restarting
+            else f"已保存监听配置 ({new_host}:{new_port})，重启网关服务后生效"
         ),
     }
 
@@ -3561,7 +3782,15 @@ async def check_system_update(
     return result
 
 
-def _spawn_restart_helper(*, old_pid: int, project_root: Any, port: int) -> bool:
+def _spawn_restart_helper(
+    *,
+    old_pid: int,
+    project_root: Any,
+    port: int,
+    host: str = "0.0.0.0",
+    old_port: int | None = None,
+    clear_env_listen: bool = False,
+) -> bool:
     """拉起独立脱离父进程的重启接力脚本：等旧进程释放端口后拉起新版网关。"""
     import os
     import subprocess
@@ -3573,9 +3802,10 @@ def _spawn_restart_helper(*, old_pid: int, project_root: Any, port: int) -> bool
     if not main_py.is_file():
         return False
 
+    wait_port = int(old_port or port)
     helper_code = (
         "import os, socket, subprocess, sys, time\n"
-        "old_pid, root, port = int(sys.argv[1]), sys.argv[2], int(sys.argv[3])\n"
+        "old_pid, root, port, host, wait_port, clear_env = int(sys.argv[1]), sys.argv[2], int(sys.argv[3]), sys.argv[4], int(sys.argv[5]), sys.argv[6] == '1'\n"
         "def port_open(p):\n"
         "    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:\n"
         "        s.settimeout(0.3)\n"
@@ -3596,7 +3826,7 @@ def _spawn_restart_helper(*, old_pid: int, project_root: Any, port: int) -> bool
         "        return False\n"
         "deadline = time.time() + 18.0\n"
         "while time.time() < deadline:\n"
-        "    if not pid_alive(old_pid) and not port_open(port):\n"
+        "    if not pid_alive(old_pid) and not port_open(wait_port):\n"
         "        break\n"
         "    time.sleep(0.25)\n"
         "time.sleep(0.3)\n"
@@ -3609,9 +3839,12 @@ def _spawn_restart_helper(*, old_pid: int, project_root: Any, port: int) -> bool
         "            except OSError:\n"
         "                pass\n"
         "env = os.environ.copy()\n"
+        "if clear_env:\n"
+        "    env.pop('AISTUDIO_PORT', None)\n"
+        "    env.pop('AISTUDIO_HOST', None)\n"
         "src_path = os.path.join(root, 'src')\n"
         "env['PYTHONPATH'] = src_path\n"
-        "cmd = [sys.executable, 'main.py', 'server', '--port', str(port)]\n"
+        "cmd = [sys.executable, 'main.py', 'server', '--host', host, '--port', str(port)]\n"
         "if os.name == 'nt':\n"
         "    si = subprocess.STARTUPINFO()\n"
         "    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW\n"
@@ -3636,7 +3869,17 @@ def _spawn_restart_helper(*, old_pid: int, project_root: Any, port: int) -> bool
         kwargs["start_new_session"] = True
 
     subprocess.Popen(
-        [sys.executable, "-c", helper_code, str(old_pid), str(root), str(port)],
+        [
+            sys.executable,
+            "-c",
+            helper_code,
+            str(old_pid),
+            str(root),
+            str(port),
+            str(host or "0.0.0.0"),
+            str(wait_port),
+            "1" if clear_env_listen else "0",
+        ],
         **kwargs,
     )
     return True
@@ -3646,7 +3889,9 @@ def _schedule_gateway_restart(
     project_root: Any,
     *,
     port: int,
+    host: str | None = None,
     delay_seconds: float = 0.8,
+    clear_env_listen: bool = False,
 ) -> bool:
     """延迟触发优雅退出并由独立接力子进程拉起新版网关。"""
     import asyncio
@@ -3654,6 +3899,7 @@ def _schedule_gateway_restart(
     import sys
 
     from aistudio_api.api.state import runtime_state
+    from aistudio_api.config import settings
 
     server = getattr(runtime_state, "uvicorn_server", None)
     if server is None or os.getenv("PYTEST_CURRENT_TEST"):
@@ -3662,12 +3908,20 @@ def _schedule_gateway_restart(
         logger.warning("当前进程为容器 PID 1，跳过进程内接力重启（请通过容器编排重启）")
         return False
 
+    target_host = str(host or getattr(runtime_state, "listen_host", None) or settings.host or "0.0.0.0")
+    old_port = int(getattr(runtime_state, "listen_port", None) or port)
+
     async def _do_restart() -> None:
         await asyncio.sleep(delay_seconds)
-        logger.info("更新完成，正在自动重启网关服务（端口 %d）...", port)
+        logger.info("正在自动重启网关服务（监听 %s:%d）...", target_host, port)
         try:
             spawned = _spawn_restart_helper(
-                old_pid=os.getpid(), project_root=project_root, port=port
+                old_pid=os.getpid(),
+                project_root=project_root,
+                port=port,
+                host=target_host,
+                old_port=old_port,
+                clear_env_listen=clear_env_listen,
             )
         except Exception as exc:
             logger.error("启动自动重启接力进程失败: %s", exc)

@@ -85,10 +85,12 @@ async function handleApplyPreset(presetId: string) {
 
 async function handleSaveSnapshot() {
   if (!snapshotName.value.trim()) return
-  await accountsStore.createSnapshotPreset(snapshotName.value.trim(), snapshotDesc.value.trim())
-  snapshotName.value = ''
-  snapshotDesc.value = ''
-  snapshotModalOpen.value = false
+  const created = await accountsStore.createSnapshotPreset(snapshotName.value.trim(), snapshotDesc.value.trim())
+  if (created) {
+    snapshotName.value = ''
+    snapshotDesc.value = ''
+    snapshotModalOpen.value = false
+  }
 }
 
 async function handleDeletePreset(presetId: string, name: string) {

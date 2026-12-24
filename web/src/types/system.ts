@@ -293,3 +293,17 @@ export interface SystemUpdateApplyResponse {
   restarting?: boolean
   error?: string
 }
+
+export interface ServerListenConfig {
+  listen_host: string
+  listen_port: number
+  configured_host: string
+  configured_port: number
+  env_port_override: boolean
+  env_host_override: boolean
+  restart_required: boolean
+  can_auto_restart?: boolean
+  ok?: boolean
+  restarting?: boolean
+  message?: string
+}

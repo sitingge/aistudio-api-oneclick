@@ -790,9 +790,89 @@ def resolve_timezone() -> str:
     return "America/Los_Angeles"
 
 
+def _read_server_config_from_yaml() -> dict[str, object]:
+    """轻量读取 config.yaml 中的 server 段（避免与 model_defaults 循环导入）。"""
+    try:
+        import yaml
+
+        cfg_path = resolve_config_file()
+        if not cfg_path.is_file():
+            return {}
+        raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict) and isinstance(raw.get("server"), dict):
+            return dict(raw["server"])
+    except Exception:
+        pass
+    return {}
+
+
+def normalize_listen_host(raw: object, *, strict: bool = False) -> str:
+    """校验并规范化服务监听地址（支持 0.0.0.0 / 127.0.0.1 / :: / ::1 / 合法 IP / localhost）。"""
+    import ipaddress
+
+    text = str(raw or "").strip()
+    if not text:
+        if strict:
+            raise ValueError("监听地址不能为空")
+        return "0.0.0.0"
+    if text.lower() == "localhost":
+        return "127.0.0.1"
+    try:
+        addr = ipaddress.ip_address(text)
+        return str(addr)
+    except ValueError as exc:
+        if strict:
+            raise ValueError(
+                f"无效的监听地址: {text}（请填写 0.0.0.0、127.0.0.1 或合法本机 IP）"
+            ) from exc
+        return "0.0.0.0"
+
+
+def normalize_listen_port(raw: object, *, strict: bool = False) -> int:
+    """校验并规范化服务监听端口（1 ~ 65535）。"""
+    if isinstance(raw, bool):
+        if strict:
+            raise ValueError("监听端口必须是 1~65535 之间的整数")
+        return 8080
+    try:
+        port = int(str(raw).strip())
+    except (TypeError, ValueError) as exc:
+        if strict:
+            raise ValueError("监听端口必须是 1~65535 之间的整数") from exc
+        return 8080
+    if not (1 <= port <= 65535):
+        if strict:
+            raise ValueError("监听端口必须在 1~65535 范围内")
+        return 8080
+    return port
+
+
+def resolve_server_port() -> int:
+    """解析默认监听端口：优先 AISTUDIO_PORT 环境变量，其次 config.yaml 的 server.port，默认 8080。"""
+    env_val = _load_env("AISTUDIO_PORT")
+    if env_val is not None:
+        return normalize_listen_port(env_val, strict=False)
+    server_cfg = _read_server_config_from_yaml()
+    if "port" in server_cfg and server_cfg["port"] is not None:
+        return normalize_listen_port(server_cfg["port"], strict=False)
+    return 8080
+
+
+def resolve_server_host() -> str:
+    """解析默认监听地址：优先 AISTUDIO_HOST 环境变量，其次 config.yaml 的 server.host，默认 0.0.0.0。"""
+    env_val = _load_env("AISTUDIO_HOST")
+    if env_val is not None:
+        return normalize_listen_host(env_val, strict=False)
+    server_cfg = _read_server_config_from_yaml()
+    if "host" in server_cfg and server_cfg["host"] is not None:
+        return normalize_listen_host(server_cfg["host"], strict=False)
+    return "0.0.0.0"
+
+
 @dataclass(slots=True)
 class Settings:
-    port: int = int(os.getenv("AISTUDIO_PORT", "8080"))
+    port: int = resolve_server_port()
+    host: str = resolve_server_host()
     auth_file: str | None = discover_auth_file()
     tmp_dir: str = os.getenv("AISTUDIO_TMP_DIR", tempfile.gettempdir())
     _proxy_url_override: str | None = None
@@ -831,8 +911,15 @@ class Settings:
 
     @property
     def auth_enabled(self) -> bool:
-        """网页管理端鉴权是否开启。"""
-        return bool(self.web_password)
+        """网页管理端鉴权是否开启（支持环境变量 AISTUDIO_WEB_PASSWORD 或网页端自定义密码）。"""
+        if (self.web_password or "").strip():
+            return True
+        try:
+            from aistudio_api.application.admin_access import admin_access_store
+
+            return admin_access_store.has_ui_password()
+        except Exception:
+            return False
 
 
 settings = Settings()

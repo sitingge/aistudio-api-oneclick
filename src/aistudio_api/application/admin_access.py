@@ -14,17 +14,19 @@
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
+import secrets
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
+from aistudio_api.config import resolve_data_dir
 from aistudio_api.infrastructure.utils.activity_log import normalize_client_ip
 from aistudio_api.infrastructure.utils.common import atomic_write_json
 from aistudio_api.infrastructure.utils.logger import get_logger
-from aistudio_api.config import resolve_data_dir
 
 logger = get_logger("admin.access")
 
@@ -35,6 +37,41 @@ PendingAction = Literal["approve", "blacklist", "dismiss"]
 _VALID_MODES: frozenset[str] = frozenset({"off", "whitelist", "blacklist"})
 _MAX_PENDING_ENTRIES = 100
 _MAX_RULES_PER_LIST = 500
+_PBKDF2_ITERATIONS = 200_000
+
+
+def _compare_secret_str(candidate: str, expected: str) -> bool:
+    """支持中文及任意 Unicode 字符的常量时间比较（兼容 latin-1 解码的 UTF-8 请求头）。"""
+    expected_bytes = expected.encode("utf-8")
+    if secrets.compare_digest(candidate.encode("utf-8"), expected_bytes):
+        return True
+    try:
+        if secrets.compare_digest(candidate.encode("latin-1"), expected_bytes):
+            return True
+    except UnicodeEncodeError:
+        pass
+    return False
+
+
+def _candidate_password_bytes(token: str) -> list[bytes]:
+    out = [token.encode("utf-8")]
+    try:
+        latin = token.encode("latin-1")
+        if latin != out[0]:
+            out.append(latin)
+    except UnicodeEncodeError:
+        pass
+    return out
+
+
+def _hash_password_pbkdf2(password: str, salt_hex: str, iterations: int = _PBKDF2_ITERATIONS) -> str:
+    dk = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        bytes.fromhex(salt_hex),
+        max(10_000, int(iterations)),
+    )
+    return dk.hex()
 
 
 def _utc_now_str() -> str:
@@ -119,6 +156,7 @@ class AdminAccessStore:
             "whitelist": [],
             "blacklist": [],
             "pending": [],
+            "web_password": None,
         }
 
     @staticmethod
@@ -193,6 +231,27 @@ class AdminAccessStore:
                     }
                 )
         base["pending"] = pending_items[:_MAX_PENDING_ENTRIES]
+        raw_pwd = raw.get("web_password")
+        if isinstance(raw_pwd, dict):
+            h = str(raw_pwd.get("hash") or "").strip()
+            s = str(raw_pwd.get("salt") or "").strip()
+            try:
+                iters = int(raw_pwd.get("iterations") or _PBKDF2_ITERATIONS)
+            except (TypeError, ValueError):
+                iters = _PBKDF2_ITERATIONS
+            if h and s:
+                try:
+                    bytes.fromhex(h)
+                    bytes.fromhex(s)
+                    base["web_password"] = {
+                        "hash": h,
+                        "salt": s,
+                        "iterations": max(10_000, min(1_000_000, iters)),
+                        "updated_at": str(raw_pwd.get("updated_at") or "").strip(),
+                        "updated_by_ip": str(raw_pwd.get("updated_by_ip") or "").strip()[:64],
+                    }
+                except ValueError:
+                    base["web_password"] = None
         return base
 
     def _ensure_loaded_locked(self) -> None:
@@ -236,7 +295,110 @@ class AdminAccessStore:
                 "whitelist": [dict(x) for x in self._state["whitelist"]],
                 "blacklist": [dict(x) for x in self._state["blacklist"]],
                 "pending": [dict(x) for x in self._state["pending"]],
+                "password_status": self.get_password_status(),
             }
+
+    def has_ui_password(self) -> bool:
+        with self._lock:
+            self._ensure_loaded_locked()
+            pwd = self._state.get("web_password")
+            return bool(isinstance(pwd, dict) and pwd.get("hash") and pwd.get("salt"))
+
+    def verify_ui_password(self, token: str | None) -> bool:
+        if not token:
+            return False
+        with self._lock:
+            self._ensure_loaded_locked()
+            pwd = self._state.get("web_password")
+            if not isinstance(pwd, dict):
+                return False
+            expected_hex = str(pwd.get("hash") or "")
+            salt_hex = str(pwd.get("salt") or "")
+            iterations = int(pwd.get("iterations") or _PBKDF2_ITERATIONS)
+        if not expected_hex or not salt_hex:
+            return False
+        try:
+            salt_bytes = bytes.fromhex(salt_hex)
+            expected_bytes = bytes.fromhex(expected_hex)
+        except ValueError:
+            return False
+        for cand in _candidate_password_bytes(token):
+            dk = hashlib.pbkdf2_hmac("sha256", cand, salt_bytes, max(10_000, iterations))
+            if secrets.compare_digest(dk, expected_bytes):
+                return True
+        return False
+
+    def get_password_status(self) -> dict[str, Any]:
+        from aistudio_api.config import settings
+
+        env_pwd = (settings.web_password or "").strip()
+        if env_pwd:
+            return {
+                "auth_enabled": True,
+                "source": "env",
+                "can_edit_in_ui": False,
+                "updated_at": "",
+                "updated_by_ip": "",
+            }
+        with self._lock:
+            self._ensure_loaded_locked()
+            pwd = self._state.get("web_password")
+            if isinstance(pwd, dict) and pwd.get("hash") and pwd.get("salt"):
+                return {
+                    "auth_enabled": True,
+                    "source": "ui",
+                    "can_edit_in_ui": True,
+                    "updated_at": str(pwd.get("updated_at") or ""),
+                    "updated_by_ip": str(pwd.get("updated_by_ip") or ""),
+                }
+        return {
+            "auth_enabled": False,
+            "source": "none",
+            "can_edit_in_ui": True,
+            "updated_at": "",
+            "updated_by_ip": "",
+        }
+
+    def set_ui_password(
+        self,
+        *,
+        new_password: str,
+        current_password: str | None = None,
+        operator_ip: str | None = None,
+    ) -> dict[str, Any]:
+        from aistudio_api.config import settings
+
+        if (settings.web_password or "").strip():
+            raise ValueError(
+                "当前登录密码由环境变量 AISTUDIO_WEB_PASSWORD 托管，如需在网页端修改请先取消该环境变量"
+            )
+        clean_new = str(new_password or "").strip()
+        if len(clean_new) > 128:
+            raise ValueError("后台登录密码长度不能超过 128 个字符")
+        norm_op = normalize_client_ip(operator_ip) or ""
+
+        with self._lock:
+            self._ensure_loaded_locked()
+            if self.has_ui_password():
+                if not current_password or not self.verify_ui_password(current_password):
+                    raise PermissionError("当前后台登录密码不正确")
+            if not clean_new:
+                self._state["web_password"] = None
+                self._save_locked()
+                logger.info("已清除网页端自定义后台登录密码（恢复免密进入）, operator_ip=%s", norm_op or "-")
+            else:
+                salt_hex = secrets.token_hex(16)
+                hash_hex = _hash_password_pbkdf2(clean_new, salt_hex, _PBKDF2_ITERATIONS)
+                self._state["web_password"] = {
+                    "hash": hash_hex,
+                    "salt": salt_hex,
+                    "iterations": _PBKDF2_ITERATIONS,
+                    "updated_at": _utc_now_str(),
+                    "updated_by_ip": norm_op,
+                }
+                self._save_locked()
+                logger.info("已更新网页端自定义后台登录密码, operator_ip=%s", norm_op or "-")
+            return self.get_password_status()
 
     def evaluate(self, raw_ip: str | None) -> dict[str, Any]:
         """判定指定 IP 是否允许访问后台管理与创建密钥。"""
@@ -354,15 +516,28 @@ class AdminAccessStore:
             pending: list[dict[str, Any]] = self._state["pending"]
             for entry in pending:
                 if entry["ip"] == client_ip:
+                    prev_last = str(entry.get("last_seen_at") or "")
+                    prev_note = str(entry.get("note") or "")
                     entry["last_seen_at"] = now_str
                     entry["attempts"] = int(entry.get("attempts") or 1) + 1
+                    note_changed = bool(clean_note and clean_note != prev_note)
                     if clean_note:
                         entry["note"] = clean_note
                     if clean_ua:
                         entry["user_agent"] = clean_ua
                     if clean_path:
                         entry["last_path"] = clean_path
-                    self._save_locked()
+                    # 写盘节流：同一待审批 IP 在 60 秒内重复触发且未更新备注时，仅更新内存计数，避免 /auth/check 刷盘放大
+                    should_flush = note_changed or not prev_last
+                    if not should_flush and prev_last:
+                        try:
+                            prev_dt = datetime.fromisoformat(prev_last.replace("Z", "+00:00"))
+                            if (datetime.now(UTC) - prev_dt).total_seconds() >= 60.0:
+                                should_flush = True
+                        except Exception:
+                            should_flush = True
+                    if should_flush:
+                        self._save_locked()
                     return dict(entry)
 
             new_entry = {
@@ -608,4 +783,102 @@ class AdminAccessStore:
             )
 
 
+def is_localhost_ip(ip: str | None) -> bool:
+    return _is_localhost_ip(ip)
+
+
+class AuthRateLimiter:
+    """基于真实客户端 IP 的认证防爆破与申请接口限速器。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._failures: dict[str, list[float]] = {}
+        self._locked_until: dict[str, float] = {}
+        self._lock_strikes: dict[str, int] = {}
+        self._req_access_hits: dict[str, list[float]] = {}
+
+    def check_auth_allowed(self, ip: str | None) -> tuple[bool, int]:
+        import time
+
+        key = normalize_client_ip(ip) or "unknown"
+        now = time.monotonic()
+        with self._lock:
+            until = self._locked_until.get(key, 0.0)
+            if until > now:
+                return False, max(1, int(until - now))
+            return True, 0
+
+    def record_auth_failure(self, ip: str | None) -> tuple[bool, int]:
+        import time
+
+        key = normalize_client_ip(ip) or "unknown"
+        now = time.monotonic()
+        with self._lock:
+            if len(self._failures) > 2000:
+                self._failures.clear()
+                self._locked_until.clear()
+                self._lock_strikes.clear()
+            window = [t for t in self._failures.get(key, []) if now - t < 60.0]
+            window.append(now)
+            self._failures[key] = window
+            if len(window) >= 10:
+                strikes = min(5, self._lock_strikes.get(key, 0) + 1)
+                self._lock_strikes[key] = strikes
+                lock_sec = min(300, 60 * strikes)
+                self._locked_until[key] = now + lock_sec
+                self._failures[key] = []
+                return True, lock_sec
+            return False, 0
+
+    def record_auth_success(self, ip: str | None) -> None:
+        key = normalize_client_ip(ip) or "unknown"
+        with self._lock:
+            self._failures.pop(key, None)
+            self._locked_until.pop(key, None)
+            self._lock_strikes.pop(key, None)
+
+    def allow_request_access(self, ip: str | None) -> tuple[bool, int]:
+        import time
+
+        key = normalize_client_ip(ip) or "unknown"
+        now = time.monotonic()
+        with self._lock:
+            if len(self._req_access_hits) > 2000:
+                self._req_access_hits.clear()
+            hits = [t for t in self._req_access_hits.get(key, []) if now - t < 60.0]
+            if len(hits) >= 6:
+                retry_after = max(1, int(60.0 - (now - hits[0])))
+                self._req_access_hits[key] = hits
+                return False, retry_after
+            hits.append(now)
+            self._req_access_hits[key] = hits
+            return True, 0
+
+
+auth_rate_limiter = AuthRateLimiter()
 admin_access_store = AdminAccessStore()
+
+
+def get_web_auth_source() -> Literal["env", "ui", "none"]:
+    from aistudio_api.config import settings
+
+    if (settings.web_password or "").strip():
+        return "env"
+    if admin_access_store.has_ui_password():
+        return "ui"
+    return "none"
+
+
+def is_web_auth_enabled() -> bool:
+    return get_web_auth_source() != "none"
+
+
+def verify_web_password(token: str | None) -> bool:
+    if not token:
+        return False
+    from aistudio_api.config import settings
+
+    env_pwd = (settings.web_password or "").strip()
+    if env_pwd:
+        return _compare_secret_str(str(token), env_pwd)
+    return admin_access_store.verify_ui_password(str(token))

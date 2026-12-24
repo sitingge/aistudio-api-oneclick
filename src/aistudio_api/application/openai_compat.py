@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 import uuid
 from typing import Any
@@ -156,17 +157,48 @@ def _parse_data_url(url: str) -> tuple[str, str] | None:
     return mime, payload
 
 
+_MD_DATA_IMAGE_RE = re.compile(
+    r"!\[[^\]]*\]\((data:image/[a-zA-Z0-9.+_-]+;base64,[A-Za-z0-9+/=\s]+)\)"
+)
+
+
+def _split_markdown_data_images(text: str) -> list[GeminiPart]:
+    """将文本中嵌入的 Markdown data:image base64 图片拆分为文本 + inlineData 分片，避免发回上游时撑爆文本上下文。"""
+    if "data:image/" not in text or "![" not in text:
+        return [GeminiPart(text=text)] if text else []
+    parts: list[GeminiPart] = []
+    pos = 0
+    for match in _MD_DATA_IMAGE_RE.finditer(text):
+        before = text[pos : match.start()]
+        if before:
+            parts.append(GeminiPart(text=before))
+        raw_uri = re.sub(r"\s+", "", match.group(1))
+        parsed = _parse_data_url(raw_uri)
+        if parsed is not None:
+            mime, b64 = parsed
+            parts.append(
+                GeminiPart(inlineData=GeminiInlineData(mimeType=mime, data=b64))
+            )
+        else:
+            parts.append(GeminiPart(text=match.group(0)))
+        pos = match.end()
+    tail = text[pos:]
+    if tail:
+        parts.append(GeminiPart(text=tail))
+    return parts
+
+
 def _content_parts_from_openai(content: Any) -> list[GeminiPart]:
     """把 OpenAI 的 content（字符串或多模态数组）转换为 Gemini Part 列表。"""
     parts: list[GeminiPart] = []
     if isinstance(content, str):
         if content:
-            parts.append(GeminiPart(text=content))
+            parts.extend(_split_markdown_data_images(content))
         return parts
     for item in _as_list(content):
         if isinstance(item, str):
             if item:
-                parts.append(GeminiPart(text=item))
+                parts.extend(_split_markdown_data_images(item))
             continue
         if not isinstance(item, dict):
             continue
@@ -174,8 +206,24 @@ def _content_parts_from_openai(content: Any) -> list[GeminiPart]:
         if item_type in ("text", "input_text", "output_text", "summary_text", "refusal"):
             text = item.get("text") if item.get("text") is not None else item.get("refusal")
             if isinstance(text, str) and text:
-                parts.append(GeminiPart(text=text))
+                parts.extend(_split_markdown_data_images(text))
         elif item_type in ("image_url", "input_image", "image"):
+            # 优先支持 MCP 图片块格式：{"type": "image", "data": "<b64>", "mimeType": "image/png"}
+            raw_b64 = item.get("data")
+            if isinstance(raw_b64, str) and raw_b64.strip():
+                stripped_b64 = raw_b64.strip()
+                parsed_b64 = _parse_data_url(stripped_b64)
+                if parsed_b64 is not None:
+                    mime, b64 = parsed_b64
+                else:
+                    mime = str(
+                        item.get("mimeType") or item.get("mime_type") or "image/png"
+                    ).strip() or "image/png"
+                    b64 = stripped_b64
+                parts.append(
+                    GeminiPart(inlineData=GeminiInlineData(mimeType=mime, data=b64))
+                )
+                continue
             raw = item.get("image_url")
             url = ""
             if isinstance(raw, dict):
@@ -735,6 +783,16 @@ def openai_request_to_gemini(
                         media_parts.extend(m_c)
                         joined = "\n".join(t_c).strip()
                         parsed = {"result": joined or "(image attached)"}
+                elif isinstance(parsed, dict) and isinstance(parsed.get("content"), list):
+                    # 兼容 MCP CallToolResult 包装对象：{"content": [{"type": "image", ...}], "isError": false}
+                    t_c, m_c = _split_tool_items(parsed["content"])
+                    if m_c:
+                        media_parts.extend(m_c)
+                        joined = "\n".join(t_c).strip()
+                        parsed = {
+                            **{k: v for k, v in parsed.items() if k != "content"},
+                            "result": joined or "(image attached)",
+                        }
             from aistudio_api.api.schemas import GeminiFunctionResponse
 
             fr = GeminiFunctionResponse(
@@ -1199,9 +1257,23 @@ def _convert_responses_content_parts(raw_content: Any) -> Any:
             if isinstance(text_val, str):
                 parts.append({"type": "text", "text": text_val})
         elif ptype in ("input_image", "image_url", "image"):
+            raw_b64 = item.get("data")
+            if isinstance(raw_b64, str) and raw_b64.strip():
+                stripped_b64 = raw_b64.strip()
+                if stripped_b64.lower().startswith("data:"):
+                    data_uri = stripped_b64
+                else:
+                    mime = str(
+                        item.get("mimeType") or item.get("mime_type") or "image/png"
+                    ).strip() or "image/png"
+                    data_uri = f"data:{mime};base64,{stripped_b64}"
+                parts.append({"type": "image_url", "image_url": {"url": data_uri}})
+                continue
             img_url = item.get("image_url")
             if isinstance(img_url, dict):
                 img_url = img_url.get("url")
+            if not (isinstance(img_url, str) and img_url.strip()):
+                img_url = item.get("url")
             if isinstance(img_url, str) and img_url.strip():
                 parts.append(
                     {"type": "image_url", "image_url": {"url": img_url.strip()}}
@@ -1221,10 +1293,13 @@ def _convert_responses_content_parts(raw_content: Any) -> Any:
                     },
                 }
             )
-        elif ptype == "input_file":
-            file_data = item.get("file_data")
-            file_url = item.get("file_url")
-            file_id = item.get("file_id")
+        elif ptype in ("input_file", "file"):
+            file_src = (
+                item.get("file") if isinstance(item.get("file"), dict) else item
+            )
+            file_data = file_src.get("file_data") if file_src.get("file_data") is not None else item.get("file_data")
+            file_url = file_src.get("file_url") if file_src.get("file_url") is not None else item.get("file_url")
+            file_id = file_src.get("file_id") if file_src.get("file_id") is not None else item.get("file_id")
             file_entry: dict[str, Any] = {}
             if isinstance(file_data, str) and file_data.strip():
                 file_entry["file_data"] = file_data.strip()
@@ -1232,10 +1307,12 @@ def _convert_responses_content_parts(raw_content: Any) -> Any:
                 file_entry["file_url"] = file_url.strip()
             if isinstance(file_id, str) and file_id.strip():
                 file_entry["file_id"] = file_id.strip()
-            if item.get("filename"):
-                file_entry["filename"] = item.get("filename")
-            if item.get("mime_type"):
-                file_entry["mime_type"] = item.get("mime_type")
+            fname = file_src.get("filename") or item.get("filename")
+            if fname:
+                file_entry["filename"] = fname
+            mtype = file_src.get("mime_type") or file_src.get("mimeType") or item.get("mime_type") or item.get("mimeType")
+            if mtype:
+                file_entry["mime_type"] = mtype
             parts.append({"type": "file", "file": file_entry})
         elif "text" in item and isinstance(item.get("text"), str):
             parts.append({"type": "text", "text": item["text"]})
@@ -1353,6 +1430,7 @@ def responses_request_to_chat_payload(payload: dict[str, Any]) -> dict[str, Any]
                         "text",
                         "input_image",
                         "image_url",
+                        "image",
                         "input_file",
                         "file",
                         "input_audio",

@@ -177,12 +177,28 @@ async def generate_content(
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
+                    from aistudio_api.infrastructure.utils.error_log import (
+                        record_error,
+                    )
+
                     code, msg, status_str = classify_gemini_error_payload(exc)
+                    err_rec = record_error(
+                        path=request.url.path,
+                        method=request.method,
+                        status=code,
+                        message=msg,
+                        code=status_str,
+                        model=resolved_policy_model,
+                        detail=getattr(exc, "detail", None),
+                        exc=exc,
+                        source="gemini_keepalive_replay",
+                    )
                     err_payload = {
                         "error": {
                             "code": code,
                             "message": msg,
                             "status": status_str,
+                            "error_id": err_rec["id"],
                         }
                     }
                     yield json.dumps(err_payload, ensure_ascii=False).encode("utf-8")
@@ -290,9 +306,18 @@ async def stream_generate_content(
 async def count_tokens(
     model_path: str,
     req: GeminiCountTokensRequest,
+    request: Request,
     client: AIStudioClient = Depends(get_client),
 ):
     logger.debug("收到 countTokens 请求: model=%s", model_path)
+    from aistudio_api.application.api_key_policy import enforce_api_key_policy
+    from aistudio_api.application.enhancements import resolve_flags
+
+    flags = resolve_flags(model_id=model_path)
+    resolved_policy_model = await resolve_model_path(
+        flags.model_hint or model_path, client
+    )
+    enforce_api_key_policy(request, resolved_policy_model, consume=True)
     return await handle_gemini_count_tokens(model_path, req, client)
 
 

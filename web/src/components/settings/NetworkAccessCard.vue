@@ -1,13 +1,19 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { poolApi } from '@/api/pool.ts'
+import { systemApi } from '@/api/system.ts'
 import { useClipboard } from '@/composables/useClipboard.ts'
+import { useToastStore } from '@/stores/toast.ts'
 import type { NetworkAccessConfig, NetworkInfoResponse } from '@/types/pool.ts'
+import type { ServerListenConfig } from '@/types/system.ts'
 import {
   Check,
   Copy,
   Globe,
   Network,
+  RefreshCw,
+  Save,
+  Server,
   ShieldAlert,
   ShieldCheck,
   Wifi,
@@ -16,7 +22,13 @@ import {
 const STORAGE_KEY = 'aistudio_network_access_v1'
 
 const { copied, copy } = useClipboard()
+const toast = useToastStore()
 const netInfo = ref<NetworkInfoResponse | null>(null)
+const serverCfg = ref<ServerListenConfig | null>(null)
+const editListenHost = ref('0.0.0.0')
+const editListenPort = ref<number>(8080)
+const savingServer = ref(false)
+const restartingServer = ref(false)
 const activeMode = ref<'lan' | 'public' | 'domain'>('lan')
 const customPublicHost = ref('')
 const customDomain = ref('')
@@ -135,7 +147,7 @@ const nginxSnippet = computed(() => `server {
     ssl_certificate     /path/to/fullchain.pem;
     ssl_certificate_key /path/to/privkey.pem;
 
-    # 反代网关（关键：关闭缓冲，确保 SSE 流式输出不卡顿）
+    # 反代网关（关键：关闭缓冲保流式，并清除客户端伪造的 CF 头防 IP 绕过）
     location / {
         proxy_pass http://127.0.0.1:${port.value};
         proxy_http_version 1.1;
@@ -143,6 +155,8 @@ const nginxSnippet = computed(() => `server {
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header CF-Connecting-IP "";
+        proxy_set_header True-Client-IP "";
         proxy_buffering off;
         proxy_cache off;
         chunked_transfer_encoding on;
@@ -153,6 +167,8 @@ const nginxSnippet = computed(() => `server {
 const caddySnippet = computed(() => `${customDomain.value.trim() || 'api.example.com'} {
     reverse_proxy 127.0.0.1:${port.value} {
         flush_interval -1
+        header_up -CF-Connecting-IP
+        header_up -True-Client-IP
     }
 }`)
 
@@ -212,12 +228,70 @@ async function loadNetwork() {
   }
 }
 
+async function loadServerListenConfig() {
+  try {
+    const cfg = await systemApi.getServerListenConfig()
+    serverCfg.value = cfg
+    editListenHost.value = cfg.configured_host || '0.0.0.0'
+    editListenPort.value = cfg.configured_port || 8080
+  } catch {
+    // ignore
+  }
+}
+
+async function handleSaveServerConfig(restart: boolean) {
+  const targetPort = Number(editListenPort.value)
+  if (!Number.isInteger(targetPort) || targetPort < 1 || targetPort > 65535) {
+    toast.error('监听端口必须是 1 ~ 65535 之间的整数')
+    return
+  }
+  const targetHost = editListenHost.value.trim() || '0.0.0.0'
+  if (restart) {
+    restartingServer.value = true
+  } else {
+    savingServer.value = true
+  }
+  try {
+    const res = await systemApi.updateServerListenConfig({
+      host: targetHost,
+      port: targetPort,
+      restart,
+    })
+    serverCfg.value = res
+    if (res.restarting) {
+      toast.success(res.message || `已保存并正在按新端口 ${targetPort} 重启服务...`)
+      const currentPort = Number(window.location.port || (window.location.protocol === 'https:' ? 443 : 80))
+      const isDirectPortAccess = Boolean(window.location.port) || currentPort === (res.listen_port || 8080)
+      if (isDirectPortAccess && targetPort !== currentPort) {
+        setTimeout(() => {
+          const nextUrl = `${window.location.protocol}//${window.location.hostname}:${targetPort}${window.location.pathname}${window.location.search}`
+          window.location.href = nextUrl
+        }, 2800)
+      } else {
+        setTimeout(() => {
+          window.location.reload()
+        }, 2800)
+      }
+    } else {
+      toast.success(res.message || '监听配置已保存，重启网关服务后生效')
+      await loadNetwork()
+    }
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : '保存监听端口失败'
+    toast.error(msg)
+  } finally {
+    savingServer.value = false
+    restartingServer.value = false
+  }
+}
+
 function handleCopy(text: string, key: string) {
   void copy(text, key, '已复制到剪贴板')
 }
 
 onMounted(() => {
   void loadNetwork()
+  void loadServerListenConfig()
 })
 
 onBeforeUnmount(() => {
@@ -279,6 +353,92 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <!-- 服务监听地址与自定义端口（防 8080 端口扫描器） -->
+    <div class="rounded-xl border border-slate-200/90 bg-slate-50/70 p-3.5 space-y-3 text-xs">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-1.5 font-semibold text-slate-800">
+          <Server class="w-3.5 h-3.5 text-brand-600" />
+          <span>自定义监听端口与网卡地址</span>
+          <span
+            v-if="serverCfg"
+            class="inline-flex items-center rounded-full border border-slate-200 bg-white px-2 py-0.5 font-mono text-[10px] font-medium text-slate-600"
+          >
+            当前运行: {{ serverCfg.listen_host }}:{{ serverCfg.listen_port }}
+          </span>
+          <span
+            v-if="serverCfg?.restart_required"
+            class="inline-flex items-center rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-medium text-amber-700"
+          >
+            配置已改，待重启生效
+          </span>
+        </div>
+        <div class="flex items-center gap-1 text-[11px] text-slate-500">
+          <span>常用端口:</span>
+          <button
+            v-for="preset in [8080, 18080, 28443]"
+            :key="preset"
+            type="button"
+            class="rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[10px] text-slate-700 hover:border-brand-400 cursor-pointer"
+            @click="editListenPort = preset"
+          >
+            {{ preset }}
+          </button>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-end">
+        <div class="md:col-span-5 space-y-1">
+          <label class="block text-[11px] font-medium text-slate-600">监听网卡地址 (server.host)</label>
+          <select
+            v-model="editListenHost"
+            class="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800 outline-none focus:border-brand-500"
+          >
+            <option value="0.0.0.0">0.0.0.0（所有网卡 · 局域网/公网直连）</option>
+            <option value="127.0.0.1">127.0.0.1（仅本机 · VPS 配合 Nginx/Caddy/隧道最安全）</option>
+          </select>
+        </div>
+        <div class="md:col-span-3 space-y-1">
+          <label class="block text-[11px] font-medium text-slate-600">监听端口 (1~65535)</label>
+          <input
+            v-model.number="editListenPort"
+            type="number"
+            min="1"
+            max="65535"
+            class="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-800 outline-none focus:border-brand-500"
+            placeholder="例如 18080"
+          >
+        </div>
+        <div class="md:col-span-4 flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            class="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 cursor-pointer"
+            :disabled="savingServer || restartingServer"
+            @click="handleSaveServerConfig(false)"
+          >
+            <Save class="w-3.5 h-3.5" />
+            <span>{{ savingServer ? '保存中...' : '仅保存' }}</span>
+          </button>
+          <button
+            v-if="serverCfg?.can_auto_restart !== false"
+            type="button"
+            class="inline-flex items-center gap-1 rounded-lg bg-brand-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-brand-700 disabled:opacity-50 cursor-pointer"
+            :disabled="savingServer || restartingServer"
+            @click="handleSaveServerConfig(true)"
+          >
+            <RefreshCw class="w-3.5 h-3.5" :class="{ 'animate-spin': restartingServer }" />
+            <span>{{ restartingServer ? '重启中...' : '保存并重启生效' }}</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="text-[11px] text-slate-500 leading-relaxed space-y-0.5">
+        <p>VPS / 公网部署建议：把默认 <code class="font-mono">8080</code> 改成高位随机端口（如 <code class="font-mono">18080</code> / <code class="font-mono">28443</code>），若前面挂了 Nginx / Caddy / Cloudflare Tunnel 则建议把监听地址改为 <code class="font-mono">127.0.0.1</code> 彻底屏蔽公网直扫。</p>
+        <p v-if="serverCfg?.env_port_override || serverCfg?.env_host_override" class="text-amber-700">
+          提示：检测到启动环境变量已设置 <code class="font-mono">AISTUDIO_PORT / AISTUDIO_HOST</code>；Docker 或命令行手动启动时环境变量优先级高于 config.yaml，请同步更新对应启动参数。
+        </p>
+      </div>
+    </div>
+
     <!-- 场景切换 -->
     <div class="flex flex-wrap items-center gap-1.5">
       <button
@@ -314,7 +474,7 @@ onBeforeUnmount(() => {
     <div v-if="activeMode === 'lan'" class="space-y-3 text-xs">
       <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2">
         <div class="text-slate-700 font-medium">
-          网关默认监听 <code class="font-mono bg-white px-1.5 py-0.5 rounded border border-slate-200">0.0.0.0:{{ port }}</code>，同一 Wi-Fi / 局域网下的手机、平板或另一台电脑可直接访问：
+          网关当前监听 <code class="font-mono bg-white px-1.5 py-0.5 rounded border border-slate-200">{{ netInfo?.listen_host || '0.0.0.0' }}:{{ port }}</code>，同一 Wi-Fi / 局域网下的手机、平板或另一台电脑可直接访问：
         </div>
         <div v-if="netInfo?.lan_ips?.length" class="flex flex-wrap gap-2">
           <button
@@ -352,11 +512,12 @@ onBeforeUnmount(() => {
     <!-- 公网 IP -->
     <div v-else-if="activeMode === 'public'" class="space-y-3 text-xs">
       <div class="rounded-xl border border-amber-200 bg-amber-50/70 p-3.5 space-y-1.5 text-amber-900">
-        <div class="font-semibold">公网暴露前必做安全检查</div>
+        <div class="font-semibold">公网 / VPS 安全防护说明（已开启默认锁闭）</div>
         <ul class="list-disc list-inside space-y-1 text-[11px]">
-          <li>先在上方「API 密钥管理」添加至少 1 个 <code class="font-mono">api_keys</code>，否则公网任何人都能直接调用你的额度。</li>
-          <li>在启动环境设置环境变量 <code class="font-mono">AISTUDIO_WEB_PASSWORD=你的强密码</code> 后重启网关，防止管理控制台和 Cookie 被外部访问。</li>
-          <li>家庭宽带在路由器做「端口映射（外部端口 → 本机 {{ selectedLanBase.replace('http://', '') }}）」；云服务器在安全组放行 TCP {{ port }}。</li>
+          <li>未设 Web 管理密码时，系统现已默认<strong>拦截所有非本机 IP 进入管理后台</strong>，防止 VPS 被扫端口后遭恶意建 Key。</li>
+          <li>未设任何 API Key 且未设密码时，系统现已默认<strong>拦截所有非本机 IP 调用 /v1 与 /v1beta 对话接口</strong>。</li>
+          <li>公网暴露前请先：1) 改掉默认 8080 端口（上方可直接修改）；2) 设置强 Web 管理密码并开启 IP 白名单；3) 创建带额度限制的 API Key。</li>
+          <li>云服务器请在安全组仅放行你的自定义端口（当前 TCP {{ port }}），或改为监听 <code class="font-mono">127.0.0.1</code> 走 Nginx/Caddy HTTPS 反代。</li>
         </ul>
       </div>
 

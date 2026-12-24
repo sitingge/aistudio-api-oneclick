@@ -48,20 +48,55 @@ public static class Win32ConsoleQuickEdit {
     [Win32ConsoleQuickEdit]::Disable()
 } catch {}
 
-if ($Port -le 0) {
-    if ($env:AISTUDIO_PORT -match '^\d+$') {
-        $Port = [int]$env:AISTUDIO_PORT
-    } else {
-        $Port = 8080
-    }
-}
-if (-not $NoBrowser -and $env:AISTUDIO_NO_BROWSER -eq "1") {
-    $NoBrowser = $true
-}
-
 $ScriptDir = if (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) { $PSScriptRoot } else { (Get-Location).Path }
 $Root = [System.IO.Path]::GetFullPath("$ScriptDir\..")
 Set-Location $Root
+
+$ListenHost = ""
+if (-not [string]::IsNullOrWhiteSpace($env:AISTUDIO_HOST)) {
+    $ListenHost = $env:AISTUDIO_HOST.Trim()
+}
+if ($Port -le 0 -and $env:AISTUDIO_PORT -match '^\d+$') {
+    $Port = [int]$env:AISTUDIO_PORT
+}
+# 兼容 .env 中的 AISTUDIO_PORT / AISTUDIO_HOST
+$DotEnvPath = Join-Path $Root ".env"
+if (($Port -le 0 -or [string]::IsNullOrWhiteSpace($ListenHost)) -and (Test-Path $DotEnvPath)) {
+    foreach ($ln in (Get-Content $DotEnvPath -ErrorAction SilentlyContinue)) {
+        if ($Port -le 0 -and $ln -match '^\s*AISTUDIO_PORT\s*=\s*(\d+)') {
+            $Port = [int]$Matches[1]
+        }
+        if ([string]::IsNullOrWhiteSpace($ListenHost) -and $ln -match '^\s*AISTUDIO_HOST\s*=\s*([^\s#]+)') {
+            $ListenHost = $Matches[1].Trim().Trim('"').Trim("'")
+        }
+    }
+}
+# 兼容 config.yaml 中的 server.port / server.host（网页控制台自定义端口）
+$CfgYamlPath = if ($env:AISTUDIO_CONFIG_FILE) { $env:AISTUDIO_CONFIG_FILE } else { Join-Path $Root "config.yaml" }
+if (($Port -le 0 -or [string]::IsNullOrWhiteSpace($ListenHost)) -and (Test-Path $CfgYamlPath)) {
+    $inServerSection = $false
+    foreach ($ln in (Get-Content $CfgYamlPath -Encoding UTF8 -ErrorAction SilentlyContinue)) {
+        if ($ln -match '^\s*server\s*:\s*(#.*)?$') {
+            $inServerSection = $true
+            continue
+        }
+        if ($inServerSection) {
+            if ($ln -match '^\S') { $inServerSection = $false; continue }
+            if ($Port -le 0 -and $ln -match '^\s+port\s*:\s*(\d+)') {
+                $candPort = [int]$Matches[1]
+                if ($candPort -ge 1 -and $candPort -le 65535) { $Port = $candPort }
+            }
+            if ([string]::IsNullOrWhiteSpace($ListenHost) -and $ln -match '^\s+host\s*:\s*([^\s#]+)') {
+                $ListenHost = $Matches[1].Trim().Trim('"').Trim("'")
+            }
+        }
+    }
+}
+if ($Port -le 0) { $Port = 8080 }
+if ([string]::IsNullOrWhiteSpace($ListenHost)) { $ListenHost = "0.0.0.0" }
+if (-not $NoBrowser -and $env:AISTUDIO_NO_BROWSER -eq "1") {
+    $NoBrowser = $true
+}
 
 $PyExe = Join-Path $Root ".venv\Scripts\python.exe"
 $SetupPs1 = Join-Path $Root "scripts\setup-portable.ps1"
@@ -585,7 +620,7 @@ function Start-GatewayProcess {
             }
         } catch {}
     }
-    Write-Tag ".." "正在启动 aistudio-api 网关服务（端口 $Port）..." Yellow
+    Write-Tag ".." "正在启动 aistudio-api 网关服务（监听 ${ListenHost}:${Port}）..." Yellow
     $logFile = Join-Path $DataDir "gateway.log"
     if (-not (Test-Path $DataDir)) {
         New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
@@ -594,7 +629,7 @@ function Start-GatewayProcess {
     # 不重定向 stdout/stderr，保留后端窗口实时运行与报错输出；同时 Python 自身会写入 data/gateway.log
     $script:ServerProc = Start-Process `
         -FilePath $PyExe `
-        -ArgumentList @("main.py", "server", "--port", "$Port") `
+        -ArgumentList @("main.py", "server", "--host", "$ListenHost", "--port", "$Port") `
         -WorkingDirectory $Root `
         -WindowStyle Minimized `
         -PassThru

@@ -465,7 +465,7 @@ onMounted(() => {
             </span>
           </div>
           <div class="text-[11px] text-slate-400 mt-1">
-            {{ config?.auth_enabled ? '受 AISTUDIO_WEB_PASSWORD 保护' : '公网部署请设置密码' }}
+            {{ config?.auth_enabled ? '受后台登录密码保护（可在「API 密钥与客户端接入」页管理）' : '本地免密，公网部署建议在接入页设置密码' }}
           </div>
         </div>
       </div>

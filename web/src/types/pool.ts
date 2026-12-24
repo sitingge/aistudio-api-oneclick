@@ -596,12 +596,17 @@ export interface NetworkAccessConfig {
 export interface NetworkInfoResponse {
   port: number
   listen_host: string
+  configured_port?: number
+  configured_host?: string
+  env_port_override?: boolean
+  env_host_override?: boolean
   lan_ips: string[]
   primary_lan_ip: string | null
   current_origin: string
   api_key_configured: boolean
   api_key_count: number
   web_password_configured: boolean
+  web_password_source?: string
   network_access?: NetworkAccessConfig
   firewall_cmd_ps: string
 }

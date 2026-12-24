@@ -160,7 +160,7 @@ function updateModelThinkingConfig(modelKey: string, level: string | null) {
               {{ modelKey }}
             </span>
             <span
-              v-if="override.is_image_model"
+              v-if="override?.is_image_model"
               class="px-2 py-0.2 text-[10px] font-semibold rounded-full bg-purple-100 text-purple-800"
             >
               生图模型
@@ -186,7 +186,7 @@ function updateModelThinkingConfig(modelKey: string, level: string | null) {
           <div class="flex items-center gap-1.5">
             <div class="flex-1">
               <ConfigSwitch
-                :model-value="Boolean(override.is_image_model)"
+                :model-value="Boolean(override?.is_image_model)"
                 label="作为生图模型 (is_image_model)"
                 description="将该模型设为生图模式，启用多模态图片编码与专用处理管线"
                 @update:model-value="updateModelField(String(modelKey), 'is_image_model', $event)"

@@ -108,7 +108,9 @@ export async function request<T>(url: string, options: RequestInit = {}): Promis
       }
     } else if (
       response.status === 403 &&
-      (errorCode === 'admin_ip_not_whitelisted' || errorCode === 'admin_ip_blacklisted')
+      (errorCode === 'admin_ip_not_whitelisted' ||
+        errorCode === 'admin_ip_blacklisted' ||
+        errorCode === 'remote_admin_requires_password')
     ) {
       if (typeof window !== 'undefined' && !window.location.pathname.startsWith('/login')) {
         const redirect = encodeURIComponent(window.location.pathname + window.location.search)

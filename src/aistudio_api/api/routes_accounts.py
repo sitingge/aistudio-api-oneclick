@@ -614,6 +614,31 @@ async def browser_refresh(
     }
 
 
+class GroupToggleBody(BaseModel):
+    group: str
+    enabled: bool
+
+
+@router.post("/groups/toggle")
+async def batch_toggle_group_body(
+    req: GroupToggleBody,
+    account_service: AccountService = Depends(get_account_service),
+) -> dict[str, object]:
+    """按分组批量启用或停用账号（请求体传参，完整支持含 / 或特殊字符的分组名；须注册在 /{account_id}/toggle 之前）。"""
+    active_before = account_service.get_active_account()
+    updated = account_service.batch_toggle_group(req.group, req.enabled)
+    if active_before and active_before.group == req.group and not req.enabled:
+        from aistudio_api.application.account_orchestrator import try_switch_account
+
+        await try_switch_account(failed_account_id=active_before.id)
+    return {
+        "ok": True,
+        "count": len(updated),
+        "group": req.group,
+        "enabled": req.enabled,
+    }
+
+
 @router.post("/{account_id}/toggle", response_model=AccountResponse)
 async def toggle_account(
     account_id: str = FastApiPath(..., pattern=r"^[a-zA-Z0-9_\-\.@]+$"),
@@ -671,13 +696,13 @@ async def list_groups(
     return account_service.list_groups()
 
 
-@router.post("/groups/{group_name}/toggle")
+@router.post("/groups/{group_name:path}/toggle")
 async def batch_toggle_group(
     group_name: str,
     enabled: bool = Body(..., embed=True),
     account_service: AccountService = Depends(get_account_service),
 ) -> dict[str, object]:
-    """按分组批量启用或停用账号。"""
+    """按分组批量启用或停用账号（兼容含 / 的分组名）。"""
     active_before = account_service.get_active_account()
     updated = account_service.batch_toggle_group(group_name, enabled)
     if active_before and active_before.group == group_name and not enabled:
@@ -813,17 +838,37 @@ async def import_cookies(
             ):
                 bundle_list = parsed_json
 
+            def _clean_opt_email(val: object) -> str | None:
+                if not isinstance(val, str):
+                    return None
+                cleaned = val.strip()
+                if not cleaned or cleaned.lower() in ("none", "null", "undefined"):
+                    return None
+                return cleaned
+
+            def _clean_auth_user(val: object) -> str:
+                import re
+
+                if val is None or isinstance(val, bool):
+                    return "0"
+                cleaned = str(val).strip()
+                if not cleaned or cleaned.lower() in ("none", "null", "undefined"):
+                    return "0"
+                if not re.fullmatch(r"\d{1,2}", cleaned):
+                    return "0"
+                return cleaned
+
             if bundle_list:
                 bundle_req = ImportBundleRequest(
                     accounts=[
                         BundleAccountItem(
                             name=str(a.get("name") or "Google Account"),
-                            email=a.get("email")
-                            if isinstance(a.get("email"), str)
-                            else None,
+                            email=_clean_opt_email(a.get("email")),
                             cookies=str(a.get("cookies") or ""),
-                            auth_user=str(
-                                a.get("auth_user") or a.get("authUser") or "0"
+                            auth_user=_clean_auth_user(
+                                a.get("auth_user")
+                                if a.get("auth_user") is not None
+                                else a.get("authUser")
                             ),
                             tier=str(a.get("tier") or a.get("g1Tier") or "Free"),
                         )
@@ -846,9 +891,13 @@ async def import_cookies(
 
             # Single account JSON export
             if isinstance(parsed_json, dict):
-                if "authUser" in parsed_json and req.auth_user == "0":
-                    req.auth_user = str(parsed_json["authUser"])
-                if "g1Tier" in parsed_json and not req.tier:
+                if (
+                    "authUser" in parsed_json
+                    and parsed_json["authUser"] is not None
+                    and req.auth_user == "0"
+                ):
+                    req.auth_user = _clean_auth_user(parsed_json["authUser"])
+                if "g1Tier" in parsed_json and parsed_json["g1Tier"] is not None and not req.tier:
                     tm_tier = str(parsed_json["g1Tier"]).upper()
                     if tm_tier == "TIER1":
                         req.tier = "Pro"
@@ -857,7 +906,7 @@ async def import_cookies(
                     elif tm_tier == "TIER0":
                         req.tier = "Free"
                 if "email" in parsed_json and not req.email:
-                    req.email = str(parsed_json["email"])
+                    req.email = _clean_opt_email(parsed_json["email"])
     had_active_account = account_service.get_active_account() is not None
     storage_state = parse_cookie_string(req.cookies)
     raw_cookies = storage_state.get("cookies")
@@ -868,6 +917,13 @@ async def import_cookies(
 
     if cookie_count == 0:
         raise HTTPException(status_code=400, detail="未解析到有效 cookie")
+
+    import re as _re_au
+
+    if not _re_au.fullmatch(r"\d{1,2}", str(req.auth_user or "").strip()):
+        req.auth_user = "0"
+    else:
+        req.auth_user = str(req.auth_user).strip()
 
     name = req.name or (
         f"Google Account (u/{req.auth_user})" if req.auth_user != "0" else "导入的账号"
@@ -1031,9 +1087,22 @@ async def import_bundle(
             if isinstance(item, dict) and item.get("cookies"):
                 items_to_import.append(item)
     elif req.file_path:
-        fpath = Path(req.file_path).expanduser().resolve()
+        from aistudio_api.config import resolve_data_dir
+
+        data_root = resolve_data_dir().resolve()
+        try:
+            fpath = Path(req.file_path).expanduser().resolve()
+            is_inside = fpath.is_relative_to(data_root)
+        except Exception:
+            is_inside = False
+            fpath = Path()
+        if not is_inside:
+            raise HTTPException(
+                status_code=400,
+                detail="安全限制：file_path 仅允许读取数据目录 (data/) 内的文件，请使用粘贴/上传内容导入",
+            )
         if not fpath.is_file():
-            raise HTTPException(status_code=404, detail=f"文件不存在: {fpath}")
+            raise HTTPException(status_code=404, detail="指定的导入文件不存在")
         try:
             raw_text = fpath.read_text(encoding="utf-8")
             raw_data = json.loads(raw_text)
@@ -1076,8 +1145,27 @@ async def import_bundle(
             continue
 
         acc_name = str(item.get("name") or f"Account {idx + 1}")
-        acc_email = str(item["email"]) if item.get("email") else None
-        acc_auth_user = str(item.get("auth_user") or "0")
+        raw_em = item.get("email")
+        acc_email = (
+            raw_em.strip()
+            if isinstance(raw_em, str)
+            and raw_em.strip()
+            and raw_em.strip().lower() not in ("none", "null", "undefined")
+            else None
+        )
+        raw_au = (
+            item.get("auth_user")
+            if item.get("auth_user") is not None
+            else item.get("authUser")
+        )
+        import re as _re
+
+        _au_cand = (
+            str(raw_au).strip()
+            if raw_au is not None and not isinstance(raw_au, bool)
+            else ""
+        )
+        acc_auth_user = _au_cand if _re.fullmatch(r"\d{1,2}", _au_cand) else "0"
         acc_tier = str(item.get("tier") or "")
         if not acc_email or not acc_tier:
             raw_cookies_list = storage_state.get("cookies")

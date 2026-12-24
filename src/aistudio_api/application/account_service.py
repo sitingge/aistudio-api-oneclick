@@ -108,6 +108,7 @@ class AccountService:
         new_cookies: dict[str, str],
         rotated_at: float | None = None,
         sync_siblings: bool = True,
+        expected_cookie_id: str | None = None,
     ) -> list[str]:
         """更新账号及其同源兄弟账号的 Cookie 凭据（sync_siblings=False 时仅更新目标账号）。"""
         return self._store.update_account_cookies(
@@ -116,7 +117,14 @@ class AccountService:
             new_cookies=new_cookies,
             rotated_at=rotated_at,
             sync_siblings=sync_siblings,
+            expected_cookie_id=expected_cookie_id,
         )
+
+    def is_cookie_generation_current(
+        self, account_id: str, expected_cookie_id: str | None
+    ) -> bool:
+        """检查账号凭据代际（cookie_id）是否仍与续期开始时一致，防止旧 Cookie 覆盖新导入凭证。"""
+        return self._store.is_cookie_generation_current(account_id, expected_cookie_id)
 
     async def rotate_account_cookies(
         self,

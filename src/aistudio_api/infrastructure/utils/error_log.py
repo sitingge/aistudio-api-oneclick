@@ -46,8 +46,20 @@ def _resolve_persist_path() -> Path | None:
         return None
 
 
+def _safe_utf8(value: str | None) -> str | None:
+    """清除孤立 UTF-16 代理项（如半个 emoji），防止 JSON/UTF-8 编码报 500。"""
+    if value is None:
+        return None
+    text = str(value)
+    try:
+        text.encode("utf-8")
+        return text
+    except UnicodeEncodeError:
+        return text.encode("utf-8", errors="replace").decode("utf-8")
+
+
 def _load_persisted() -> None:
-    """启动时把上次的报错读回来（只取最后 capacity 条）。"""
+    """启动时把上次的报错读回来（只取最后 capacity 条，容忍半个汉字/截断字节）。"""
     global _loaded
     if _loaded:
         return
@@ -56,7 +68,7 @@ def _load_persisted() -> None:
     if path is None or not path.is_file():
         return
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()[-_CAPACITY:]
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[-_CAPACITY:]
     except Exception:
         return
     for line in lines:
@@ -78,19 +90,21 @@ def _append_persisted(record: dict[str, Any]) -> None:
     if path is None:
         return
     try:
-        with path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+        raw_line = json.dumps(record, ensure_ascii=False, default=str)
+        safe_line = _safe_utf8(raw_line) or ""
+        with path.open("a", encoding="utf-8", errors="replace") as fh:
+            fh.write(safe_line + "\n")
         # 超过 8MB 时只保留最后 capacity 条，避免无限增长
         if path.stat().st_size > 8 * 1024 * 1024:
-            keep = path.read_text(encoding="utf-8").splitlines()[-_CAPACITY:]
-            path.write_text("\n".join(keep) + "\n", encoding="utf-8")
+            keep = path.read_text(encoding="utf-8", errors="replace").splitlines()[-_CAPACITY:]
+            path.write_text("\n".join(keep) + "\n", encoding="utf-8", errors="replace")
     except Exception:
         return
 
 def _clip(text: str | None, limit: int = _MAX_BODY_CHARS) -> str | None:
     if not text:
         return None
-    value = str(text)
+    value = _safe_utf8(str(text)) or ""
     if len(value) <= limit:
         return value
     return value[:limit] + f"\n…[已截断，原始长度 {len(value)} 字符]"
@@ -129,15 +143,15 @@ def record_error(
         "id": error_id,
         "ts": time.time(),
         "time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
-        "method": method,
-        "path": path,
+        "method": _safe_utf8(method),
+        "path": _safe_utf8(path),
         "status": int(status),
-        "code": code,
-        "message": str(message),
-        "model": model,
-        "account_id": account_id,
-        "auth_user": auth_user,
-        "account_email": account_email,
+        "code": _safe_utf8(code),
+        "message": _safe_utf8(str(message)) or "",
+        "model": _safe_utf8(model),
+        "account_id": _safe_utf8(account_id),
+        "auth_user": _safe_utf8(auth_user),
+        "account_email": _safe_utf8(account_email),
         "duration_ms": round(duration_ms, 1) if duration_ms is not None else None,
         "source": source,
         "upstream_body": _clip(upstream_body),
@@ -174,6 +188,7 @@ def list_errors(limit: int = 100, *, status: int | None = None) -> list[dict[str
 
 
 def get_error(error_id: str) -> dict[str, Any] | None:
+    _load_persisted()
     with _lock:
         for item in _buffer:
             if item.get("id") == error_id:

@@ -4,13 +4,13 @@ setlocal enabledelayedexpansion
 cd /d "%~dp0"
 title aistudio-api 号池网关
 
-set "PORT_ARG=%AISTUDIO_PORT%"
-if "%PORT_ARG%"=="" set "PORT_ARG=8080"
+set "PORT_FLAG="
+if not "%AISTUDIO_PORT%"=="" set "PORT_FLAG=-Port %AISTUDIO_PORT%"
 
 set "NO_BROWSER_FLAG="
 if "%AISTUDIO_NO_BROWSER%"=="1" set "NO_BROWSER_FLAG=-NoBrowser"
 
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\launcher.ps1" -Port %PORT_ARG% %NO_BROWSER_FLAG%
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\launcher.ps1" %PORT_FLAG% %NO_BROWSER_FLAG%
 set "EXIT_CODE=%ERRORLEVEL%"
 
 if %EXIT_CODE% neq 0 (

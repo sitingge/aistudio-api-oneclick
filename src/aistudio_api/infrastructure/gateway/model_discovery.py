@@ -656,12 +656,22 @@ class ModelDiscoveryService:
                 return self._cached_models
 
         async with self._lock:
-            # 双重检查
+            # 双重检查（含失败回退冷却窗口：防止首个请求失败后，排队等待锁的并发请求逐个再次撞上游）
+            now_locked = time.time()
+            if (
+                not force_refresh
+                and self._is_fallback
+                and self._cached_models
+                and cookies is None
+                and self._last_bg_refresh_at > 0
+                and (now_locked - self._last_bg_refresh_at) < self._bg_refresh_min_interval
+            ):
+                return self._cached_models
             if (
                 not force_refresh
                 and not self._is_fallback
                 and self._cached_models
-                and (time.time() - self._last_fetched_at < self._cache_ttl)
+                and (now_locked - self._last_fetched_at < self._cache_ttl)
             ):
                 return self._cached_models
 

@@ -94,19 +94,19 @@ function updateThinkingConfig(level: 'MINIMAL' | 'LOW' | 'MEDIUM' | 'HIGH' | nul
         <div class="truncate">
           <div class="flex items-center gap-2">
             <span class="font-bold text-gray-900 text-xs font-mono">
-              {{ profile.name || 'unnamed_profile' }}
+              {{ profile?.name || 'unnamed_profile' }}
             </span>
             <span
-              v-if="profile.is_image_model"
+              v-if="profile?.is_image_model"
               class="px-2 py-0.2 text-[10px] font-semibold rounded-full bg-purple-100 text-purple-800"
             >
               生图模型规则
             </span>
           </div>
           <div class="text-[11px] text-gray-400 font-mono flex items-center gap-2 mt-0.5 truncate">
-            <span v-if="profile.match?.contains?.length">包含: {{ profile.match.contains.join(', ') }}</span>
-            <span v-if="profile.match?.prefixes?.length">前缀: {{ profile.match.prefixes.join(', ') }}</span>
-            <span v-if="profile.match?.exact?.length">精确: {{ profile.match.exact.join(', ') }}</span>
+            <span v-if="Array.isArray(profile?.match?.contains) && profile.match.contains.length">包含: {{ profile.match.contains.join(', ') }}</span>
+            <span v-if="Array.isArray(profile?.match?.prefixes) && profile.match.prefixes.length">前缀: {{ profile.match.prefixes.join(', ') }}</span>
+            <span v-if="Array.isArray(profile?.match?.exact) && profile.match.exact.length">精确: {{ profile.match.exact.join(', ') }}</span>
           </div>
         </div>
       </div>

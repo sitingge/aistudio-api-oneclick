@@ -2179,6 +2179,39 @@ def update_browser_profile_setting(
     }
 
 
+def _validate_safe_pg_url(url: str | None) -> str:
+    """严格校验浏览器启动 URL，仅允许 https://aistudio.google.com/...，杜绝命令/参数注入与任意程序执行。"""
+    from urllib.parse import urlparse
+
+    candidate = str(url or PG_URL).strip()
+    if not candidate:
+        return PG_URL
+    if any(ch in candidate for ch in ("\r", "\n", "\x00")) or candidate.startswith("-"):
+        raise ValueError("非法的浏览器启动地址")
+    parsed = urlparse(candidate)
+    if parsed.scheme != "https" or (parsed.hostname or "").lower() not in (
+        "aistudio.google.com",
+        "accounts.google.com",
+    ):
+        raise ValueError("仅允许打开 Google AI Studio (https://aistudio.google.com/) 页面")
+    return candidate
+
+
+def _validate_safe_profile_dir(profile_dir: str | None) -> str | None:
+    if not profile_dir:
+        return None
+    cleaned = str(profile_dir).strip()
+    if not cleaned:
+        return None
+    if (
+        cleaned.startswith("-")
+        or any(ch in cleaned for ch in ("\r", "\n", "\x00", "/", "\\", ".."))
+        or len(cleaned) > 128
+    ):
+        raise ValueError("非法的浏览器配置目录名")
+    return cleaned
+
+
 def open_pg_in_real_browser(
     url: str = PG_URL,
     *,
@@ -2186,6 +2219,12 @@ def open_pg_in_real_browser(
     profile_dir: str | None = None,
 ) -> dict[str, Any]:
     """在用户自己的真实 Chrome / Edge / Firefox（指定配置）中打开 Google PG 页面。"""
+    try:
+        safe_url = _validate_safe_pg_url(url)
+        safe_profile = _validate_safe_profile_dir(profile_dir)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+
     exe = find_real_browser_executable(preferred_browser)
     try:
         if exe:
@@ -2193,12 +2232,12 @@ def open_pg_in_real_browser(
                 Path(exe).stem.lower().startswith("firefox")
             )
             args = [exe]
-            if profile_dir:
+            if safe_profile:
                 if is_firefox:
-                    args.extend(["-P", profile_dir])
+                    args.extend(["-P", safe_profile])
                 else:
-                    args.append(f"--profile-directory={profile_dir}")
-            args.append(url)
+                    args.append(f"--profile-directory={safe_profile}")
+            args.extend(["--", safe_url])
             subprocess.Popen(
                 args,
                 stdout=subprocess.DEVNULL,
@@ -2207,36 +2246,36 @@ def open_pg_in_real_browser(
             return {
                 "ok": True,
                 "browser_exe": exe,
-                "profile_dir": profile_dir,
-                "url": url,
+                "profile_dir": safe_profile,
+                "url": safe_url,
             }
-        if preferred_browser or profile_dir:
+        if preferred_browser or safe_profile:
             return {
                 "ok": False,
                 "error": (
                     f"未找到指定浏览器（{preferred_browser or '未知浏览器'}）的可执行文件，"
                     "已取消打开，避免落到系统默认浏览器的错误账号"
                 ),
-                "profile_dir": profile_dir,
-                "url": url,
+                "profile_dir": safe_profile,
+                "url": safe_url,
             }
         if hasattr(os, "startfile"):
-            os.startfile(url)  # type: ignore[attr-defined]
-            return {"ok": True, "browser_exe": "system-default", "url": url}
+            os.startfile(safe_url)  # type: ignore[attr-defined]
+            return {"ok": True, "browser_exe": "system-default", "url": safe_url}
         if sys.platform == "darwin" and shutil.which("open"):
             subprocess.Popen(
-                ["open", url],
+                ["open", safe_url],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            return {"ok": True, "browser_exe": "open", "url": url}
+            return {"ok": True, "browser_exe": "open", "url": safe_url}
         if shutil.which("xdg-open"):
             subprocess.Popen(
-                ["xdg-open", url],
+                ["xdg-open", safe_url],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            return {"ok": True, "browser_exe": "xdg-open", "url": url}
+            return {"ok": True, "browser_exe": "xdg-open", "url": safe_url}
         return {
             "ok": False,
             "error": "当前系统未找到 Chrome / Edge / Firefox 可执行文件",

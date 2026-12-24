@@ -34,61 +34,135 @@ logger = get_logger("api_key_policy")
 
 _PURGE_LOCK = threading.Lock()
 _VALID_EXPIRE_UNITS = frozenset({"none", "minutes", "hours", "days"})
+# Windows MSVC CRT 的 datetime.fromtimestamp 最大仅安全支持到约 3001 年；统一限制为 3000-01-01 UTC（~100 年内绝对安全）
+_MAX_SAFE_EPOCH_SECONDS = 32503680000.0
+_MAX_EXPIRE_SECONDS = 36500 * 86400.0  # 最多 100 年
 
 
-def _non_negative_int(value: Any) -> int:
-    if value is None or isinstance(value, bool):
+def validate_strict_non_negative_int(value: Any, field_name: str) -> int:
+    """严格校验非负整数（禁止 bool、小数、负数或非法字符串静默退化为 0）。"""
+    if value is None:
+        return 0
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} 必须是非负整数，不能是布尔值")
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            raise ValueError(f"{field_name} 必须是非负整数，收到小数或非有限数: {value}")
+        parsed = int(value)
+    elif isinstance(value, int):
+        parsed = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return 0
+        if not (text.isdigit() or (text.startswith("+") and text[1:].isdigit())):
+            raise ValueError(f"{field_name} 必须是非负整数，收到非法写法: {value!r}")
+        parsed = int(text)
+    else:
+        raise ValueError(f"{field_name} 必须是非负整数，收到非法类型: {type(value).__name__}")
+    if parsed < 0:
+        raise ValueError(f"{field_name} 不能为负数: {parsed}")
+    return parsed
+
+
+def _non_negative_int(value: Any, *, field_name: str = "") -> int:
+    if value is None:
+        return 0
+    if isinstance(value, bool):
+        logger.warning("API Key 限额字段%s 收到布尔值 %r，已按 0（不限制）处理", f" {field_name}" if field_name else "", value)
+        return 0
+    if isinstance(value, float) and (not math.isfinite(value) or not value.is_integer()):
+        logger.warning("API Key 限额字段%s 收到非法数值 %r，已按 0（不限制）处理", f" {field_name}" if field_name else "", value)
         return 0
     try:
-        parsed = int(str(value).strip())
+        parsed = int(value) if isinstance(value, (int, float)) else int(str(value).strip())
     except (TypeError, ValueError):
+        if str(value).strip():
+            logger.warning("API Key 限额字段%s 写法非法 %r，已按 0（不限制）处理", f" {field_name}" if field_name else "", value)
         return 0
-    return max(0, parsed)
+    if parsed < 0:
+        logger.warning("API Key 限额字段%s 为负数 %d，已按 0（不限制）处理", f" {field_name}" if field_name else "", parsed)
+        return 0
+    return parsed
 
 
-def parse_expires_at(value: Any) -> float | None:
-    """将过期时间解析为 UTC Epoch 秒；空值/无效值返回 None（表示永不过期）。"""
+def _normalize_numeric_epoch(num: float, *, strict: bool = False) -> float | None:
+    """规范化数字时间戳：自动识别 13 位毫秒时间戳并防越界溢出。"""
+    if not math.isfinite(num) or num <= 0:
+        if strict:
+            raise ValueError(f"过期时间戳无效: {num}")
+        return None
+    val = num
+    # 1e11 (~5138 年的秒 / 1973 年的毫秒) ~ 3.25e13 (3000 年的毫秒)：按毫秒自动折算为秒
+    if val >= 1e11 and val <= _MAX_SAFE_EPOCH_SECONDS * 1000.0:
+        val = val / 1000.0
+    if val > _MAX_SAFE_EPOCH_SECONDS:
+        if strict:
+            raise ValueError("过期时间超出安全上限（不能晚于 3000-01-01）")
+        logger.warning("忽略超出安全范围的 API Key 过期时间戳: %r", num)
+        return None
+    return val
+
+
+def parse_expires_at(value: Any, *, strict: bool = False) -> float | None:
+    """将过期时间解析为 UTC Epoch 秒；非严格模式下空值/无效值返回 None，绝不抛 OverflowError/OSError。"""
     if value is None or isinstance(value, bool):
+        if strict and isinstance(value, bool):
+            raise ValueError("expires_at 不能是布尔值")
         return None
     if isinstance(value, (int, float)):
-        val = float(value)
-        return val if val > 0 else None
+        return _normalize_numeric_epoch(float(value), strict=strict)
     if isinstance(value, datetime):
         dt = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
-        return dt.astimezone(UTC).timestamp()
+        try:
+            return _normalize_numeric_epoch(dt.astimezone(UTC).timestamp(), strict=strict)
+        except (OverflowError, OSError, ValueError) as exc:
+            if strict:
+                raise ValueError(f"过期时间超出允许范围: {value}") from exc
+            logger.warning("忽略越界 datetime 过期时间 %r: %s", value, exc)
+            return None
     text = str(value).strip()
     if not text:
         return None
-    # 纯数字 epoch 秒
+    # 纯数字 epoch 秒/毫秒
     try:
         num = float(text)
-        if num > 0:
-            return num
     except ValueError:
-        pass
+        num = None
+    if num is not None:
+        return _normalize_numeric_epoch(num, strict=strict)
     iso_text = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
     try:
         dt = datetime.fromisoformat(iso_text)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=UTC)
-        return dt.astimezone(UTC).timestamp()
-    except ValueError:
+        return _normalize_numeric_epoch(dt.astimezone(UTC).timestamp(), strict=strict)
+    except (OverflowError, OSError, ValueError):
         pass
     for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
         try:
             dt = datetime.strptime(text, fmt).replace(tzinfo=UTC)
-            return dt.timestamp()
-        except ValueError:
+            return _normalize_numeric_epoch(dt.timestamp(), strict=strict)
+        except (OverflowError, OSError, ValueError):
             continue
+    if strict:
+        raise ValueError(f"无法解析过期时间: {value!r}")
+    logger.warning("忽略无法解析的 API Key 过期时间: %r", value)
     return None
 
 
-def normalize_expires_at(value: Any) -> str | None:
+def normalize_expires_at(value: Any, *, strict: bool = False) -> str | None:
     """将任意合法过期时间规范化为标准 UTC ISO 8601 字符串（带 +00:00）。"""
-    ts = parse_expires_at(value)
+    ts = parse_expires_at(value, strict=strict)
     if ts is None:
         return None
-    return datetime.fromtimestamp(ts, tz=UTC).isoformat(timespec="seconds")
+    try:
+        return datetime.fromtimestamp(ts, tz=UTC).isoformat(timespec="seconds")
+    except (OverflowError, OSError, ValueError) as exc:
+        if strict:
+            raise ValueError(f"过期时间超出系统允许范围: {value!r}") from exc
+        logger.warning("忽略越界 API Key 过期时间 %r: %s", value, exc)
+        return None
 
 
 def compute_expires_at(
@@ -99,24 +173,44 @@ def compute_expires_at(
     expires_in_days: int | float | None = None,
     now_ts: float | None = None,
 ) -> str | None:
-    """根据绝对时间或相对时长计算规范化的 UTC 过期时间字符串。"""
+    """根据绝对时间或相对时长计算规范化的 UTC 过期时间字符串；超长或非法时抛 ValueError。"""
     if expires_at is not None and str(expires_at).strip():
-        return normalize_expires_at(expires_at)
+        return normalize_expires_at(expires_at, strict=True)
     total_seconds = 0.0
-    if expires_in_days is not None and not isinstance(expires_in_days, bool):
-        total_seconds += max(0.0, float(expires_in_days)) * 86400.0
-    if expires_in_hours is not None and not isinstance(expires_in_hours, bool):
-        total_seconds += max(0.0, float(expires_in_hours)) * 3600.0
-    if expires_in_minutes is not None and not isinstance(expires_in_minutes, bool):
-        total_seconds += max(0.0, float(expires_in_minutes)) * 60.0
+    for val, unit_sec, label in (
+        (expires_in_days, 86400.0, "expires_in_days"),
+        (expires_in_hours, 3600.0, "expires_in_hours"),
+        (expires_in_minutes, 60.0, "expires_in_minutes"),
+    ):
+        if val is None:
+            continue
+        if isinstance(val, bool):
+            raise ValueError(f"{label} 不能为布尔值")
+        try:
+            fval = float(val)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"{label} 必须是有效数字") from exc
+        if not math.isfinite(fval):
+            raise ValueError(f"{label} 必须是有限数字")
+        if fval < 0:
+            raise ValueError(f"{label} 不能为负数")
+        part = fval * unit_sec
+        if not math.isfinite(part) or part > _MAX_EXPIRE_SECONDS:
+            raise ValueError("有效期过长，最多支持设置 100 年（36500 天）")
+        total_seconds += part
     if total_seconds <= 0.0:
         return None
-    base_dt = (
-        datetime.fromtimestamp(now_ts, tz=UTC)
-        if now_ts is not None
-        else datetime.now(UTC)
-    )
-    return (base_dt + timedelta(seconds=total_seconds)).isoformat(timespec="seconds")
+    if not math.isfinite(total_seconds) or total_seconds > _MAX_EXPIRE_SECONDS:
+        raise ValueError("有效期过长，最多支持设置 100 年（36500 天）")
+    base_ts = float(now_ts) if now_ts is not None else time.time()
+    target_ts = base_ts + total_seconds
+    if not math.isfinite(target_ts) or target_ts > _MAX_SAFE_EPOCH_SECONDS:
+        raise ValueError("计算后的过期时间超出安全上限（3000-01-01），请缩短有效期")
+    try:
+        base_dt = datetime.fromtimestamp(base_ts, tz=UTC)
+        return (base_dt + timedelta(seconds=total_seconds)).isoformat(timespec="seconds")
+    except (OverflowError, OSError, ValueError) as exc:
+        raise ValueError("有效期过长导致时间溢出，请缩短有效期") from exc
 
 
 def compute_expires_at_from_template(
@@ -749,6 +843,7 @@ def purge_expired_api_keys(
 ) -> list[dict[str, Any]]:
     """扫描 config.yaml 并自动停用所有已过期的 API Key（保留记录以防回退免密，同时清理对应持久化用量与缓存）。"""
     from aistudio_api.infrastructure.gateway.model_defaults import (
+        CONFIG_FILE_LOCK,
         _resolve_config_path,
         invalidate_config_cache,
     )
@@ -757,7 +852,7 @@ def purge_expired_api_keys(
     if not resolved.is_file():
         return []
 
-    with _PURGE_LOCK:
+    with CONFIG_FILE_LOCK, _PURGE_LOCK:
         try:
             content = resolved.read_text(encoding="utf-8")
             parsed = yaml.safe_load(content) or {}
@@ -773,13 +868,20 @@ def purge_expired_api_keys(
         records: list[dict[str, Any]] = []
         if isinstance(raw_keys, list):
             for item in raw_keys:
-                norm = normalize_api_key_record(item)
+                try:
+                    norm = normalize_api_key_record(item)
+                except Exception as exc:
+                    logger.warning("跳过格式异常的 API Key 记录: %s", exc)
+                    continue
                 if norm is not None:
                     records.append(norm)
         elif isinstance(raw_keys, str):
             for line in raw_keys.splitlines():
                 for part in line.split(","):
-                    norm = normalize_api_key_record(part)
+                    try:
+                        norm = normalize_api_key_record(part)
+                    except Exception:
+                        continue
                     if norm is not None:
                         records.append(norm)
 
@@ -898,11 +1000,15 @@ def filter_model_items_for_request(
     from aistudio_api.config import settings
 
     req_state = getattr(request, "state", None)
+    if req_state is not None and getattr(req_state, "is_admin_api_token", False):
+        return items
     token = (
         getattr(req_state, "api_key_token", None) if req_state is not None else None
     ) or _extract_request_token(request)
     if not token:
         return items
+    # 公开 /v1/models 不在主事件循环同步执行 200k 次 PBKDF2（防止未授权公网请求制造 CPU DoS）；
+    # 环境变量密码仍做 O(1) 常量时间比对，UI 密码持有者本就不在 api_keys 中（get_api_key_policy_for_token 返回 None）
     if (
         settings.web_password
         and settings.web_password.strip()

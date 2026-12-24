@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import os
 import re
 import secrets
 import time
@@ -223,9 +224,11 @@ async def lifespan(_app: FastAPI):
             if not keepalive_cfg.get("enabled", True):
                 await asyncio.sleep(30.0)
                 continue
-            interval_min = max(
-                1.0, float(keepalive_cfg.get("interval_minutes", 5) or 5)
-            )
+            try:
+                raw_int = float(keepalive_cfg.get("interval_minutes", 5) or 5)
+            except (TypeError, ValueError):
+                raw_int = 5.0
+            interval_min = max(1.0, raw_int)
             rotate_after = max(30.0, interval_min * 60.0 * 0.8)
             sleep_for = max(15.0, min(60.0, interval_min * 60.0 / 3.0))
             try:
@@ -402,7 +405,19 @@ async def lifespan(_app: FastAPI):
     runtime_state.rotator = None
 
 
-app = FastAPI(title="AI Studio API", lifespan=lifespan)
+_DOCS_ENABLED = os.getenv("AISTUDIO_ENABLE_DOCS", "").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
+app = FastAPI(
+    title="AI Studio API",
+    lifespan=lifespan,
+    docs_url="/docs" if _DOCS_ENABLED else None,
+    redoc_url="/redoc" if _DOCS_ENABLED else None,
+    openapi_url="/openapi.json" if _DOCS_ENABLED else None,
+)
 
 
 _QUIET_PATHS = (
@@ -425,11 +440,19 @@ _DUMP_EXCLUDED_PREFIXES = (
     *_QUIET_PATHS,
     "/static",
     "/assets",
+    "/accounts",
+    "/api/accounts",
+    "/admin/",
+    "/api-keys",
+    "/config",
+    "/pool/import",
+    "/pool/cookies",
     "/pool/extension/",
     "/pool/quota-reset",
     "/pool/experimental-routing",
     "/pool/network-info",
     "/pool/network-access",
+    "/system/",
     "/auth/",
     "/stats",
 )
@@ -465,15 +488,71 @@ def _log_request_line(request: Request, path: str, response, elapsed_ms: float) 
     logger.info("HTTP %s %s -> %d (%.1fms)", request.method, path, status, elapsed_ms)
 
 
+_OFFICIAL_CHROME_EXT_ORIGIN = "chrome-extension://pofkahaefknkpngnlamncaghpekkdola"
+
+
+def _is_allowed_extension_origin(origin: str, path: str) -> bool:
+    """仅放行本项目官方 Chrome/Edge 扩展（按固定扩展 ID）及 Firefox 扩展（仅限 /pool/extension/*）。"""
+    if not origin:
+        return False
+    extra_raw = (os.getenv("AISTUDIO_ALLOWED_EXTENSION_ORIGINS") or "").strip()
+    allowed_exact = {_OFFICIAL_CHROME_EXT_ORIGIN}
+    if extra_raw:
+        for item in extra_raw.split(","):
+            clean = item.strip().rstrip("/")
+            if clean:
+                allowed_exact.add(clean)
+    norm_origin = origin.strip().rstrip("/")
+    if norm_origin in allowed_exact:
+        return path.startswith("/pool/")
+    # Firefox 每个安装实例生成随机 UUID，仅放行扩展专用同步路径 /pool/extension/*
+    if norm_origin.startswith("moz-extension://"):
+        return path.startswith("/pool/extension/")
+    return False
+
+
+def _is_same_origin_request(request: Request, origin: str) -> bool:
+    """校验浏览器的 Origin 头是否与当前服务 Host 同源（用于管理接口 CSRF 防护）。"""
+    from urllib.parse import urlparse
+
+    try:
+        parsed = urlparse(origin)
+        origin_host = (parsed.hostname or "").lower()
+        origin_port = parsed.port
+        if not origin_host:
+            return False
+    except Exception:
+        return False
+
+    req_host_header = (
+        request.headers.get("x-forwarded-host") or request.headers.get("host") or ""
+    ).split(",")[0].strip().lower()
+    if not req_host_header:
+        return True
+    try:
+        req_parsed = urlparse(f"http://{req_host_header}")
+        req_host = (req_parsed.hostname or "").lower()
+        req_port = req_parsed.port
+    except Exception:
+        return False
+    if origin_host != req_host:
+        return False
+    # 若两者均显式带端口则必须一致；反代 HTTPS(443)/HTTP(80) 缺省端口视为同源
+    if origin_port and req_port and origin_port != req_port:
+        return False
+    return True
+
+
 @app.middleware("http")
 async def _extension_cors(request: Request, call_next):
-    """控制浏览器跨域策略：
-    1. /pool/* 仅放行本机浏览器扩展（chrome-extension:// / moz-extension://），防止普通网页窃取管理权限；
-    2. /v1/*、/v1beta/* 与 /health 放行标准跨域请求，便于局域网、公网或域名部署的 Web 客户端直接调用。
+    """控制浏览器跨域策略与管理接口 CSRF 防护：
+    1. /pool/* 仅放行本项目官方扩展（固定 Chrome/Edge 扩展 ID，以及仅限 /pool/extension/* 的 Firefox 扩展）；
+    2. /v1/*、/v1beta/* 与 /health 放行标准跨域请求，便于局域网、公网或域名部署的 Web 客户端直接调用；
+    3. 非公开管理接口的非安全方法（POST/PUT/DELETE/PATCH）校验 Origin 与 Sec-Fetch-Site，阻断恶意网页 CSRF。
     """
-    origin = request.headers.get("origin") or ""
+    origin = (request.headers.get("origin") or "").strip()
     path = request.url.path
-    is_ext = origin.startswith(("chrome-extension://", "moz-extension://"))
+    is_allowed_ext = _is_allowed_extension_origin(origin, path)
     is_public_api = path == "/health" or path.startswith(("/v1/", "/v1beta/"))
 
     default_public_headers = (
@@ -481,12 +560,12 @@ async def _extension_cors(request: Request, call_next):
         "x-goog-api-client, x-stainless-os, x-stainless-lang, x-stainless-package-version, "
         "x-stainless-runtime, x-stainless-runtime-version, x-stainless-arch, x-stainless-retry-count"
     )
-    if request.method == "OPTIONS" and origin and (is_ext or is_public_api):
-        allow_origin = origin if is_ext else "*"
+    if request.method == "OPTIONS" and origin and (is_allowed_ext or is_public_api):
+        allow_origin = origin if is_allowed_ext else "*"
         req_headers = (request.headers.get("access-control-request-headers") or "").strip()
         allow_headers = (
             "Content-Type, Authorization, x-goog-api-key, x-api-key"
-            if is_ext and not is_public_api
+            if is_allowed_ext and not is_public_api
             else (req_headers or default_public_headers)
         )
         return Response(
@@ -499,10 +578,38 @@ async def _extension_cors(request: Request, call_next):
                 "Vary": "Origin, Access-Control-Request-Headers",
             },
         )
+
+    # CSRF 防护：拦截第三方网站对管理后台发起的跨站写操作
+    is_mutating = request.method in ("POST", "PUT", "DELETE", "PATCH")
+    if is_mutating and not is_public_api and path != "/auth/request-access":
+        sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        if not is_allowed_ext:
+            if origin and not _is_same_origin_request(request, origin):
+                return JSONResponse(
+                    status_code=403,
+                    content={
+                        "detail": {
+                            "message": "已拦截跨站管理请求（CSRF 防护：Origin 与当前服务地址不匹配）",
+                            "code": "csrf_origin_mismatch",
+                        }
+                    },
+                )
+            if sec_fetch_site == "cross-site":
+                return JSONResponse(
+                    status_code=403,
+                    content={
+                        "detail": {
+                            "message": "已拦截跨站管理请求（CSRF 防护：Sec-Fetch-Site=cross-site）",
+                            "code": "csrf_cross_site_blocked",
+                        }
+                    },
+                )
+
     response = await call_next(request)
-    if is_ext and path.startswith("/pool/"):
+    if is_allowed_ext:
         response.headers["Access-Control-Allow-Origin"] = origin
         response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+        response.headers["Vary"] = "Origin"
     elif is_public_api and origin:
         response.headers.setdefault("Access-Control-Allow-Origin", "*")
         response.headers.setdefault(
@@ -935,12 +1042,42 @@ if static_dir.is_dir():
 @app.get("/auth/check")
 async def auth_check(request: Request):
     """检查认证状态与后台 IP 黑白名单准入状态，供前端判断是否需要登录或申请访问。"""
-    from aistudio_api.application.admin_access import admin_access_store
-    from aistudio_api.config import settings
+    from aistudio_api.application.admin_access import (
+        admin_access_store,
+        get_web_auth_source,
+        is_localhost_ip,
+        is_web_auth_enabled,
+    )
     from aistudio_api.infrastructure.utils.activity_log import extract_client_ip
 
     client_ip = extract_client_ip(request) or ""
+    raw_peer = (request.client.host if request.client else "") or ""
+    auth_enabled = is_web_auth_enabled()
     decision = admin_access_store.evaluate(client_ip)
+
+    # 公网/VPS 默认关闭防扫端口保护：未设管理密码且未在白名单中显式放行的远程 IP，禁止免密进入管理后台
+    if (
+        decision["allowed"]
+        and not auth_enabled
+        and not is_localhost_ip(client_ip)
+        and raw_peer != "testclient"
+        and decision.get("reason") != "whitelisted"
+    ):
+        return {
+            "auth_enabled": False,
+            "auth_source": get_web_auth_source(),
+            "client_ip": decision["client_ip"],
+            "admin_access_allowed": False,
+            "admin_access_mode": decision["mode"],
+            "admin_access_code": "remote_admin_requires_password",
+            "admin_access_message": (
+                "出于 VPS/公网防扫端口保护，远程访问管理后台必须先设置 Web 管理密码"
+                "（请设置环境变量 AISTUDIO_WEB_PASSWORD 后重启，或从本机 127.0.0.1 进入控制台设置密码/添加您的 IP 白名单）。"
+            ),
+            "can_request_approval": False,
+            "approval_pending": False,
+        }
+
     is_pending = bool(decision["is_pending"])
     if not decision["allowed"] and decision["can_request_approval"]:
         recorded = admin_access_store.record_pending_request(
@@ -952,7 +1089,8 @@ async def auth_check(request: Request):
             is_pending = True
 
     return {
-        "auth_enabled": settings.auth_enabled,
+        "auth_enabled": auth_enabled,
+        "auth_source": get_web_auth_source(),
         "client_ip": decision["client_ip"],
         "admin_access_allowed": bool(decision["allowed"]),
         "admin_access_mode": decision["mode"],
@@ -966,7 +1104,10 @@ async def auth_check(request: Request):
 @app.post("/auth/request-access")
 async def auth_request_access(request: Request):
     """未在白名单中的访客提交后台访问申请（附带可选备注），等待管理员审批。"""
-    from aistudio_api.application.admin_access import admin_access_store
+    from aistudio_api.application.admin_access import (
+        admin_access_store,
+        auth_rate_limiter,
+    )
     from aistudio_api.infrastructure.utils.activity_log import extract_client_ip
 
     note = ""
@@ -978,6 +1119,17 @@ async def auth_request_access(request: Request):
         note = ""
 
     client_ip = extract_client_ip(request) or ""
+    req_ok, retry_after = auth_rate_limiter.allow_request_access(client_ip)
+    if not req_ok:
+        raise HTTPException(
+            status_code=429,
+            detail={
+                "message": f"提交访问申请过于频繁，请 {retry_after} 秒后再试",
+                "code": "request_access_rate_limited",
+                "client_ip": client_ip,
+                "retry_after": retry_after,
+            },
+        )
     decision = admin_access_store.evaluate(client_ip)
     if decision["allowed"]:
         return {
@@ -1114,26 +1266,44 @@ app.add_middleware(_RawDisconnectTrackerMiddleware)
 
 
 def main():
-    from aistudio_api.config import settings
+    from aistudio_api.config import normalize_listen_host, normalize_listen_port, settings
 
     parser = argparse.ArgumentParser(description="AI Studio API Server")
     parser.add_argument("--port", type=int, default=settings.port)
+    parser.add_argument("--host", type=str, default=settings.host)
     args = parser.parse_args()
+
+    listen_host = normalize_listen_host(args.host, strict=False)
+    listen_port = normalize_listen_port(args.port, strict=False)
+    settings.host = listen_host
+    settings.port = listen_port
+
+    # 安全加固：绝不使用 forwarded_allow_ips="*"，默认仅信任本机反向代理，可通过 AISTUDIO_TRUSTED_PROXIES 显式配置
+    trusted_proxies = (
+        os.getenv("AISTUDIO_TRUSTED_PROXIES", "127.0.0.1,::1").strip()
+        or "127.0.0.1,::1"
+    )
 
     import uvicorn
 
-    logger.info("启动服务: 监听端口=%d, 日志级别=%s", args.port, get_log_level())
+    logger.info(
+        "启动服务: 监听地址=%s:%d, 日志级别=%s",
+        listen_host,
+        listen_port,
+        get_log_level(),
+    )
     config = uvicorn.Config(
         app,
-        host="0.0.0.0",
-        port=args.port,
+        host=listen_host,
+        port=listen_port,
         log_level=get_log_level().lower(),
         log_config=None,
         access_log=False,
         proxy_headers=True,
-        forwarded_allow_ips="*",
+        forwarded_allow_ips=trusted_proxies,
     )
     server = uvicorn.Server(config)
     runtime_state.uvicorn_server = server
-    runtime_state.listen_port = args.port
+    runtime_state.listen_host = listen_host
+    runtime_state.listen_port = listen_port
     server.run()

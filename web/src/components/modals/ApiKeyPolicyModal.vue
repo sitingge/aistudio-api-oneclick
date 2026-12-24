@@ -137,10 +137,19 @@ async function fetchBaseModels() {
   }
 }
 
+const hydratedKey = ref<string | null>(null)
+
 watch(
   () => [props.modelValue, props.item] as const,
   ([open, it]) => {
-    if (open && it) {
+    if (!open) {
+      hydratedKey.value = null
+      return
+    }
+    // 仅在首次打开或切换编辑另一把 Key 时初始化表单；
+    // 弹窗打开期间点击「清零计数」刷新 props.item 引用时，绝不冲掉用户未保存的表单修改！
+    if (it && hydratedKey.value !== it.key) {
+      hydratedKey.value = it.key
       hydrateFromItem(it)
       void fetchBaseModels()
     }

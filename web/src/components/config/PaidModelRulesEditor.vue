@@ -24,6 +24,7 @@ const tierChoices = computed(() => {
     if (t && t !== 'overrides') set.add(t)
   }
   for (const rule of Object.values(props.rules || {})) {
+    if (!rule || typeof rule !== 'object') continue
     for (const t of rule.required_tiers || []) {
       set.add(t)
     }

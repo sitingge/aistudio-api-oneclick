@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted } from 'vue'
 import { systemApi } from '@/api/system.ts'
+import { useAuthStore } from '@/stores/auth.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import type { AdminAccessMode, AdminAccessSnapshot } from '@/types'
 import Button from '@/components/ui/Button.vue'
@@ -16,12 +17,22 @@ import {
   Clock,
   Check,
   X,
+  KeyRound,
+  Lock,
+  Unlock,
 } from 'lucide-vue-next'
 
 const toast = useToastStore()
+const authStore = useAuthStore()
 const snapshot = ref<AdminAccessSnapshot | null>(null)
 const loading = ref(false)
 const savingMode = ref(false)
+
+const currentPwdInput = ref('')
+const newPwdInput = ref('')
+const confirmPwdInput = ref('')
+const savingPwd = ref(false)
+const clearingPwd = ref(false)
 
 const newWhitelistIp = ref('')
 const newWhitelistNote = ref('')
@@ -38,6 +49,76 @@ const modeOptions: { value: AdminAccessMode; label: string; desc: string }[] = [
 ]
 
 const pendingCount = computed(() => snapshot.value?.pending.length ?? 0)
+const pwdStatus = computed(() => snapshot.value?.password_status ?? {
+  auth_enabled: authStore.authEnabled,
+  source: authStore.authSource,
+  can_edit_in_ui: authStore.authSource !== 'env',
+})
+
+async function handleSavePassword() {
+  const nextPwd = newPwdInput.value.trim()
+  const confirmPwd = confirmPwdInput.value.trim()
+  if (!nextPwd) {
+    toast.error('请输入新的后台登录密码')
+    return
+  }
+  if (nextPwd !== confirmPwd) {
+    toast.error('两次输入的新密码不一致，请重新确认')
+    return
+  }
+  if (pwdStatus.value.source === 'ui' && !currentPwdInput.value.trim()) {
+    toast.error('修改密码前请先输入当前密码')
+    return
+  }
+  savingPwd.value = true
+  try {
+    const res = await systemApi.updateAdminPassword({
+      new_password: nextPwd,
+      current_password: currentPwdInput.value.trim() || undefined,
+    })
+    snapshot.value = res.snapshot
+    authStore.updateToken(nextPwd)
+    authStore.authEnabled = true
+    authStore.authSource = 'ui'
+    currentPwdInput.value = ''
+    newPwdInput.value = ''
+    confirmPwdInput.value = ''
+    toast.success('Web 后台登录密码已生效，当前浏览器已自动保持登录状态')
+  } catch (err: unknown) {
+    toast.error(err instanceof Error ? err.message : '保存后台密码失败')
+  } finally {
+    savingPwd.value = false
+  }
+}
+
+async function handleClearPassword() {
+  if (pwdStatus.value.source !== 'ui') return
+  const cur = currentPwdInput.value.trim()
+  if (!cur) {
+    toast.error('清除密码前请先在「当前密码」输入框填写当前后台密码')
+    return
+  }
+  if (!confirm('确定要清除 Web 后台登录密码并恢复免密进入吗？')) return
+  clearingPwd.value = true
+  try {
+    const res = await systemApi.updateAdminPassword({
+      new_password: '',
+      current_password: cur,
+    })
+    snapshot.value = res.snapshot
+    authStore.logout()
+    authStore.authEnabled = false
+    authStore.authSource = 'none'
+    currentPwdInput.value = ''
+    newPwdInput.value = ''
+    confirmPwdInput.value = ''
+    toast.success('已清除后台登录密码，现在可直接免密进入控制台')
+  } catch (err: unknown) {
+    toast.error(err instanceof Error ? err.message : '清除后台密码失败')
+  } finally {
+    clearingPwd.value = false
+  }
+}
 
 function ipOriginBadge(ip?: string | null): { label: string; cls: string } {
   const raw = (ip || '').trim()
@@ -215,6 +296,104 @@ onMounted(() => {
     </div>
 
     <template v-if="snapshot">
+      <!-- Web Admin Login Password Section (Optional / Self-configurable) -->
+      <div class="rounded-xl border border-indigo-200/80 dark:border-indigo-500/30 bg-indigo-50/50 dark:bg-indigo-500/5 p-4 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-2">
+            <KeyRound class="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+            <span class="text-xs font-semibold text-slate-900 dark:text-slate-100">
+              Web 后台登录密码（可选）
+            </span>
+            <span
+              v-if="pwdStatus.source === 'env'"
+              class="inline-flex items-center gap-1 rounded-full bg-emerald-100 dark:bg-emerald-500/20 text-emerald-800 dark:text-emerald-200 border border-emerald-200 dark:border-emerald-500/30 px-2 py-0.5 text-[10px] font-semibold"
+            >
+              <Lock class="w-2.5 h-2.5" />
+              环境变量托管中
+            </span>
+            <span
+              v-else-if="pwdStatus.source === 'ui'"
+              class="inline-flex items-center gap-1 rounded-full bg-indigo-100 dark:bg-indigo-500/20 text-indigo-800 dark:text-indigo-200 border border-indigo-200 dark:border-indigo-500/30 px-2 py-0.5 text-[10px] font-semibold"
+            >
+              <Lock class="w-2.5 h-2.5" />
+              已开启自定义密码
+            </span>
+            <span
+              v-else
+              class="inline-flex items-center gap-1 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 px-2 py-0.5 text-[10px] font-medium"
+            >
+              <Unlock class="w-2.5 h-2.5" />
+              未设置（免密进入）
+            </span>
+          </div>
+          <span
+            v-if="pwdStatus.source === 'ui' && pwdStatus.updated_at"
+            class="text-[11px] text-slate-400"
+          >
+            更新于 {{ pwdStatus.updated_at }}
+          </span>
+        </div>
+
+        <p
+          v-if="pwdStatus.source === 'env'"
+          class="text-[11px] text-slate-600 dark:text-slate-300"
+        >
+          当前登录密码由环境变量 <code class="font-mono">AISTUDIO_WEB_PASSWORD</code> 托管，优先于网页端密码；如需改用网页端自行设置或恢复免密，请先取消该环境变量后重启服务。
+        </p>
+
+        <template v-else>
+          <p class="text-[11px] text-slate-500 dark:text-slate-400">
+            不设密码则直接进入后台；设置后访问管理后台必须输入密码，且可随时修改或清除恢复免密（支持中英文与符号，密码仅以加盐哈希保存在本机 <code class="font-mono">data/admin_access.json</code>）。
+          </p>
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            <input
+              v-if="pwdStatus.source === 'ui'"
+              v-model="currentPwdInput"
+              type="password"
+              autocomplete="off"
+              placeholder="当前后台密码（修改/清除必填）"
+              class="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs outline-none focus:border-brand-500"
+            >
+            <input
+              v-model="newPwdInput"
+              type="password"
+              autocomplete="new-password"
+              :placeholder="pwdStatus.source === 'ui' ? '输入新密码' : '输入要设置的后台登录密码'"
+              class="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs outline-none focus:border-brand-500"
+            >
+            <input
+              v-model="confirmPwdInput"
+              type="password"
+              autocomplete="new-password"
+              placeholder="再次确认新密码"
+              class="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs outline-none focus:border-brand-500"
+              @keydown.enter.prevent="handleSavePassword"
+            >
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <Button
+              variant="primary"
+              size="sm"
+              :loading="savingPwd"
+              @click="handleSavePassword"
+            >
+              <Lock class="w-3.5 h-3.5" />
+              <span>{{ pwdStatus.source === 'ui' ? '修改后台密码' : '设置后台密码' }}</span>
+            </Button>
+            <Button
+              v-if="pwdStatus.source === 'ui'"
+              variant="outline"
+              size="sm"
+              :loading="clearingPwd"
+              @click="handleClearPassword"
+            >
+              <Unlock class="w-3.5 h-3.5" />
+              <span>清除密码（恢复免密）</span>
+            </Button>
+          </div>
+        </template>
+      </div>
+
       <!-- Current IP & Mode Bar -->
       <div class="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 p-4 space-y-3.5">
         <div class="flex flex-wrap items-center justify-between gap-2 text-xs">

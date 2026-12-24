@@ -70,6 +70,10 @@ async function loadAll(forceSyncForm = false) {
 }
 
 async function saveConfig() {
+  if (!formInitialized.value) {
+    toast.error('当前续期配置尚未加载成功，已阻止保存以防默认值覆盖原配置，请先刷新重试')
+    return
+  }
   saving.value = true
   try {
     const res = await poolApi.updateCookieConfig({
@@ -352,9 +356,9 @@ usePolling(() => void loadAll(false), 15000)
         </label>
 
         <div class="ml-auto">
-          <Button variant="primary" size="sm" :loading="saving" @click="saveConfig">
+          <Button variant="primary" size="sm" :loading="saving" :disabled="!formInitialized || loading" @click="saveConfig">
             <Save class="w-3.5 h-3.5" />
-            <span>保存策略（即时生效）</span>
+            <span>{{ formInitialized ? '保存策略（即时生效）' : '等待配置加载...' }}</span>
           </Button>
         </div>
       </div>

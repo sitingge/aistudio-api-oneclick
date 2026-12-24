@@ -32,8 +32,10 @@ async function handleSave() {
   const trimmed = inputName.value.trim()
   if (!trimmed) return
 
-  await accountsStore.updateAccountName(props.account.id, trimmed)
-  emit('update:modelValue', false)
+  const ok = await accountsStore.updateAccountName(props.account.id, trimmed)
+  if (ok) {
+    emit('update:modelValue', false)
+  }
 }
 </script>
 

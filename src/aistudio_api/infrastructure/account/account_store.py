@@ -461,6 +461,14 @@ class AccountStore:
             resolved_group = group or "default"
             resolved_notes = notes
 
+            clean_email = (
+                email.strip()
+                if isinstance(email, str)
+                and email.strip()
+                and email.strip().lower() not in ("none", "null", "undefined")
+                else None
+            )
+            email = clean_email
             if account_id is None and email:
                 for acc in registry.accounts.values():
                     if acc.email == email and acc.auth_user == auth_user:
@@ -565,7 +573,8 @@ class AccountStore:
             if meta_path.exists():
                 _atomic_write_json(meta_path, acc.to_dict())
             self._save_registry(registry)
-            return acc
+        _invalidate_model_discovery_cache()
+        return acc
 
     def update_account_email(self, account_id: str, email: str) -> bool:
         """更新账号的登录邮箱，并持久化 meta.json 与 registry.json。"""
@@ -926,7 +935,8 @@ class AccountStore:
             if meta_path.exists():
                 _atomic_write_json(meta_path, acc.to_dict())
             self._save_registry(registry)
-            return acc
+        _invalidate_model_discovery_cache()
+        return acc
 
     def clear_needs_verification(self, account_id: str) -> AccountMeta | None:
         """用户确认已完成验证：清标记并重新启用账号。"""
@@ -971,7 +981,8 @@ class AccountStore:
             if meta_path.exists():
                 _atomic_write_json(meta_path, acc.to_dict())
             self._save_registry(registry)
-            return acc
+        _invalidate_model_discovery_cache()
+        return acc
 
     def update_account_notes(self, account_id: str, notes: str) -> AccountMeta | None:
         """更新账号运维备注信息。"""
@@ -986,7 +997,8 @@ class AccountStore:
             if meta_path.exists():
                 _atomic_write_json(meta_path, acc.to_dict())
             self._save_registry(registry)
-            return acc
+        _invalidate_model_discovery_cache()
+        return acc
 
     def list_groups(self) -> list[str]:
         """获取当前所有账号中存在的不重复分组列表。"""
@@ -1012,7 +1024,9 @@ class AccountStore:
                     modified.append(acc)
             if modified:
                 self._save_registry(registry)
-            return modified
+        if modified:
+            _invalidate_model_discovery_cache()
+        return modified
 
     # ─── 预设方案 (Presets) 管理 ───
     def _ensure_default_presets(self) -> None:
@@ -1155,4 +1169,5 @@ class AccountStore:
                 registry.active_account_id = None
 
             self._save_registry(registry)
-            return preset, enabled_ids, disabled_ids
+        _invalidate_model_discovery_cache()
+        return preset, enabled_ids, disabled_ids

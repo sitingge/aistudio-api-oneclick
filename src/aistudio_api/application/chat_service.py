@@ -1275,6 +1275,7 @@ def normalize_gemini_request(
                 default_tool_names,
                 model=model,
                 is_image_model=model_defaults.is_image_model,
+                drop_unsupported=True,
             )
             if default_tool_names
             else []

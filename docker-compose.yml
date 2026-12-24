@@ -11,7 +11,9 @@ services:
     container_name: aistudio-api
     restart: unless-stopped
     ports:
-      - "${AISTUDIO_PORT:-8080}:${AISTUDIO_PORT:-8080}"
+      # 安全默认仅绑定宿主机 127.0.0.1（推荐配合 Nginx / Caddy / Cloudflared 反代，防止 VPS 端口被扫描器直连）
+      # 如确需直连公网，请先设置 AISTUDIO_WEB_PASSWORD，再在 .env 中设置 AISTUDIO_BIND_IP=0.0.0.0 和自定义 AISTUDIO_PORT
+      - "${AISTUDIO_BIND_IP:-127.0.0.1}:${AISTUDIO_PORT:-8080}:${AISTUDIO_PORT:-8080}"
     extra_hosts:
       # 允许 Linux Docker 容器通过 host.docker.internal 访问宿主机代理（Clash / v2rayN 等）
       - "host.docker.internal:host-gateway"
@@ -19,7 +21,9 @@ services:
       # 统一持久化：账号池、统计、状态与 config.yaml 均保存在 ./data 中，首次启动自动初始化 config.yaml
       - ./data:/app/data
     environment:
+      - AISTUDIO_HOST=${AISTUDIO_HOST:-0.0.0.0}
       - AISTUDIO_PORT=${AISTUDIO_PORT:-8080}
+      - AISTUDIO_TRUSTED_PROXIES=${AISTUDIO_TRUSTED_PROXIES:-127.0.0.1,::1}
       - AISTUDIO_DATA_DIR=/app/data
       - AISTUDIO_ACCOUNTS_DIR=/app/data/accounts
       - AISTUDIO_STATS_FILE=/app/data/stats.json

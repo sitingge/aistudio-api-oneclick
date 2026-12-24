@@ -2665,7 +2665,9 @@ async def images_generations(
     data: list[dict[str, Any]] = []
     for candidate in resp.candidates:
         for part in candidate.content.parts:
-            if part.inlineData is not None:
+            if getattr(part, "thought", False):
+                continue
+            if part.inlineData is not None and part.inlineData.data:
                 data.append(
                     {"b64_json": part.inlineData.data, "revised_prompt": prompt}
                 )
@@ -2674,7 +2676,7 @@ async def images_generations(
             part.text
             for candidate in resp.candidates
             for part in candidate.content.parts
-            if part.text
+            if part.text and not getattr(part, "thought", False)
         ]
         return _error_response(
             502,

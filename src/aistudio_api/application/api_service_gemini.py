@@ -77,6 +77,7 @@ from aistudio_api.infrastructure.gateway.client import (
     PreparedRequest,
 )
 from aistudio_api.infrastructure.gateway.session import SessionContext
+from aistudio_api.infrastructure.utils.attempt_context import set_attempt_account
 from aistudio_api.infrastructure.utils.logger import get_logger
 
 logger = get_logger("api.gemini")
@@ -1580,12 +1581,28 @@ async def _do_generate_content(
             auth_manager.current_prepared = prepared
             _acc_meta, _acc_id = _request_account(request_ctx)
             _curr_acc = current_attempt_account() or {}
+            _bound_id = _acc_id or _curr_acc.get("account_id")
+            _same_acc = bool(_acc_id and _acc_id == _curr_acc.get("account_id"))
+            _bound_email = (
+                getattr(_acc_meta, "email", None)
+                if _acc_meta is not None
+                else (_curr_acc.get("account_email") if _same_acc or not _acc_id else None)
+            )
+            _bound_auth_user = (
+                getattr(_acc_meta, "auth_user", None)
+                if _acc_meta is not None
+                else (_curr_acc.get("auth_user") if _same_acc or not _acc_id else None)
+            )
+            set_attempt_account(
+                account_id=_bound_id,
+                auth_user=_bound_auth_user,
+                email=_bound_email,
+                model=normalized.model,
+            )
             activity_log.mark_account(
-                account_id=_acc_id or _curr_acc.get("account_id"),
-                account_email=getattr(_acc_meta, "email", None)
-                or _curr_acc.get("account_email"),
-                auth_user=getattr(_acc_meta, "auth_user", None)
-                or _curr_acc.get("auth_user"),
+                account_id=_bound_id,
+                account_email=_bound_email,
+                auth_user=_bound_auth_user,
                 attempt=attempt + 1,
             )
             activity_log.mark_upstream_start(
@@ -1857,12 +1874,27 @@ async def handle_gemini_generate_content(
                     "utf-8"
                 )
             except Exception as exc:
+                from aistudio_api.infrastructure.utils.error_log import record_error
+
+                sync_attempt_account_from_task(gen_task)
                 code, msg, status_str = classify_gemini_error_payload(exc)
+                err_rec = record_error(
+                    path=f"/v1beta/{model_path}:generateContent",
+                    method="POST",
+                    status=code,
+                    message=msg,
+                    code=status_str,
+                    model=model_path,
+                    detail=getattr(exc, "detail", None),
+                    exc=exc,
+                    source="gemini_keepalive",
+                )
                 err_payload = {
                     "error": {
                         "code": code,
                         "message": msg,
                         "status": status_str,
+                        "error_id": err_rec["id"],
                     }
                 }
                 yield json.dumps(err_payload, ensure_ascii=False).encode("utf-8")
@@ -2455,13 +2487,29 @@ def _build_gemini_streaming_response(
                     auth_manager.current_prepared = prepared
                     _acc_meta, _acc_id = _request_account(request_ctx)
                     _curr_acc = current_attempt_account() or {}
+                    _bound_id = _acc_id or _curr_acc.get("account_id")
+                    _same_acc = bool(_acc_id and _acc_id == _curr_acc.get("account_id"))
+                    _bound_email = (
+                        getattr(_acc_meta, "email", None)
+                        if _acc_meta is not None
+                        else (_curr_acc.get("account_email") if _same_acc or not _acc_id else None)
+                    )
+                    _bound_auth_user = (
+                        getattr(_acc_meta, "auth_user", None)
+                        if _acc_meta is not None
+                        else (_curr_acc.get("auth_user") if _same_acc or not _acc_id else None)
+                    )
+                    set_attempt_account(
+                        account_id=_bound_id,
+                        auth_user=_bound_auth_user,
+                        email=_bound_email,
+                        model=normalized.model,
+                    )
                     activity_log.mark_account(
                         _act_id,
-                        account_id=_acc_id or _curr_acc.get("account_id"),
-                        account_email=getattr(_acc_meta, "email", None)
-                        or _curr_acc.get("account_email"),
-                        auth_user=getattr(_acc_meta, "auth_user", None)
-                        or _curr_acc.get("auth_user"),
+                        account_id=_bound_id,
+                        account_email=_bound_email,
+                        auth_user=_bound_auth_user,
                         attempt=stream_attempt + 1,
                     )
                     activity_log.mark_upstream_start(
@@ -2631,6 +2679,7 @@ def _build_gemini_streaming_response(
 
             # 上游零正文（安全拦截 / 空候选 / 首包后立刻结束）：仅在开启自动重试时用非流式补一次；
             # 默认关闭时不再自动重试，直接给出兜底提示并收敛成 STOP。
+            recovered_via_complete = False
             if not has_yielded_data:
                 recovered_parts: list[dict[str, object]] = []
                 recovered_text_len = 0
@@ -2638,6 +2687,7 @@ def _build_gemini_streaming_response(
                 if budget_attempts > 1:
                     try:
                         recovered_resp = await _do_generate_content(model_path, active_req, client)
+                        recovered_via_complete = True
                     except Exception as rec_exc:
                         logger.warning(
                             "流式空响应补偿失败: model=%s, error=%s", model_path, rec_exc
@@ -2705,19 +2755,22 @@ def _build_gemini_streaming_response(
                 )
                 final_finish_reason = "STOP"
 
-            _record_request_rotator_event(
-                "success",
-                model=target_model,
-                request_ctx=request_ctx,
-                usage=final_usage,
-            )
-            if normalized is not None:
-                runtime_state.record(
-                    normalized.model,
+            if not recovered_via_complete:
+                # 若上面已通过 _do_generate_content 补偿成功，其内部已记过一次 rotator 与 runtime_state 用量，
+                # 此处不再重复记第二次！
+                _record_request_rotator_event(
                     "success",
+                    model=target_model,
+                    request_ctx=request_ctx,
                     usage=final_usage,
-                    finish_reason=final_finish_reason,
                 )
+                if normalized is not None:
+                    runtime_state.record(
+                        normalized.model,
+                        "success",
+                        usage=final_usage,
+                        finish_reason=final_finish_reason,
+                    )
             elapsed_total_ms = (time.perf_counter() - stream_start_time) * 1000
             pt = final_usage.get("prompt_tokens") if final_usage else 0
             ct = final_usage.get("completion_tokens") if final_usage else 0
@@ -3052,7 +3105,11 @@ async def handle_gemini_count_tokens(
             },
         )
 
-    normalized = normalize_gemini_request(effective_req, model_path)
+    flags = resolve_flags(model_id=model_path)
+    resolved_model_path = await resolve_model_path(
+        flags.model_hint or model_path, client
+    )
+    normalized = normalize_gemini_request(effective_req, resolved_model_path)
     last_error: Exception | None = None
     budget_attempts = _effective_ordinary_max_attempts()
     total_attempts = budget_attempts + MAX_RETRIES

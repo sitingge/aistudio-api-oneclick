@@ -20,6 +20,7 @@ import ConfigSwitch from './ConfigSwitch.vue'
 import FieldHelpTip from './FieldHelpTip.vue'
 import Button from '@/components/ui/Button.vue'
 import { systemApi } from '@/api/system.ts'
+import { ApiError } from '@/api/client.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import {
   FileCode,
@@ -54,33 +55,47 @@ const activeTab = ref<EditorTab>('quotas')
 const rawYaml = ref(props.initialYaml || '')
 const parsedConfig = ref<ParsedConfigYaml>({})
 const yamlParseError = ref<string | null>(null)
+const visualDirty = ref(false)
+const conflictMessage = ref<string | null>(null)
 const saving = ref(false)
 const resetting = ref(false)
 const dictModalOpen = ref(false)
 const filterKeyword = ref('')
+const dirtySections = ref<Set<string>>(new Set())
+
 const filteredProfilesWithIndex = computed(() => {
-  const list = parsedConfig.value.model_defaults?.profiles || []
+  const rawProfiles = parsedConfig.value.model_defaults?.profiles
+  const list = Array.isArray(rawProfiles) ? rawProfiles : []
   const kw = filterKeyword.value.trim().toLowerCase()
   return list
-    .map((profile, originalIndex) => ({ profile, originalIndex }))
+    .map((rawProfile, originalIndex) => {
+      const profile: ModelProfileItem =
+        rawProfile && typeof rawProfile === 'object' ? rawProfile : { name: '' }
+      return { profile, originalIndex }
+    })
     .filter(({ profile }) => {
       if (!kw) return true
-      const inName = profile.name.toLowerCase().includes(kw)
-      const inContains = profile.match?.contains?.some((c) => c.toLowerCase().includes(kw))
-      const inPrefix = profile.match?.prefixes?.some((p) => p.toLowerCase().includes(kw))
-      const inExact = profile.match?.exact?.some((e) => e.toLowerCase().includes(kw))
+      const nameStr = typeof profile.name === 'string' ? profile.name : String(profile.name ?? '')
+      const inName = nameStr.toLowerCase().includes(kw)
+      const contains = Array.isArray(profile.match?.contains) ? profile.match.contains : []
+      const prefixes = Array.isArray(profile.match?.prefixes) ? profile.match.prefixes : []
+      const exact = Array.isArray(profile.match?.exact) ? profile.match.exact : []
+      const inContains = contains.some((c) => String(c ?? '').toLowerCase().includes(kw))
+      const inPrefix = prefixes.some((p) => String(p ?? '').toLowerCase().includes(kw))
+      const inExact = exact.some((e) => String(e ?? '').toLowerCase().includes(kw))
       return inName || inContains || inPrefix || inExact
     })
 })
 
 const filteredModels = computed(() => {
-  const allModels = parsedConfig.value.model_defaults?.models || {}
+  const rawModels = parsedConfig.value.model_defaults?.models
+  const allModels =
+    rawModels && typeof rawModels === 'object' && !Array.isArray(rawModels) ? rawModels : {}
   const kw = filterKeyword.value.trim().toLowerCase()
-  if (!kw) return allModels
   const result: ModelOverrideMap = {}
   for (const [key, val] of Object.entries(allModels)) {
-    if (key.toLowerCase().includes(kw)) {
-      result[key] = val
+    if (!kw || key.toLowerCase().includes(kw)) {
+      result[key] = val && typeof val === 'object' ? val : {}
     }
   }
   return result
@@ -89,7 +104,7 @@ const filteredModels = computed(() => {
 function parseYamlToState(content: string): boolean {
   try {
     const doc = YAML.parse(content) || {}
-    if (typeof doc !== 'object' || doc === null) {
+    if (typeof doc !== 'object' || doc === null || Array.isArray(doc)) {
       throw new Error('YAML 顶层必须是字典结构')
     }
     parsedConfig.value = doc as ParsedConfigYaml
@@ -103,11 +118,39 @@ function parseYamlToState(content: string): boolean {
 }
 
 function syncStateToYaml(): string {
+  // 原文件语法损坏时绝不用空对象覆盖源码！
+  if (yamlParseError.value) {
+    return rawYaml.value
+  }
+  // 未做过可视化改动时直接保留原文（完整保留全部 YAML 注释与排版）
+  if (!visualDirty.value) {
+    return rawYaml.value
+  }
   try {
+    // 使用 YAML AST (parseDocument) 仅回写被修改过的顶层区块，最大程度保留原文件注释
+    const doc = YAML.parseDocument(rawYaml.value || '')
+    if (!doc.errors.length && doc.contents && YAML.isMap(doc.contents)) {
+      const sectionsToSync = dirtySections.value.size
+        ? Array.from(dirtySections.value)
+        : ['tier_quotas', 'paid_model_rules', 'rotator', 'model_defaults']
+      for (const sec of sectionsToSync) {
+        const val = (parsedConfig.value as Record<string, unknown>)[sec]
+        if (val !== undefined) {
+          doc.set(sec, val)
+        }
+      }
+      const dumped = doc.toString({ indent: 2 })
+      rawYaml.value = dumped
+      visualDirty.value = false
+      dirtySections.value.clear()
+      return dumped
+    }
     const dumped = YAML.stringify(parsedConfig.value, {
       indent: 2,
     })
     rawYaml.value = dumped
+    visualDirty.value = false
+    dirtySections.value.clear()
     return dumped
   } catch (err) {
     console.error('序列化 YAML 失败:', err)
@@ -119,28 +162,48 @@ watch(
   () => props.initialYaml,
   (val) => {
     if (val !== undefined) {
+      // 如果存在未保存草稿或 409 冲突待处理，不自动覆盖用户正在编辑的内容
+      if (conflictMessage.value) return
       rawYaml.value = val
-      parseYamlToState(val)
+      visualDirty.value = false
+      dirtySections.value.clear()
+      const ok = parseYamlToState(val)
+      if (!ok) {
+        // 配置文件写坏时自动切到 YAML 源码页方便直接修复，绝不让可视化表单把空对象覆盖回去
+        activeTab.value = 'yaml'
+      }
     }
   },
   { immediate: true }
 )
 
 function switchTab(tab: EditorTab) {
+  if (tab === activeTab.value) return
   if (tab === 'yaml') {
-    syncStateToYaml()
+    if (!yamlParseError.value && visualDirty.value) {
+      syncStateToYaml()
+    }
   } else if (activeTab.value === 'yaml') {
     const ok = parseYamlToState(rawYaml.value)
     if (!ok) {
       toast.error('当前 YAML 语法有误，无法切换至可视化视图: ' + yamlParseError.value)
       return
     }
+    visualDirty.value = false
+    dirtySections.value.clear()
   }
   activeTab.value = tab
 }
 
+function markVisualDirty(section: string) {
+  visualDirty.value = true
+  dirtySections.value.add(section)
+}
+
 function handleAddProfile() {
-  const currentProfiles = parsedConfig.value.model_defaults?.profiles || []
+  const currentProfiles = Array.isArray(parsedConfig.value.model_defaults?.profiles)
+    ? parsedConfig.value.model_defaults!.profiles!
+    : []
   const newProfile: ModelProfileItem = {
     name: `profile_${currentProfiles.length + 1}`,
     match: {
@@ -162,6 +225,7 @@ function handleAddProfile() {
     ...parsedConfig.value,
     model_defaults: nextModelDefaults,
   }
+  markVisualDirty('model_defaults')
 }
 
 function updateProfile(index: number, updated: ModelProfileItem) {
@@ -175,6 +239,7 @@ function updateProfile(index: number, updated: ModelProfileItem) {
     ...parsedConfig.value,
     model_defaults: nextModelDefaults,
   }
+  markVisualDirty('model_defaults')
 }
 
 function deleteProfile(index: number) {
@@ -188,17 +253,41 @@ function deleteProfile(index: number) {
     ...parsedConfig.value,
     model_defaults: nextModelDefaults,
   }
+  markVisualDirty('model_defaults')
 }
 
-function updateModelsOverride(models: ModelOverrideMap) {
+function updateModelsOverride(updatedSubset: ModelOverrideMap) {
+  // 若当前开启了筛选关键词，只更新/增删可见子集中的键，完整保留被筛选隐藏的其他模型规则！
+  const existingAll =
+    parsedConfig.value.model_defaults?.models &&
+    typeof parsedConfig.value.model_defaults.models === 'object' &&
+    !Array.isArray(parsedConfig.value.model_defaults.models)
+      ? parsedConfig.value.model_defaults.models
+      : {}
+  let mergedModels: ModelOverrideMap
+  if (filterKeyword.value.trim()) {
+    const visibleBefore = new Set(Object.keys(filteredModels.value))
+    mergedModels = {}
+    for (const [k, v] of Object.entries(existingAll)) {
+      if (!visibleBefore.has(k)) {
+        mergedModels[k] = v
+      }
+    }
+    for (const [k, v] of Object.entries(updatedSubset || {})) {
+      mergedModels[k] = v
+    }
+  } else {
+    mergedModels = updatedSubset
+  }
   const nextModelDefaults = {
     ...(parsedConfig.value.model_defaults || {}),
-    models,
+    models: mergedModels,
   }
   parsedConfig.value = {
     ...parsedConfig.value,
     model_defaults: nextModelDefaults,
   }
+  markVisualDirty('model_defaults')
 }
 
 function updateGlobalDropUnsupported(val: boolean) {
@@ -210,12 +299,14 @@ function updateGlobalDropUnsupported(val: boolean) {
     ...parsedConfig.value,
     model_defaults: nextModelDefaults,
   }
+  markVisualDirty('model_defaults')
 }
 function updateTierQuotas(val: TierQuotasConfig) {
   parsedConfig.value = {
     ...parsedConfig.value,
     tier_quotas: val,
   }
+  markVisualDirty('tier_quotas')
 }
 
 function updatePaidModelRules(val: PaidModelRulesConfig) {
@@ -223,6 +314,7 @@ function updatePaidModelRules(val: PaidModelRulesConfig) {
     ...parsedConfig.value,
     paid_model_rules: val,
   }
+  markVisualDirty('paid_model_rules')
 }
 
 function updateRotator(val: RotatorConfig) {
@@ -230,6 +322,7 @@ function updateRotator(val: RotatorConfig) {
     ...parsedConfig.value,
     rotator: val,
   }
+  markVisualDirty('rotator')
 }
 
 const availableQuotaTiers = computed(() => {
@@ -238,6 +331,11 @@ const availableQuotaTiers = computed(() => {
 })
 
 async function handleResetDefaults() {
+  if (yamlParseError.value) {
+    toast.error('当前 config.yaml 存在语法错误，请先在「YAML 源码」中修复后再恢复默认')
+    activeTab.value = 'yaml'
+    return
+  }
   const sectionLabelMap: Record<EditorTab, string> = {
     quotas: '订阅每日额度 (tier_quotas)',
     paid: '付费准入规则 (paid_model_rules)',
@@ -255,17 +353,33 @@ async function handleResetDefaults() {
     const nextDoc: ParsedConfigYaml = { ...parsedConfig.value }
     if (activeTab.value === 'quotas' && defaults.tier_quotas) {
       nextDoc.tier_quotas = defaults.tier_quotas
+      markVisualDirty('tier_quotas')
     } else if (activeTab.value === 'paid' && defaults.paid_model_rules) {
       nextDoc.paid_model_rules = defaults.paid_model_rules
+      markVisualDirty('paid_model_rules')
     } else if (activeTab.value === 'rotator' && defaults.rotator) {
       nextDoc.rotator = defaults.rotator
+      markVisualDirty('rotator')
     } else if (activeTab.value === 'models' && defaults.model_defaults) {
       nextDoc.model_defaults = defaults.model_defaults
+      markVisualDirty('model_defaults')
     } else {
-      if (defaults.tier_quotas) nextDoc.tier_quotas = defaults.tier_quotas
-      if (defaults.paid_model_rules) nextDoc.paid_model_rules = defaults.paid_model_rules
-      if (defaults.rotator) nextDoc.rotator = defaults.rotator
-      if (defaults.model_defaults) nextDoc.model_defaults = defaults.model_defaults
+      if (defaults.tier_quotas) {
+        nextDoc.tier_quotas = defaults.tier_quotas
+        markVisualDirty('tier_quotas')
+      }
+      if (defaults.paid_model_rules) {
+        nextDoc.paid_model_rules = defaults.paid_model_rules
+        markVisualDirty('paid_model_rules')
+      }
+      if (defaults.rotator) {
+        nextDoc.rotator = defaults.rotator
+        markVisualDirty('rotator')
+      }
+      if (defaults.model_defaults) {
+        nextDoc.model_defaults = defaults.model_defaults
+        markVisualDirty('model_defaults')
+      }
     }
     parsedConfig.value = nextDoc
     syncStateToYaml()
@@ -278,7 +392,12 @@ async function handleResetDefaults() {
   }
 }
 
-async function handleSave() {
+async function handleSave(forceOverwrite = false) {
+  if (activeTab.value !== 'yaml' && yamlParseError.value) {
+    toast.error('当前 config.yaml 存在语法错误，已阻止保存以防清空文件，请先在「YAML 源码」修复语法。')
+    activeTab.value = 'yaml'
+    return
+  }
   saving.value = true
   let contentToSave = rawYaml.value
   if (activeTab.value !== 'yaml') {
@@ -293,20 +412,35 @@ async function handleSave() {
   }
 
   try {
-    await systemApi.updateConfigYaml(contentToSave, props.initialHash)
+    await systemApi.updateConfigYaml(contentToSave, forceOverwrite ? undefined : props.initialHash)
+    conflictMessage.value = null
+    visualDirty.value = false
+    dirtySections.value.clear()
     toast.success('配置已成功保存并完成热重载！')
     emit('saved')
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : '保存配置失败'
-    if (msg.includes('已被其他操作更新') || msg.includes('409')) {
-      toast.error(msg)
-      emit('reload')
+    const isConflict =
+      (err instanceof ApiError && err.status === 409) ||
+      msg.includes('已被其他操作更新') ||
+      msg.includes('409')
+    if (isConflict) {
+      // 保留用户的未保存草稿，不自动 reload 覆盖！让用户自主选择覆盖保存或放弃草稿并刷新
+      conflictMessage.value = msg
+      toast.error('保存冲突：配置已被其他操作更新，您的修改已保留在编辑器中，请选择处理方式')
     } else {
       toast.error(msg)
     }
   } finally {
     saving.value = false
   }
+}
+
+function handleDiscardAndReload() {
+  conflictMessage.value = null
+  visualDirty.value = false
+  dirtySections.value.clear()
+  emit('reload')
 }
 function handleYamlKeydown(e: KeyboardEvent) {
   if (e.key === 'Tab') {
@@ -451,7 +585,8 @@ onBeforeRouteLeave((_to, _from, next) => {
           variant="primary"
           size="sm"
           :loading="saving"
-          @click="handleSave"
+          :disabled="Boolean(yamlParseError && activeTab !== 'yaml')"
+          @click="handleSave(false)"
         >
           <Save class="w-3.5 h-3.5" />
           <span>保存并热重载</span>
@@ -471,6 +606,41 @@ onBeforeRouteLeave((_to, _from, next) => {
         :placeholder="activeTab === 'quotas' ? '筛选额度规则或模型覆盖（如：hydrogen、argon、flash）...' : '在下方快速筛选规则组或模型名称（如：image、gemini、gemma）...'"
         class="w-full pl-10 pr-4 py-2 bg-gray-50 border border-gray-200 rounded-xl text-xs outline-none focus:bg-white focus:border-brand-500 focus:ring-2 focus:ring-brand-500/20 font-mono transition-all"
       >
+    </div>
+
+    <!-- 409 Conflict Banner (preserves unsaved draft!) -->
+    <div
+      v-if="conflictMessage"
+      class="p-3.5 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-900 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+    >
+      <div class="flex items-start gap-2.5">
+        <AlertCircle class="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+        <div>
+          <div class="font-semibold">
+            配置版本冲突（您的未保存修改已安全保留）
+          </div>
+          <div class="mt-0.5 text-[11px]">
+            {{ conflictMessage }}
+          </div>
+        </div>
+      </div>
+      <div class="flex items-center gap-2 shrink-0">
+        <Button
+          variant="outline"
+          size="sm"
+          @click="handleDiscardAndReload"
+        >
+          放弃修改并拉取最新
+        </Button>
+        <Button
+          variant="primary"
+          size="sm"
+          :loading="saving"
+          @click="handleSave(true)"
+        >
+          强制用当前草稿覆盖保存
+        </Button>
+      </div>
     </div>
 
     <!-- Error Banner if YAML is invalid -->

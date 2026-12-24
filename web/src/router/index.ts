@@ -74,6 +74,11 @@ router.beforeEach(async (to, _from, next) => {
 
   const isPublic = to.meta.public === true
 
+  // 断网或服务重启中：不强踢到登录页，也不从登录页误跳回首页
+  if (authStore.networkUnavailable && !authStore.initialized) {
+    return next()
+  }
+
   if (!authStore.adminAccessAllowed) {
     if (!isPublic) {
       return next({ name: 'login', query: { redirect: to.fullPath } })

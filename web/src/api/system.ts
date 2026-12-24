@@ -20,6 +20,7 @@ import type {
   HealthCheckResponse,
   SystemUpdateCheckResponse,
   SystemUpdateApplyResponse,
+  ServerListenConfig,
 } from '@/types'
 import type { SystemConfigDefaults } from '@/components/config/types.ts'
 
@@ -238,6 +239,35 @@ export const systemApi = {
   }): Promise<AdminAccessSnapshot> {
     return request<AdminAccessSnapshot>('/admin/access/pending/decide', {
       method: 'POST',
+      body: JSON.stringify(payload),
+    })
+  },
+
+  updateAdminPassword(payload: {
+    new_password: string
+    current_password?: string
+  }): Promise<{
+    ok: boolean
+    password_status: NonNullable<AdminAccessSnapshot['password_status']>
+    snapshot: AdminAccessSnapshot
+  }> {
+    return request('/admin/access/password', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    })
+  },
+
+  getServerListenConfig(): Promise<ServerListenConfig> {
+    return request<ServerListenConfig>('/config/server')
+  },
+
+  updateServerListenConfig(payload: {
+    host?: string
+    port?: number
+    restart?: boolean
+  }): Promise<ServerListenConfig> {
+    return request<ServerListenConfig>('/config/server', {
+      method: 'PUT',
       body: JSON.stringify(payload),
     })
   },

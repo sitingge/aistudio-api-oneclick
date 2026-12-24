@@ -33,6 +33,7 @@ const emit = defineEmits<{
 const toast = useToastStore()
 
 const loading = ref(false)
+const loaded = ref(false)
 const refreshingModels = ref(false)
 const saving = ref(false)
 const modelSearch = ref('')
@@ -140,17 +141,22 @@ async function loadData(refreshModels = false, showToast = false) {
   }
   try {
     const res = await poolApi.experimentalRouting(refreshModels)
-    routing.value = {
-      enabled: Boolean(res.routing.enabled),
-      prefer_free_for_unassigned: Boolean(res.routing.prefer_free_for_unassigned),
-      same_tier_failover: Boolean(res.routing.same_tier_failover),
-      independent_model_quotas: Boolean(res.routing.independent_model_quotas),
-      account_models: { ...(res.routing.account_models || {}) },
+    // 若用户已在弹窗内打开过并点击「拉取最新模型」，只刷新模型列表与账号列表，
+    // 绝不覆写 routing.value 以免冲掉尚未保存的开关和专号勾选！
+    if (!refreshModels || !loaded.value) {
+      routing.value = {
+        enabled: Boolean(res.routing.enabled),
+        prefer_free_for_unassigned: Boolean(res.routing.prefer_free_for_unassigned),
+        same_tier_failover: Boolean(res.routing.same_tier_failover),
+        independent_model_quotas: Boolean(res.routing.independent_model_quotas),
+        account_models: { ...(res.routing.account_models || {}) },
+      }
+      loaded.value = true
+      emit('updated', routing.value)
     }
     accounts.value = res.accounts || []
     hiddenDisabledCount.value = Number(res.hidden_disabled_count || 0)
     availableModels.value = res.available_models || []
-    emit('updated', routing.value)
     if (showToast) {
       toast.success(`已拉取 ${availableModels.value.length} 个模型本名（不含变体）`)
     }
@@ -163,6 +169,10 @@ async function loadData(refreshModels = false, showToast = false) {
 }
 
 async function saveConfig() {
+  if (!loaded.value) {
+    toast.error('实验性切号配置尚未加载成功，已阻止保存以防默认值覆盖原设置，请重新打开或重试加载')
+    return
+  }
   saving.value = true
   try {
     const res = await poolApi.updateExperimentalRouting({
@@ -197,6 +207,7 @@ watch(
   () => props.modelValue,
   (open) => {
     if (open) {
+      loaded.value = false
       void loadData(false, false)
     }
   },
@@ -562,9 +573,9 @@ watch(
       <Button variant="outline" size="sm" @click="emit('update:modelValue', false)">
         取消
       </Button>
-      <Button variant="primary" size="sm" :loading="saving" @click="saveConfig">
+      <Button variant="primary" size="sm" :loading="saving" :disabled="!loaded || loading" @click="saveConfig">
         <Save class="w-3.5 h-3.5" />
-        <span>保存切号配置</span>
+        <span>{{ loaded ? '保存切号配置' : '配置未加载' }}</span>
       </Button>
     </template>
   </Modal>

@@ -128,41 +128,157 @@ def normalize_client_ip(raw: str | None) -> str | None:
         return text[:64]
 
 
+_DOCKER_PRIVATE_NETS = None
+
+
+def _is_docker_bridge_ip(addr: Any) -> bool:
+    """仅在 Docker 容器内运行（/.dockerenv 存在）时，才把容器网桥私网（RFC1918）视作可信反代。"""
+    global _DOCKER_PRIVATE_NETS
+    if not os.path.exists("/.dockerenv"):
+        return False
+    import ipaddress
+
+    if _DOCKER_PRIVATE_NETS is None:
+        _DOCKER_PRIVATE_NETS = (
+            ipaddress.ip_network("10.0.0.0/8"),
+            ipaddress.ip_network("172.16.0.0/12"),
+            ipaddress.ip_network("192.168.0.0/16"),
+            ipaddress.ip_network("fc00::/7"),
+        )
+    return any(addr.version == net.version and addr in net for net in _DOCKER_PRIVATE_NETS)
+
+
+def _is_trusted_proxy_ip(peer_ip: str | None) -> bool:
+    """判断直连 TCP 对端是否属于可信反向代理/本机隧道（防止公网/内网直连伪造 X-Forwarded-For / CF-Connecting-IP）。"""
+    if not peer_ip:
+        return False
+    if peer_ip == "testclient":
+        return True
+    import ipaddress
+
+    try:
+        addr = ipaddress.ip_address(peer_ip)
+    except ValueError:
+        return False
+    # 默认仅信任本机回环（本地 Nginx/Caddy/cloudflared/frpc）及容器内 Docker 网桥
+    if addr.is_loopback or _is_docker_bridge_ip(addr):
+        return True
+    extra = os.getenv("AISTUDIO_TRUSTED_PROXIES", "").strip()
+    if extra:
+        for item in extra.split(","):
+            tok = item.strip()
+            if not tok:
+                continue
+            try:
+                if "/" in tok:
+                    net = ipaddress.ip_network(tok, strict=False)
+                    if addr.version == net.version and addr in net:
+                        return True
+                elif addr == ipaddress.ip_address(tok):
+                    return True
+            except ValueError:
+                continue
+    return False
+
+
+def _is_loopback_ip(ip_str: str | None) -> bool:
+    if not ip_str:
+        return False
+    if ip_str == "127.0.0.1":
+        return True
+    import ipaddress
+
+    try:
+        return ipaddress.ip_address(ip_str).is_loopback
+    except ValueError:
+        return False
+
+
 def extract_client_ip(request: Any) -> str | None:
-    """从 FastAPI/Starlette Request 中提取客户端真实 IP（优先隧道/反代头，本地统一为 127.0.0.1）。"""
+    """安全提取客户端真实 IP：仅当直连 TCP 对端属于可信代理/隧道时才解析转发头，杜绝公网直连伪造 127.0.0.1。"""
     if request is None:
         return None
+    client = getattr(request, "client", None)
+    raw_peer = getattr(client, "host", None) if client is not None else None
+    peer_ip = normalize_client_ip(str(raw_peer)) if raw_peer else None
+
+    # 非可信代理直连（例如公网扫描器直连 VPS 端口）：严禁采信客户端自带的任何转发头！
+    if not _is_trusted_proxy_ip(peer_ip):
+        return peer_ip
+
     headers = getattr(request, "headers", None)
-    if headers is not None:
+    if headers is None:
+        return peer_ip
+
+    # 1) Cloudflare 专用头：仅在存在 CF-Ray（真实 Cloudflare 边缘必然注入）或显式开启 AISTUDIO_TRUST_CF_HEADERS=1
+    #    或测试客户端环境下采信，防止经由普通 Nginx/Caddy 反代时被攻击者伪造 CF-Connecting-IP: 127.0.0.1！
+    trust_cf = (
+        bool((headers.get("cf-ray") or "").strip())
+        or os.getenv("AISTUDIO_TRUST_CF_HEADERS", "").strip().lower() in ("1", "true", "yes")
+        or peer_ip == "testclient"
+    )
+    if trust_cf:
         for hdr in ("cf-connecting-ip", "true-client-ip"):
             val = (headers.get(hdr) or "").strip()
             if val:
                 norm = normalize_client_ip(val)
-                if norm:
+                if norm and not (
+                    _is_loopback_ip(norm)
+                    and (headers.get("x-forwarded-for") or headers.get("x-real-ip"))
+                ):
                     return norm
-        xff = (headers.get("x-forwarded-for") or "").strip()
-        if xff:
-            for part in xff.split(","):
-                norm = normalize_client_ip(part)
-                if norm and norm.lower() != "unknown":
-                    return norm
-        xri = (headers.get("x-real-ip") or "").strip()
-        if xri:
-            norm = normalize_client_ip(xri)
-            if norm:
-                return norm
-        fwd = (headers.get("forwarded") or "").strip()
-        if fwd:
-            for item in fwd.split(","):
-                for kv in item.split(";"):
-                    k, sep, v = kv.strip().partition("=")
-                    if sep and k.strip().lower() == "for":
-                        norm = normalize_client_ip(v)
-                        if norm and norm.lower() != "unknown":
-                            return norm
-    client = getattr(request, "client", None)
-    host = getattr(client, "host", None) if client is not None else None
-    return normalize_client_ip(str(host)) if host else None
+
+    # 2) X-Forwarded-For：从右向左跳过可信代理跳数，取最右侧首个不可信 IP，防止客户端前置伪造 127.0.0.1
+    xff = (headers.get("x-forwarded-for") or "").strip()
+    if xff:
+        hops = [
+            norm
+            for part in xff.split(",")
+            if (norm := normalize_client_ip(part)) and norm.lower() != "unknown"
+        ]
+        if hops:
+            for hop in reversed(hops):
+                if not _is_trusted_proxy_ip(hop):
+                    return hop
+            return hops[0]
+
+    # 3) X-Real-IP
+    xri = (headers.get("x-real-ip") or "").strip()
+    if xri:
+        norm = normalize_client_ip(xri)
+        if norm and norm.lower() != "unknown":
+            return norm
+
+    # 4) 标准 RFC 7239 Forwarded
+    fwd = (headers.get("forwarded") or "").strip()
+    if fwd:
+        fwd_hops: list[str] = []
+        for item in fwd.split(","):
+            for kv in item.split(";"):
+                k, sep, v = kv.strip().partition("=")
+                if sep and k.strip().lower() == "for":
+                    norm = normalize_client_ip(v)
+                    if norm and norm.lower() != "unknown":
+                        fwd_hops.append(norm)
+        if fwd_hops:
+            for hop in reversed(fwd_hops):
+                if not _is_trusted_proxy_ip(hop):
+                    return hop
+            return fwd_hops[0]
+
+    return peer_ip
+
+
+def _safe_utf8_str(value: Any) -> str | None:
+    """清理孤立 UTF-16 代理项（例如半个 emoji），避免 JSONResponse 序列化永久 500。"""
+    if value is None:
+        return None
+    text = str(value)
+    try:
+        text.encode("utf-8")
+        return text
+    except UnicodeEncodeError:
+        return text.encode("utf-8", errors="replace").decode("utf-8")
 
 
 def set_request_context(
@@ -181,18 +297,18 @@ def set_request_context(
     if received_at is not None:
         base["received_at"] = float(received_at)
     if path is not None:
-        base["path"] = str(path)
+        base["path"] = _safe_utf8_str(path)
     if method is not None:
-        base["method"] = str(method)
+        base["method"] = _safe_utf8_str(method)
     if client_ip is not None:
-        base["client_ip"] = str(client_ip)
+        base["client_ip"] = _safe_utf8_str(client_ip)
     if api_key_label is not None:
-        base["api_key_label"] = str(api_key_label)
+        base["api_key_label"] = _safe_utf8_str(api_key_label)
     if requested_model is not None:
-        base["requested_model"] = str(requested_model)
+        base["requested_model"] = _safe_utf8_str(requested_model)
     if protocol is not None:
-        base["protocol"] = str(protocol)
-        _protocol.set(str(protocol) or "gemini")
+        base["protocol"] = _safe_utf8_str(protocol)
+        _protocol.set(_safe_utf8_str(protocol) or "gemini")
     return _request_meta.set(base)
 
 
@@ -222,8 +338,8 @@ def _append_event_locked(
             "ts": event_ts,
             "time": _fmt_hms_ms(event_ts),
             "offset_ms": offset_ms,
-            "stage": stage,
-            "detail": (detail or "")[:240],
+            "stage": _safe_utf8_str(stage) or "",
+            "detail": (_safe_utf8_str(detail) or "")[:240],
         }
     )
 
@@ -273,21 +389,21 @@ def begin(
         "time": _fmt_hms(eff_received),
         "received_time": _fmt_hms_ms(eff_received),
         "received_full_time": _fmt_full_ms(eff_received),
-        "protocol": eff_protocol,
-        "method": eff_method,
-        "path": eff_path,
-        "client_ip": eff_ip,
-        "api_key_label": eff_key,
-        "requested_model": eff_req_model,
-        "model": model,
-        "mode": eff_mode,
-        "thinking": thinking,
+        "protocol": _safe_utf8_str(eff_protocol),
+        "method": _safe_utf8_str(eff_method),
+        "path": _safe_utf8_str(eff_path),
+        "client_ip": _safe_utf8_str(eff_ip),
+        "api_key_label": _safe_utf8_str(eff_key),
+        "requested_model": _safe_utf8_str(eff_req_model),
+        "model": _safe_utf8_str(model),
+        "mode": _safe_utf8_str(eff_mode),
+        "thinking": _safe_utf8_str(thinking),
         "stream": bool(stream),
         "message_count": int(message_count) if message_count is not None else None,
         "attempts": 1,
-        "account_id": account_id,
-        "account_email": account_email,
-        "auth_user": auth_user,
+        "account_id": _safe_utf8_str(account_id),
+        "account_email": _safe_utf8_str(account_email),
+        "auth_user": _safe_utf8_str(auth_user),
         "status": "active",
         "http_status": None,
         "finish_reason": None,
@@ -608,17 +724,17 @@ def finish(
                 entry["tokens_per_sec"] = round(out_tokens / (denom_ms / 1000.0), 1)
 
         if error:
-            entry["error"] = str(error)[:500]
+            entry["error"] = (_safe_utf8_str(error) or "")[:500]
         if model:
-            entry["model"] = model
+            entry["model"] = _safe_utf8_str(model)
         if thinking is not None:
-            entry["thinking"] = thinking
+            entry["thinking"] = _safe_utf8_str(thinking)
         if account_id:
-            entry["account_id"] = account_id
+            entry["account_id"] = _safe_utf8_str(account_id)
         if account_email:
-            entry["account_email"] = account_email
+            entry["account_email"] = _safe_utf8_str(account_email)
         if auth_user is not None:
-            entry["auth_user"] = auth_user
+            entry["auth_user"] = _safe_utf8_str(auth_user)
 
         if status == "ok":
             fin_parts = [f"HTTP {entry['http_status'] or 200}"]
@@ -693,8 +809,17 @@ def snapshot(limit: int = 100) -> dict[str, Any]:
         raw_items = list(_entries)[::-1][: max(1, min(500, limit))]
         items: list[dict[str, Any]] = []
         for e in raw_items:
-            copied = dict(e)
-            copied["events"] = [dict(ev) for ev in (e.get("events") or ())]
+            copied = {
+                k: (_safe_utf8_str(v) if isinstance(v, str) else v)
+                for k, v in e.items()
+            }
+            copied["events"] = [
+                {
+                    ek: (_safe_utf8_str(ev_v) if isinstance(ev_v, str) else ev_v)
+                    for ek, ev_v in ev.items()
+                }
+                for ev in (e.get("events") or ())
+            ]
             if copied.get("status") == "active":
                 base_ts = float(copied.get("received_at") or copied.get("ts") or now)
                 copied["elapsed_ms"] = round(max(0.0, (now - base_ts) * 1000.0), 1)

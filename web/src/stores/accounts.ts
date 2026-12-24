@@ -196,15 +196,17 @@ export const useAccountsStore = defineStore('accounts', () => {
     }
   }
 
-  async function updateAccountName(id: string, name: string) {
+  async function updateAccountName(id: string, name: string): Promise<boolean> {
     const toast = useToastStore()
     try {
       await accountsApi.update(id, name)
       toast.success('账号名称已更新')
       await fetchAll()
+      return true
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : '更新失败'
       toast.error(msg)
+      return false
     }
   }
 

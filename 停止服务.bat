@@ -1,39 +1,17 @@
 @echo off
-chcp 936 >nul
-setlocal enabledelayedexpansion
+chcp 65001 >nul
+setlocal
 cd /d "%~dp0"
-title Í£Ö¹ aistudio-api ·şÎñ
+title åœæ­¢ aistudio-api æœåŠ¡
 
 echo ==================================================================
-echo   Í£Ö¹ aistudio-api ºÅ³ØÍø¹Ø
+echo   åœæ­¢ aistudio-api å·æ± ç½‘å…³ä¸åå°è¿›ç¨‹
 echo ==================================================================
 echo.
 
-rem 1) Í£µô¼àÌı 8080 µÄ·şÎñ½ø³Ì
-set "FOUND="
-for /f "tokens=5" %%P in ('netstat -ano ^| findstr /r /c:"TCP.*:8080 .*LISTENING"') do (
-    set "FOUND=1"
-    echo [Í£Ö¹] ·şÎñ½ø³Ì pid=%%P
-    taskkill /PID %%P /T /F >nul 2>&1
-)
-
-if not defined FOUND (
-    echo [ÌáÊ¾] Ã»·¢ÏÖ¼àÌı 8080 µÄ·şÎñ½ø³Ì£¬¿ÉÄÜÒÑ¾­Í£ÁË¡£
-)
-
-rem 2) Çåµô"ÆÁÄ»Íâ´°¿Ú"µÄ¾²Ä¬Ë¢ĞÂä¯ÀÀÆ÷£¨Ö»É±´ø±¾Íø¹Ø profile ±ê¼ÇµÄ£¬²»¶¯Äã×Ô¼ºµÄä¯ÀÀÆ÷£©
-set "KILLED=0"
-for /f "tokens=2 delims=," %%P in ('wmic process where "name='msedge.exe'" get ProcessId^,CommandLine /format:csv ^| findstr /i "browser_profiles"') do (
-    taskkill /PID %%P /T /F >nul 2>&1
-    set /a KILLED+=1
-)
-if "%KILLED%"=="0" (
-    echo [ÌáÊ¾] Ã»ÓĞ²ĞÁôµÄ¾²Ä¬Ë¢ĞÂä¯ÀÀÆ÷½ø³Ì¡£
-) else (
-    echo [ÇåÀí] ÒÑ½áÊø %KILLED% ¸ö¾²Ä¬Ë¢ĞÂä¯ÀÀÆ÷½ø³Ì¡£
-)
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$root = [System.IO.Path]::GetFullPath('%~dp0').TrimEnd('\'); $port = 0; if ($env:AISTUDIO_PORT -match '^\d+$') { $port = [int]$env:AISTUDIO_PORT }; if ($port -le 0 -and (Test-Path (Join-Path $root '.env'))) { foreach ($ln in (Get-Content (Join-Path $root '.env') -ErrorAction SilentlyContinue)) { if ($ln -match '^\s*AISTUDIO_PORT\s*=\s*(\d+)') { $port = [int]$Matches[1]; break } } }; $cfgYaml = if ($env:AISTUDIO_CONFIG_FILE) { $env:AISTUDIO_CONFIG_FILE } else { Join-Path $root 'config.yaml' }; if ($port -le 0 -and (Test-Path $cfgYaml)) { $inSrv = $false; foreach ($ln in (Get-Content $cfgYaml -Encoding UTF8 -ErrorAction SilentlyContinue)) { if ($ln -match '^\s*server\s*:\s*(#.*)?$') { $inSrv = $true; continue }; if ($inSrv) { if ($ln -match '^\S') { $inSrv = $false; continue }; if ($ln -match '^\s+port\s*:\s*(\d+)') { $port = [int]$Matches[1]; break } } } }; if ($port -le 0) { $port = 8080 }; $stoppedPort = 0; $pids = @(); try { $conns = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue; if ($conns) { $pids = $conns | Select-Object -ExpandProperty OwningProcess -Unique } } catch {}; if (-not $pids) { $netOut = netstat -ano | Select-String -Pattern (\":$port\s+.*LISTENING\s+(\d+)\"); foreach ($m in $netOut) { if ($m.Matches.Count -gt 0) { $pids += [int]$m.Matches[0].Groups[1].Value } }; $pids = $pids | Select-Object -Unique }; foreach ($procId in $pids) { if ($procId -gt 4) { Write-Host \"[åœæ­¢] ç›‘å¬ç«¯å£ $port çš„æœåŠ¡è¿›ç¨‹ PID=$procId\" -ForegroundColor Yellow; cmd /c \"taskkill /PID $procId /T /F >nul 2>&1\"; $stoppedPort++ } }; if ($stoppedPort -eq 0) { Write-Host \"[æç¤º] æœªå‘ç°ç›‘å¬ç«¯å£ $port çš„æœåŠ¡è¿›ç¨‹ï¼Œå¯èƒ½å·²åœæ­¢ã€‚\" -ForegroundColor Gray }; $signerKilled = 0; $procs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue; foreach ($p in $procs) { $exe = [string]$p.ExecutablePath; $cmd = [string]$p.CommandLine; if (($p.Name -ieq 'waa-signer.exe') -and ($exe.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase) -or $cmd.IndexOf($root, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)) { cmd /c \"taskkill /PID $($p.ProcessId) /T /F >nul 2>&1\"; $signerKilled++ } }; if ($signerKilled -gt 0) { Write-Host \"[æ¸…ç†] å·²ç»“æŸ $signerKilled ä¸ªæ®‹ç•™ waa-signer.exe è¿›ç¨‹ã€‚\" -ForegroundColor Yellow }; $brKilled = 0; foreach ($p in $procs) { if ($p.Name -in @('msedge.exe','chrome.exe','firefox.exe')) { $cmd = [string]$p.CommandLine; if ($cmd -and ($cmd.IndexOf('browser_profiles', [System.StringComparison]::OrdinalIgnoreCase) -ge 0)) { cmd /c \"taskkill /PID $($p.ProcessId) /T /F >nul 2>&1\"; $brKilled++ } } }; if ($brKilled -eq 0) { Write-Host '[æç¤º] æ²¡æœ‰æ®‹ç•™çš„é™é»˜åˆ·æ–°æµè§ˆå™¨è¿›ç¨‹ã€‚' -ForegroundColor Gray } else { Write-Host \"[æ¸…ç†] å·²ç»“æŸ $brKilled ä¸ªé™é»˜åˆ·æ–°æµè§ˆå™¨è¿›ç¨‹ã€‚\" -ForegroundColor Yellow }"
 
 echo.
-echo ÒÑÍ£Ö¹¡£ÈôÄãÖ®Ç°ÊÇÓÃ start.bat µÄ´°¿ÚÆô¶¯µÄ£¬ÄÇ¸ö´°¿ÚÒ²¿ÉÒÔÖ±½Ó¹Øµô¡£
+echo å·²åœæ­¢ã€‚è‹¥ä½ ä¹‹å‰æ˜¯ç”¨ start.bat çš„çª—å£å¯åŠ¨çš„ï¼Œé‚£ä¸ªçª—å£ä¹Ÿå¯ä»¥ç›´æ¥å…³æ‰ã€‚
 echo.
 pause

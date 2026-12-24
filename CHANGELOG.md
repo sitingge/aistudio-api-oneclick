@@ -9,6 +9,7 @@
 
 | 日期 | 版本标签 / 提交 | 适用通道 | 重点更新与修复摘要 |
 |---|---|---|---|
+| **2026-12-24** | `v2026.12.24.3` | 稳定版 / 测试版 | **38 项全仓 Bug 修复 + Web 后台登录密码 + VPS 网络防扫端口安全加固 + 自定义监听端口与地址**（未设后台密码/API Key 时自动拦截公网远程免密访问；杜绝伪造 `CF-Connecting-IP`/`X-Forwarded-For` 绕过 IP 白名单；禁用公开 `/docs` 与 `/openapi.json`；加固 CSRF/扩展 CORS/密码爆破 429 锁定/`dump_dir` 越权写入与明文脱敏/浏览器启动注入/`import-bundle` 本地文件读取边界；支持在网页端、命令行、`config.yaml` 与 Docker 自由修改监听端口与地址；新增网页端 PBKDF2-SHA256 后台登录密码；修复 38 项配置防清空、密钥限额、协议图片/附件、账号续期、日志统计、前端防丢改动与 Windows 批处理脚本问题） |
 | **2026-12-24** | `v2026.12.24.2` | 稳定版 / 测试版 | **后台登录与 API Key 管理 IP 黑白名单 + 审批放行队列**（支持关闭 / 仅白名单放行 / 仅拦截黑名单三种模式与精确 IP/CIDR 网段匹配，黑名单优先于白名单；仅限制登录后台与密钥管理，不影响已有 Key 的 `/v1`、`/v1beta` 正常调用；默认本机 `127.0.0.1` 防锁死且禁止远程自锁；白名单模式下陌生 IP 自动进入待审批队列，可在登录页提交申请备注，管理员在设置页一键「同意 / 拉黑 / 忽略」并即时生效） |
 | **2026-12-24** | `v2026.12.24.1` | 稳定版 / 测试版 | **API Key 新增创建者 IP 溯源展示**（单个与批量创建密钥自动记录并持久化 `created_by_ip`，支持 `CF-Connecting-IP` / `True-Client-IP` / `X-Forwarded-For` / `X-Real-IP` / `Forwarded` 隧道与反代头识别，本机 `::1`/`::ffff:127.0.0.1`/`localhost` 统一归一化为 `127.0.0.1`，编辑续期自动保留，前端密钥列表直观展示「本机 / 局域网 / 外网·隧道」来源标签与 IP） |
 | **2026-12-23** | `v2026.12.23.9` | 稳定版 / 测试版 | **断连缓存回放（Cache Replay）12 项全链路重构与实机修复**（指纹纳入思考强度/画幅/抗截断防 `-low`/`-high` 撞键；命中回放免重复扣单 Key 限额但仍严查过期/禁用/白名单；真 16 MiB 滑动内存止损与非流式体积上限；先同步占位防并发双发；绕开 Starlette `BaseHTTPMiddleware` 吞断连缺陷实现非流式真实断连检测与 499 静默收尾；补齐 `/v1/responses` 与 `/v1/completions` 全模式接入；取消流与空回答不入缓存；关开关收尾自清；去除正常在线流误报日志；打通实时调用记录 `cache_replay_hit` 与前端「回放命中」徽章） |
@@ -38,6 +39,20 @@
 ---
 
 ## 详细更新与修复记录
+
+### 2026-12-24 · `v2026.12.24.3`（稳定版 / 测试版）
+- **VPS / 公网防扫端口全链路安全加固**（`dependencies.py`、`activity_log.py`、`app.py`、`admin_access.py`、`logger.py`、`extension_bridge.py`、`routes_system.py`、`routes_accounts.py`、`routes_gemini.py`、`docker-compose.yml`）：
+  - **默认锁闭（Fail-Closed）**：未设后台登录密码时，自动拦截所有非本机 IP 进入管理后台（HTTP 403）；未设任何 API Key 且未设密码时，自动拦截非本机 IP 调用 `/v1/*` 与 `/v1beta/*`（HTTP 401）；本机 `127.0.0.1` 仍保持免配置直进体验；Docker 默认仅绑定 `127.0.0.1`。
+  - **杜绝 IP 伪造绕过白名单**：Uvicorn `forwarded_allow_ips` 收紧为仅信任 `127.0.0.1,::1`（可通过 `AISTUDIO_TRUSTED_PROXIES` 扩展）；直连公网/内网 TCP 请求完全忽略客户端伪造的 `CF-Connecting-IP`/`X-Forwarded-For`/`X-Real-IP`/`Forwarded`；可信反代下 `CF-Connecting-IP` 仅在带 `CF-Ray` 时采信，`X-Forwarded-For` 从右向左解析，Nginx/Caddy 模板同步清除伪造 CF 头。
+  - **防爆破、防 CSRF、防越权与防信息泄露**：管理密码连续错 10 次触发 60~300 秒锁定（429），`/auth/request-access` 限速 6 次/分钟/IP；禁用管理接口 `?key=` URL 传密；默认关闭公开 `/docs`、`/redoc`、`/openapi.json`（需 `AISTUDIO_ENABLE_DOCS=1` 开启）；管理接口写操作启用同源 `Origin`/`Sec-Fetch-Site` CSRF 拦截，Chrome/Edge CORS 收紧为仅官方固定扩展 ID；`dump_dir` 限制在 `data/` 或 `dumps/` 且转储全面脱敏；`browsers/launch` 白名单限制 Google URL 与已探测 `profile_key` 防命令注入；`import-bundle` 的 `file_path` 严格限制在 `data/`；`:countTokens` 补齐 API Key 限额校验；`auth_user` 严格校验 1~2 位数字。
+- **自定义监听端口与网卡地址**（`config.py`、`main.py`、`app.py`、`model_defaults.py`、`routes_system.py`、`NetworkAccessCard.vue`、`start.bat`/`start.sh`/`launcher.ps1`/`停止服务.bat`/`关闭静默浏览器.bat`）：
+  - 支持在网页「系统设置 → 局域网/公网/域名调用接入指南」顶部直接自定义监听地址（`0.0.0.0` 或仅本机 `127.0.0.1`）和端口（`1~65535`），支持「仅保存」或「保存并按新端口重启生效」；持久化写入 `config.yaml` 的 `server` 段，所有启动/停止/清理脚本与 CLI `--host`/`--port` 均自动同步识别。
+- **Web 后台登录密码（网页端可选设置）**（`admin_access.py`、`AdminAccessControlCard.vue`）：
+  - 支持在网页端直接设置、修改或清除后台登录密码（PBKDF2-SHA256 200,000 次迭代哈希存于 `data/admin_access.json`），兼容中文密码与环境变量 `AISTUDIO_WEB_PASSWORD` 托管模式。
+- **38 项全仓稳定性、配置防丢、协议与前端/脚本修复**：
+  - 修复配置损坏保存清空文件、筛选模型规则保存删掉隐藏项、YAML 源码打开丢注释、过期 Key 清理竞态覆盖配置、`email: null` 串号、限额校验与毫秒/超大过期时间 500、换号重试日志归属、规则校验、`tier_quotas` 数字键、模型不支持工具 400、手工改规则热生效、Responses `file` 附件/MCP 图片/生图草图、`countTokens` 别名后缀、保活文字间隔与 `browser_mode: off`、断网续期误报、续期覆盖新凭证、并发模型发现重试、开关分组刷新缓存与分组名含 `/` 404、半个 emoji/汉字导致调用与报错日志 500、超 10 秒非流式不写错日志、真流式空回复双计用量、断网/重启误登出与弹窗丢改动，以及 Windows `install.ps1` 参数与「停止服务.bat / 关闭静默浏览器.bat」失效问题。
+
+---
 
 ### 2026-12-24 · `v2026.12.24.2`（稳定版 / 测试版）
 - **后台登录与密钥管理 IP 黑白名单 + 待审批放行流**（`admin_access.py`、`dependencies.py`、`app.py`、`routes_system.py`、`AdminAccessControlCard.vue`、`LoginView.vue`）：

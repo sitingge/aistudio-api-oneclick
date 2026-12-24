@@ -39,6 +39,7 @@ const requestSubmittedMsg = ref('')
 
 async function redirectIfAllowed() {
   const redirect = (route.query.redirect as string) || '/'
+  if (authStore.networkUnavailable && !authStore.initialized) return
   if (!authStore.adminAccessAllowed) return
   if (!authStore.authEnabled) {
     router.replace(redirect)
@@ -47,10 +48,15 @@ async function redirectIfAllowed() {
   if (authStore.token) {
     inputToken.value = authStore.token
     loading.value = true
-    const ok = await authStore.login(authStore.token)
-    loading.value = false
-    if (ok) {
-      router.replace(redirect)
+    try {
+      const ok = await authStore.login(authStore.token)
+      if (ok) {
+        router.replace(redirect)
+      }
+    } catch {
+      errorMsg.value = '后端服务暂时不可达，请确认服务已启动后重试'
+    } finally {
+      loading.value = false
     }
   }
 }
@@ -173,7 +179,13 @@ async function handleLogin() {
           <div class="flex items-start gap-2 font-semibold text-rose-800 dark:text-rose-200">
             <AlertCircle class="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
             <span>
-              {{ authStore.adminAccessCode === 'admin_ip_blacklisted' ? '当前 IP 已被管理员加入黑名单' : '当前 IP 尚未获得管理员白名单授权' }}
+              {{
+                authStore.adminAccessCode === 'admin_ip_blacklisted'
+                  ? '当前 IP 已被管理员加入黑名单'
+                  : authStore.adminAccessCode === 'remote_admin_requires_password'
+                    ? '远程访问管理后台需先设置 Web 登录密码'
+                    : '当前 IP 尚未获得管理员白名单授权'
+              }}
             </span>
           </div>
           <p class="text-rose-700/90 dark:text-rose-300/90 leading-relaxed">

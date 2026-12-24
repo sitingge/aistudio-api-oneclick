@@ -1,7 +1,17 @@
 export type AdminAccessMode = 'off' | 'whitelist' | 'blacklist'
+export type AdminAuthSource = 'env' | 'ui' | 'none'
+
+export interface AdminPasswordStatus {
+  auth_enabled: boolean
+  source: AdminAuthSource
+  can_edit_in_ui: boolean
+  updated_at?: string
+  updated_by_ip?: string
+}
 
 export interface AuthCheckResponse {
   auth_enabled: boolean
+  auth_source?: AdminAuthSource
   client_ip?: string
   admin_access_allowed?: boolean
   admin_access_mode?: AdminAccessMode
@@ -42,4 +52,5 @@ export interface AdminAccessSnapshot {
   whitelist: AdminAccessRule[]
   blacklist: AdminAccessRule[]
   pending: AdminAccessPendingItem[]
+  password_status?: AdminPasswordStatus
 }
