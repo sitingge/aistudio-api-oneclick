@@ -63,10 +63,10 @@ def _safe_compare_digest(a: str, b: str) -> bool:
 
 
 def _is_foreign_web_origin(request: Request) -> bool:
-    """请求是否由浏览器里的外部网页发起（扩展、桌面客户端等非 http 来源不算）。"""
+    """请求是否由浏览器里的外部公网网页发起（本机/局域网页面、扩展、桌面客户端等不算）。"""
     from urllib.parse import urlparse
 
-    from aistudio_api.infrastructure.utils.activity_log import is_local_hostname
+    from aistudio_api.infrastructure.utils.activity_log import is_local_or_lan_hostname
 
     origin = str(request.headers.get("origin") or "").strip().lower()
     if not origin:
@@ -75,9 +75,87 @@ def _is_foreign_web_origin(request: Request) -> bool:
         return True
     try:
         parsed = urlparse(origin)
-        return parsed.scheme in ("http", "https") and not is_local_hostname(parsed.hostname)
+        return parsed.scheme in ("http", "https") and not is_local_or_lan_hostname(
+            parsed.hostname
+        )
     except ValueError:
         return True
+
+
+def require_local_extension(request: Request) -> None:
+    """浏览器扩展专属守卫：本机直连免密抗攻击，跨设备/远程推送必须验证目标网关的后台管理密码。
+
+    安全防线：
+    1. 严禁普通网页通过浏览器跨域/跨站调用（若携带 Origin 必须为本项目官方 Chrome/Edge 扩展或 Firefox 扩展；
+       若携带 Sec-Fetch-Site=cross-site 且非允许的扩展 Origin 一律 403 拒绝）；
+    2. 本机回环直连（127.0.0.1 / ::1、无任何反代/隧道转发头、Host 为本机地址、非 HTTP/1.0）：
+       完全免管理密码且不受公网防爆破 429 锁定影响；
+    3. 非本机访问（局域网其他设备、VPS 公网、反向代理或隧道远程推送 Cookie）：
+       强制执行完整后台管理密码与 IP 黑白名单校验（目标网关未设后台密码时一律 403 拒绝远程推送）。
+    """
+    from aistudio_api.infrastructure.utils.access_audit import record_access_event
+    from aistudio_api.infrastructure.utils.activity_log import (
+        is_direct_local_request,
+        resolve_access_ip,
+    )
+
+    client_ip = resolve_access_ip(request)
+    ua = request.headers.get("user-agent") or ""
+    path = request.url.path
+
+    origin = (request.headers.get("origin") or "").strip()
+    sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if origin or sec_fetch_site == "cross-site":
+        from aistudio_api.api.app import _is_allowed_extension_origin
+
+        if not (origin and _is_allowed_extension_origin(origin, path)):
+            record_access_event(
+                decision="blocked",
+                scope="csrf",
+                client_ip=client_ip,
+                method=request.method,
+                path=path,
+                status=403,
+                code="extension_origin_forbidden",
+                reason=f"已拦截非官方扩展来源访问扩展接口 (Origin={origin[:80] or 'none'})",
+                user_agent=ua,
+            )
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "message": "仅允许本项目专用浏览器扩展访问该接口",
+                    "code": "extension_origin_forbidden",
+                },
+            )
+
+    # 本机直连：免管理密码，不受后台防爆破锁定影响
+    if is_direct_local_request(request):
+        return
+
+    # 跨设备/远程给其他网关推送 Cookie：目标网关必须已设置后台登录密码且校验通过
+    from aistudio_api.application.admin_access import is_web_auth_enabled
+
+    if not is_web_auth_enabled():
+        record_access_event(
+            decision="blocked",
+            scope="admin",
+            client_ip=client_ip,
+            method=request.method,
+            path=path,
+            status=403,
+            code="remote_extension_requires_password",
+            reason="向其他设备推送 Cookie 必须先在目标网关设置后台登录密码，已拦截免密远程扩展访问",
+            user_agent=ua,
+        )
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "message": "扩展向其他设备推送 Cookie 必须先在目标网关设置后台登录密码（本机直连无需密码）",
+                "code": "remote_extension_requires_password",
+            },
+        )
+
+    require_web_auth(request)
 
 
 def evaluate_admin_access(request: Request) -> dict[str, object]:
@@ -133,19 +211,33 @@ def require_web_auth(request: Request) -> None:
         auth_rate_limiter,
         verify_web_password,
     )
+    from aistudio_api.infrastructure.utils.access_audit import record_access_event
     from aistudio_api.infrastructure.utils.activity_log import resolve_access_ip
 
     decision = evaluate_admin_access(request)
     client_ip = resolve_access_ip(request)
+    ua = request.headers.get("user-agent") or ""
     if not decision["allowed"]:
         if decision["can_request_approval"]:
             admin_access_store.record_pending_request(
                 client_ip,
-                user_agent=request.headers.get("user-agent") or "",
+                user_agent=ua,
                 path=request.url.path,
             )
+        status_code = 503 if decision["code"] == "admin_config_corrupted" else 403
+        record_access_event(
+            decision="blocked",
+            scope="admin",
+            client_ip=client_ip,
+            method=request.method,
+            path=request.url.path,
+            status=status_code,
+            code=str(decision["code"] or "admin_blocked"),
+            reason=str(decision["message"] or "后台访问被拦截"),
+            user_agent=ua,
+        )
         raise HTTPException(
-            status_code=503 if decision["code"] == "admin_config_corrupted" else 403,
+            status_code=status_code,
             detail={
                 "message": decision["message"],
                 "code": decision["code"],
@@ -155,29 +247,87 @@ def require_web_auth(request: Request) -> None:
             },
         )
     if not decision["auth_enabled"]:
+        record_access_event(
+            decision="allowed",
+            scope="admin",
+            client_ip=client_ip,
+            method=request.method,
+            path=request.url.path,
+            status=200,
+            code="local_keyless_ok" if decision.get("reason") != "whitelisted" else "whitelist_ok",
+            reason="白名单 IP 免密放行" if decision.get("reason") == "whitelisted" else "本机免密访问通过",
+            identity="白名单放行" if decision.get("reason") == "whitelisted" else "本机免密",
+            user_agent=ua,
+        )
         return
 
     allowed_rate, retry_after = auth_rate_limiter.check_auth_allowed(client_ip)
     if not allowed_rate:
+        msg = f"管理密码连续输错次数过多，请 {retry_after} 秒后再试"
+        record_access_event(
+            decision="blocked",
+            scope="admin",
+            client_ip=client_ip,
+            method=request.method,
+            path=request.url.path,
+            status=429,
+            code="admin_rate_limited",
+            reason=msg,
+            user_agent=ua,
+        )
         raise HTTPException(
             status_code=429,
-            detail=f"管理密码连续输错次数过多，请 {retry_after} 秒后再试",
+            detail=msg,
             headers={"Retry-After": str(retry_after)},
         )
 
     token = _extract_header_token(request)
     if token and verify_web_password(token):
         auth_rate_limiter.record_auth_success(client_ip)
+        record_access_event(
+            decision="allowed",
+            scope="admin",
+            client_ip=client_ip,
+            method=request.method,
+            path=request.url.path,
+            status=200,
+            code="admin_password_ok",
+            reason="后台管理密码验证通过",
+            identity="管理员密码",
+            user_agent=ua,
+        )
         return
     locked, lock_sec = auth_rate_limiter.record_auth_failure(client_ip, token)
     if locked:
         logger.warning("后台密码连续输错次数过多，已锁定来源: ip=%s, 时长=%d 秒", client_ip, lock_sec)
-    if locked:
+        msg = f"管理密码连续输错次数过多，已临时锁定 {lock_sec} 秒"
+        record_access_event(
+            decision="blocked",
+            scope="admin",
+            client_ip=client_ip,
+            method=request.method,
+            path=request.url.path,
+            status=429,
+            code="admin_rate_locked",
+            reason=msg,
+            user_agent=ua,
+        )
         raise HTTPException(
             status_code=429,
-            detail=f"管理密码连续输错次数过多，已临时锁定 {lock_sec} 秒",
+            detail=msg,
             headers={"Retry-After": str(lock_sec)},
         )
+    record_access_event(
+        decision="blocked",
+        scope="admin",
+        client_ip=client_ip,
+        method=request.method,
+        path=request.url.path,
+        status=401,
+        code="admin_password_missing" if not token else "admin_password_invalid",
+        reason="缺少后台管理密码" if not token else "后台管理密码不正确",
+        user_agent=ua,
+    )
     raise HTTPException(
         status_code=401,
         detail="管理控制台鉴权失败，请输入正确的管理密码",
@@ -203,8 +353,10 @@ def require_api_key(request: Request) -> None:
         is_config_corrupted,
     )
     from aistudio_api.infrastructure.utils import activity_log
+    from aistudio_api.infrastructure.utils.access_audit import record_access_event
 
     client_ip = activity_log.resolve_access_ip(request)
+    ua = request.headers.get("user-agent") or ""
     token = _extract_request_token(request)
     raw_items = get_configured_api_key_items()
     config_corrupted, config_err = is_config_corrupted()
@@ -219,6 +371,18 @@ def require_api_key(request: Request) -> None:
         for item in raw_items:
             if str(item.get("key") or "") == token and is_api_key_expired(item):
                 logger.warning("API 鉴权失败: 客户端=%s, API Key 已过期", client_ip)
+                record_access_event(
+                    decision="blocked",
+                    scope="api",
+                    client_ip=client_ip,
+                    method=request.method,
+                    path=request.url.path,
+                    status=401,
+                    code="api_key_expired",
+                    reason="API Key 已过期，拒绝调用",
+                    identity=activity_log.mask_api_key(token, note=str(item.get("note") or item.get("name") or "")),
+                    user_agent=ua,
+                )
                 raise HTTPException(
                     status_code=401,
                     detail={
@@ -237,9 +401,22 @@ def require_api_key(request: Request) -> None:
     # 配置文件在启动时已损坏且无上一份有效配置可回退时，绝不允许 Fail-Open 退化为免密调用！
     if config_corrupted:
         if token and token in settings.api_keys:
+            label = activity_log.mask_api_key(token)
             request.state.api_key_token = token
             request.state.is_admin_api_token = False
-            request.state.api_key_label = activity_log.mask_api_key(token)
+            request.state.api_key_label = label
+            record_access_event(
+                decision="allowed",
+                scope="api",
+                client_ip=client_ip,
+                method=request.method,
+                path=request.url.path,
+                status=200,
+                code="api_key_ok",
+                reason="环境变量 API Key 鉴权通过",
+                identity=label,
+                user_agent=ua,
+            )
             return
         if (
             token
@@ -252,8 +429,31 @@ def require_api_key(request: Request) -> None:
             request.state.api_key_token = token
             request.state.is_admin_api_token = True
             request.state.api_key_label = "管理员密码"
+            record_access_event(
+                decision="allowed",
+                scope="api",
+                client_ip=client_ip,
+                method=request.method,
+                path=request.url.path,
+                status=200,
+                code="admin_password_ok",
+                reason="管理员密码作为 API 凭据通过",
+                identity="管理员密码",
+                user_agent=ua,
+            )
             return
         logger.error("config.yaml 已损坏且无法加载 API Key 策略，拒绝请求以防免密越权: %s", config_err)
+        record_access_event(
+            decision="blocked",
+            scope="api",
+            client_ip=client_ip,
+            method=request.method,
+            path=request.url.path,
+            status=503,
+            code="config_corrupted",
+            reason="config.yaml 损坏，已触发安全锁闭拦截",
+            user_agent=ua,
+        )
         raise HTTPException(
             status_code=503,
             detail={
@@ -263,17 +463,41 @@ def require_api_key(request: Request) -> None:
             },
         )
 
-    # 仅在既未配置任何 API Key（含已过期/禁用记录）也未设置管理密码，且来源为本机 127.0.0.1 时，才允许免密开放；
-    # 公网/VPS 远程来源绝不允许免密调用对话接口（防扫描盗刷号池额度）！
-    if not all_valid_keys and not has_any_configured_key and not has_web_password:
-        if activity_log.is_direct_local_request(request) and not _is_foreign_web_origin(request):
-            request.state.api_key_label = "免密"
+    # 当尚未配置任何 API Key（含已过期/禁用记录）时，仅允许本机或局域网直连免 Key 连接；
+    # 公网/VPS 远程来源、反向代理、内网穿透隧道及外部公网网页绝不允许免 Key 调用（防扫描盗刷号池额度）！
+    if not all_valid_keys and not has_any_configured_key:
+        if activity_log.is_direct_lan_or_local_request(request) and not _is_foreign_web_origin(request):
+            is_local_only = activity_log.is_direct_local_request(request)
+            request.state.api_key_label = "本机免密" if is_local_only else "局域网免密"
+            record_access_event(
+                decision="allowed",
+                scope="api",
+                client_ip=client_ip,
+                method=request.method,
+                path=request.url.path,
+                status=200,
+                code="local_keyless_ok" if is_local_only else "lan_keyless_ok",
+                reason="本机免密 API 调用通过" if is_local_only else "局域网直连免密 API 调用通过",
+                identity="本机免密" if is_local_only else "局域网免密",
+                user_agent=ua,
+            )
             return
         logger.warning("拦截远程或外部网页的免密 API 调用（尚未配置任何 API Key）: ip=%s, path=%s", client_ip, request.url.path)
+        record_access_event(
+            decision="blocked",
+            scope="api",
+            client_ip=client_ip,
+            method=request.method,
+            path=request.url.path,
+            status=401,
+            code="remote_api_key_required",
+            reason="公网、反代/隧道或外部网页在未配置 API Key 时尝试免密调用，已拦截（免 Key 仅限本机与局域网直连）",
+            user_agent=ua,
+        )
         raise HTTPException(
             status_code=401,
             detail={
-                "message": "Remote API access (including requests through a reverse proxy, a tunnel or a website) requires an API key. Please create an API key in the admin console.",
+                "message": "Public or proxied API access requires an API key (keyless access is limited to localhost and direct LAN). Please create an API key in the admin console.",
                 "type": "authentication_error",
                 "code": "remote_api_key_required",
             },
@@ -282,6 +506,17 @@ def require_api_key(request: Request) -> None:
 
     if not token:
         logger.warning("API 鉴权失败: 客户端=%s, 缺少 API Key", client_ip)
+        record_access_event(
+            decision="blocked",
+            scope="api",
+            client_ip=client_ip,
+            method=request.method,
+            path=request.url.path,
+            status=401,
+            code="api_key_missing",
+            reason="未提供 API Key，拒绝调用",
+            user_agent=ua,
+        )
         raise HTTPException(
             status_code=401,
             detail={
@@ -297,9 +532,22 @@ def require_api_key(request: Request) -> None:
             if str(item.get("key") or "") == token:
                 note = str(item.get("note") or item.get("name") or "").strip()
                 break
+        label = activity_log.mask_api_key(token, note=note)
         request.state.api_key_token = token
         request.state.is_admin_api_token = False
-        request.state.api_key_label = activity_log.mask_api_key(token, note=note)
+        request.state.api_key_label = label
+        record_access_event(
+            decision="allowed",
+            scope="api",
+            client_ip=client_ip,
+            method=request.method,
+            path=request.url.path,
+            status=200,
+            code="api_key_ok",
+            reason=f"API Key 鉴权通过 ({label})" if label else "API Key 鉴权通过",
+            identity=label,
+            user_agent=ua,
+        )
         return
 
     # 匹配管理密码（仅允许通过 IP 黑白名单且未触发防爆破锁定的客户端使用管理员密码作超级 API Token）
@@ -314,9 +562,33 @@ def require_api_key(request: Request) -> None:
             request.state.api_key_token = token
             request.state.is_admin_api_token = True
             request.state.api_key_label = "管理员密码"
+            record_access_event(
+                decision="allowed",
+                scope="api",
+                client_ip=client_ip,
+                method=request.method,
+                path=request.url.path,
+                status=200,
+                code="admin_password_ok",
+                reason="管理员密码作为 API 凭据通过",
+                identity="管理员密码",
+                user_agent=ua,
+            )
             return
         auth_rate_limiter.record_auth_failure(client_ip, token)
     logger.warning("API 鉴权失败: 客户端=%s, API Key 无效", client_ip)
+    record_access_event(
+        decision="blocked",
+        scope="api",
+        client_ip=client_ip,
+        method=request.method,
+        path=request.url.path,
+        status=401,
+        code="api_key_invalid",
+        reason="无效的 API Key，拒绝调用",
+        identity=activity_log.mask_api_key(token),
+        user_agent=ua,
+    )
     raise HTTPException(
         status_code=401,
         detail={

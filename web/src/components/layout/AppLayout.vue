@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useRoute } from 'vue-router'
-import { AlertTriangle, RefreshCw } from 'lucide-vue-next'
+import { AlertTriangle, RefreshCw, Zap } from 'lucide-vue-next'
 import Sidebar from './Sidebar.vue'
 import Topbar from './Topbar.vue'
 import TokenSettingsModal from '@/components/modals/TokenSettingsModal.vue'
@@ -11,6 +11,7 @@ import ToastContainer from '@/components/ui/ToastContainer.vue'
 import { systemApi } from '@/api/system.ts'
 import { poolApi } from '@/api/pool.ts'
 import { useAccountsStore } from '@/stores/accounts.ts'
+import { useAuthStore } from '@/stores/auth.ts'
 import { useSystemStore } from '@/stores/system.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import type {
@@ -24,6 +25,7 @@ const POST_UPDATE_EXT_CHECK_KEY = 'asp_post_update_ext_check'
 
 const route = useRoute()
 const accountsStore = useAccountsStore()
+const authStore = useAuthStore()
 const systemStore = useSystemStore()
 const toast = useToastStore()
 
@@ -32,6 +34,8 @@ const tokenModalOpen = ref(false)
 const updateModalOpen = ref(false)
 const extMismatchModalOpen = ref(false)
 const recheckingExt = ref(false)
+const reloadingExt = ref(false)
+const restartingBrowserId = ref('')
 const refreshing = ref(false)
 const checkingUpdate = ref(false)
 const updateInfo = ref<SystemUpdateCheckResponse | null>(null)
@@ -147,7 +151,81 @@ function handleDismissExtMismatch() {
   localStorage.removeItem(POST_UPDATE_EXT_CHECK_KEY)
 }
 
+async function handleAutoReloadExtensions() {
+  if (reloadingExt.value) return
+  reloadingExt.value = true
+  try {
+    const res = await poolApi.reloadExtensions(undefined, true)
+    if (!res.dispatched_count && (res.legacy_count ?? 0) > 0) {
+      extMismatchModalOpen.value = true
+      toast.warning(
+        res.message || '检测到旧版扩展（v2.3.4 及以下），可在弹窗点「安全重启浏览器升级」或手动点一次重新加载',
+        6000,
+      )
+      return
+    }
+    if (!res.dispatched_count) {
+      toast.info(res.message || '当前没有需要重载的在线扩展实例')
+      await checkExtensionVersion('manual')
+      return
+    }
+    toast.info(`已向 ${res.dispatched_count} 个浏览器扩展下发重载指令，等待 3 秒后自动复检...`)
+    await new Promise((resolve) => setTimeout(resolve, 2800))
+    const status = await poolApi.extensionStatus()
+    extStatus.value = status
+    if (status.version_mismatch && (status.mismatched_instances?.length ?? 0) > 0) {
+      extMismatchModalOpen.value = true
+      toast.warning(
+        '仍有旧版扩展（v2.3.4 及以下）需要升级一次，可在弹窗中点击「安全重启浏览器升级」或手动重新加载',
+        6000,
+      )
+    } else {
+      extMismatchModalOpen.value = false
+      if (status.server_boot_id) {
+        localStorage.setItem(EXT_CHECKED_BOOT_KEY, status.server_boot_id)
+      }
+      localStorage.removeItem(POST_UPDATE_EXT_CHECK_KEY)
+      toast.success('浏览器扩展已自动重载并更新到最新版本')
+    }
+  } catch (err: unknown) {
+    toast.error(err instanceof Error ? err.message : '自动刷新扩展失败，请尝试手动重载')
+  } finally {
+    reloadingExt.value = false
+  }
+}
+
+async function handleRestartBrowserForLegacy(item: ExtensionVersionMismatchItem) {
+  if (restartingBrowserId.value) return
+  const hint = (item.browser_hint || '').toLowerCase() as 'edge' | 'chrome' | 'chromium' | 'firefox'
+  const label = item.browser_label || (hint === 'edge' ? 'Microsoft Edge' : 'Google Chrome')
+  const ok = confirm(
+    `将为旧版扩展（${label}）执行温和重启：\n` +
+      `• 仅发送温和关闭信号，绝不强杀，重启时自动恢复您刚才打开的全部标签页；\n` +
+      `• 重启后浏览器会直接加载最新 v${item.expected_version} 扩展，今后每次更新即可免重启一键自动刷新。\n\n` +
+      `确定现在重启 ${label} 吗？`,
+  )
+  if (!ok) return
+  restartingBrowserId.value = item.instance_id
+  try {
+    const res = await poolApi.restartBrowserForLegacyExtension(hint)
+    if (!res.ok) {
+      toast.warning(res.error || '浏览器未能自动重启，请按下方指引手动点一次「重新加载」', 7000)
+      return
+    }
+    toast.info(res.message || '浏览器正在重启并加载新版扩展，约 5 秒后自动复检...', 5000)
+    await new Promise((resolve) => setTimeout(resolve, 5000))
+    await checkExtensionVersion('manual')
+  } catch (err: unknown) {
+    toast.error(err instanceof Error ? err.message : '安全重启浏览器失败，请手动重载扩展')
+  } finally {
+    restartingBrowserId.value = ''
+  }
+}
+
 onMounted(() => {
+  if (!authStore.adminAccessAllowed || (authStore.authEnabled && !authStore.token)) {
+    return
+  }
   void silentCheckUpdate()
   void checkExtensionVersion('startup', true)
 })
@@ -223,7 +301,16 @@ async function handleRefresh() {
           <div class="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              class="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-medium transition-colors cursor-pointer"
+              class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-medium transition-colors cursor-pointer disabled:opacity-60"
+              :disabled="reloadingExt || recheckingExt"
+              @click="handleAutoReloadExtensions"
+            >
+              <Zap class="w-3 h-3" :class="{ 'animate-pulse': reloadingExt }" />
+              <span>{{ reloadingExt ? '自动刷新中...' : '一键自动刷新扩展' }}</span>
+            </button>
+            <button
+              type="button"
+              class="px-2.5 py-1 rounded-lg border border-amber-400/70 dark:border-amber-500/50 hover:bg-amber-100 dark:hover:bg-amber-500/20 font-medium transition-colors cursor-pointer"
               @click="extMismatchModalOpen = true"
             >
               查看重载指引
@@ -231,7 +318,7 @@ async function handleRefresh() {
             <button
               type="button"
               class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-amber-400/70 dark:border-amber-500/50 hover:bg-amber-100 dark:hover:bg-amber-500/20 font-medium transition-colors cursor-pointer"
-              :disabled="recheckingExt"
+              :disabled="recheckingExt || reloadingExt"
               @click="checkExtensionVersion('manual')"
             >
               <RefreshCw class="w-3 h-3" :class="{ 'animate-spin': recheckingExt }" />
@@ -262,8 +349,12 @@ async function handleRefresh() {
       v-model="extMismatchModalOpen"
       :items="mismatchedExtItems"
       :rechecking="recheckingExt"
+      :reloading="reloadingExt"
+      :restarting-browser="restartingBrowserId"
       @dismiss="handleDismissExtMismatch"
       @recheck="checkExtensionVersion('manual')"
+      @reload="handleAutoReloadExtensions"
+      @restart-browser="handleRestartBrowserForLegacy"
     />
   </div>
 </template>

@@ -4,7 +4,12 @@ import { poolApi } from '@/api/pool.ts'
 import { systemApi } from '@/api/system.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import { usePolling } from '@/composables/usePolling.ts'
-import type { ActivityEntry, BackendLogEntry, ErrorRecord } from '@/types/pool.ts'
+import type {
+  AccessAuditEntry,
+  ActivityEntry,
+  BackendLogEntry,
+  ErrorRecord,
+} from '@/types/pool.ts'
 import type { ProxyStatus } from '@/types/system.ts'
 import Button from '@/components/ui/Button.vue'
 import ActivityDetailPanel from '@/components/diagnostics/ActivityDetailPanel.vue'
@@ -17,12 +22,14 @@ import {
   Pause,
   Play,
   RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
   Terminal,
   Trash2,
 } from 'lucide-vue-next'
 
 const toast = useToastStore()
-const activeTab = ref<'logs' | 'errors' | 'activity'>('logs')
+const activeTab = ref<'logs' | 'errors' | 'audit' | 'activity'>('logs')
 
 // 0. 当前生效的上游代理（来源与环境变量/系统代理/自动探测）
 const proxyStatus = ref<ProxyStatus | null>(null)
@@ -61,6 +68,60 @@ const errors = ref<ErrorRecord[]>([])
 const errorCapacity = ref(200)
 const errorOpen = ref<string | null>(null)
 const errorsLoading = ref(false)
+
+// 2.5 访问拦截 / 通过记录（含 IP 地址与拦截/通过时间）
+const auditItems = ref<AccessAuditEntry[]>([])
+const auditCapacity = ref(500)
+const auditTotals = ref<{
+  blocked: number
+  allowed: number
+  total: number
+  buffer_blocked?: number
+  buffer_allowed?: number
+}>({
+  blocked: 0,
+  allowed: 0,
+  total: 0,
+  buffer_blocked: 0,
+  buffer_allowed: 0,
+})
+const auditDecisionFilter = ref<'all' | 'blocked' | 'allowed'>('all')
+const auditScopeFilter = ref<'all' | 'admin' | 'api' | 'csrf' | 'access_request'>('all')
+const auditSearch = ref('')
+const auditOpen = ref<string | null>(null)
+const auditLoading = ref(false)
+const autoRefreshAudit = ref(true)
+
+const filteredAudit = computed(() => {
+  const kw = auditSearch.value.trim().toLowerCase()
+  return auditItems.value.filter((item) => {
+    if (auditDecisionFilter.value !== 'all' && item.decision !== auditDecisionFilter.value) {
+      return false
+    }
+    if (auditScopeFilter.value !== 'all' && item.scope !== auditScopeFilter.value) {
+      return false
+    }
+    if (!kw) return true
+    const hay = [
+      item.id,
+      item.time,
+      item.decision === 'blocked' ? '拦截 blocked' : '通过 allowed',
+      item.scope,
+      item.client_ip,
+      item.ip_source,
+      item.method,
+      item.path,
+      item.code,
+      item.reason,
+      item.identity,
+      String(item.status),
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase()
+    return hay.includes(kw)
+  })
+})
 
 // 3. 实时调用记录
 const activity = ref<ActivityEntry[]>([])
@@ -174,6 +235,78 @@ async function clearErrors() {
     await loadErrors()
   } catch (err) {
     toast.error(err instanceof Error ? err.message : '清空失败')
+  }
+}
+
+async function loadAudit() {
+  auditLoading.value = true
+  try {
+    const res = await poolApi.accessAudit({ limit: 300 })
+    auditItems.value = res.items || []
+    auditCapacity.value = res.capacity || 500
+    auditTotals.value = res.totals || { blocked: 0, allowed: 0, total: 0 }
+  } catch {
+    // ignore
+  } finally {
+    auditLoading.value = false
+  }
+}
+
+async function clearAudit() {
+  if (!confirm('确定清空全部拦截 / 通过审计记录吗？')) return
+  try {
+    const res = await poolApi.clearAccessAudit()
+    toast.success(`已清空 ${res.cleared} 条访问记录`)
+    await loadAudit()
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '清空失败')
+  }
+}
+
+function auditScopeLabel(scope: string) {
+  if (scope === 'admin') return '后台管理'
+  if (scope === 'api') return 'API 调用'
+  if (scope === 'csrf') return 'CSRF 防护'
+  if (scope === 'access_request') return '访客申请'
+  return scope || '其他'
+}
+
+function auditIpSourceClass(src: string) {
+  if (src === '本机') return 'bg-slate-100 text-slate-600 border-slate-200'
+  if (src === '局域网') return 'bg-sky-50 text-sky-700 border-sky-200'
+  return 'bg-amber-50 text-amber-700 border-amber-200'
+}
+
+async function copyIp(ip: string) {
+  try {
+    await navigator.clipboard.writeText(ip)
+    toast.success(`已复制 IP: ${ip}`)
+  } catch {
+    toast.error('复制失败')
+  }
+}
+
+async function copyAuditItem(item: AccessAuditEntry) {
+  try {
+    await navigator.clipboard.writeText(JSON.stringify(item, null, 2))
+    toast.success('已复制完整访问记录')
+  } catch {
+    toast.error('复制失败')
+  }
+}
+
+async function copyAuditText() {
+  const txt = filteredAudit.value
+    .map(
+      (it) =>
+        `${it.time} [${it.decision === 'blocked' ? '拦截' : '通过'}] [HTTP ${it.status}] [${auditScopeLabel(it.scope)}] IP=${it.client_ip}(${it.ip_source}) ${it.method} ${it.path} | ${it.reason}${it.identity ? ` (${it.identity})` : ''}`,
+    )
+    .join('\n')
+  try {
+    await navigator.clipboard.writeText(txt)
+    toast.success('已复制当前拦截/通过记录')
+  } catch {
+    toast.error('复制失败')
   }
 }
 
@@ -305,6 +438,7 @@ onMounted(() => {
   void loadProxyStatus()
   void loadLogs()
   void loadErrors()
+  void loadAudit()
   void loadActivity()
 })
 
@@ -312,6 +446,7 @@ usePolling(() => {
   void loadProxyStatus()
   if (autoRefreshLogs.value) void loadLogs()
   if (autoRefreshActivity.value) void loadActivity()
+  if (autoRefreshAudit.value) void loadAudit()
   void loadErrors()
 }, 4000)
 </script>
@@ -378,6 +513,23 @@ usePolling(() => {
         <button
           type="button"
           class="inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-2 rounded-xl text-xs font-semibold whitespace-nowrap transition-all cursor-pointer"
+          :class="activeTab === 'audit' ? 'bg-brand-600 text-white shadow-2xs' : 'bg-slate-100 text-slate-600 hover:bg-slate-200/70'"
+          @click="activeTab = 'audit'"
+        >
+          <ShieldAlert class="w-3.5 h-3.5 shrink-0" />
+          <span>拦截 / 通过记录 ({{ auditItems.length }})</span>
+          <span
+            v-if="auditTotals.buffer_blocked && auditTotals.buffer_blocked > 0"
+            class="rounded-full px-1.5 py-0.2 text-[10px] font-bold"
+            :class="activeTab === 'audit' ? 'bg-rose-400/30 text-white' : 'bg-rose-100 text-rose-700'"
+          >
+            拦截 {{ auditTotals.buffer_blocked }}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          class="inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-2 rounded-xl text-xs font-semibold whitespace-nowrap transition-all cursor-pointer"
           :class="activeTab === 'activity' ? 'bg-brand-600 text-white shadow-2xs' : 'bg-slate-100 text-slate-600 hover:bg-slate-200/70'"
           @click="activeTab = 'activity'"
         >
@@ -387,7 +539,7 @@ usePolling(() => {
       </div>
 
       <span class="text-[11px] text-slate-400 font-mono break-all">
-        持久化日志文件: data/gateway.log · 报错文件: data/errors.jsonl
+        日志: data/gateway.log · 报错: data/errors.jsonl · 审计: data/access_audit.jsonl
       </span>
     </div>
 
@@ -513,6 +665,13 @@ usePolling(() => {
               HTTP {{ err.status }}
             </span>
             <span class="font-mono text-slate-400 whitespace-nowrap shrink-0">{{ err.time }}</span>
+            <span
+              v-if="err.client_ip"
+              class="inline-flex items-center rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[11px] text-slate-600 whitespace-nowrap shrink-0"
+              title="请求来源 IP"
+            >
+              IP {{ err.client_ip }}
+            </span>
             <span class="font-mono text-slate-700 font-medium break-all sm:break-normal">{{ err.model || err.path }}</span>
             <span class="basis-full sm:basis-auto sm:flex-1 min-w-0 truncate text-slate-700">{{ err.message }}</span>
             <ChevronDown
@@ -523,13 +682,215 @@ usePolling(() => {
 
           <div v-if="errorOpen === err.id" class="border-t border-slate-200 bg-white p-3.5 space-y-2 text-xs">
             <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
-              <span>错误编号: <code class="font-mono text-slate-700">{{ err.id }}</code> · 账号: {{ err.account_email || err.account_id || '-' }}</span>
+              <span>错误编号: <code class="font-mono text-slate-700">{{ err.id }}</code> · 来源 IP: <code class="font-mono text-slate-700">{{ err.client_ip || '-' }}</code> · 账号: {{ err.account_email || err.account_id || '-' }}</span>
               <Button variant="outline" size="sm" @click="copyError(err)">
                 <Copy class="w-3 h-3" /><span>复制完整报错</span>
               </Button>
             </div>
             <pre v-if="err.upstream_body" class="rounded-lg bg-slate-950 text-rose-200 p-2.5 text-[11px] overflow-x-auto max-h-48">{{ err.upstream_body }}</pre>
             <pre v-if="err.traceback" class="rounded-lg bg-slate-100 text-slate-700 p-2.5 text-[11px] overflow-x-auto max-h-48">{{ err.traceback }}</pre>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 分页 2.5：访问拦截 / 通过记录（IP 地址 + 拦截/通过时间） -->
+    <div v-show="activeTab === 'audit'" class="rounded-2xl border border-slate-200/80 bg-white p-3.5 sm:p-4 shadow-2xs space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-2 text-xs">
+          <span class="inline-flex items-center gap-1 rounded-full border border-rose-200 bg-rose-50 px-2.5 py-0.5 font-semibold text-rose-700">
+            <ShieldAlert class="w-3 h-3" />
+            <span>已拦截 {{ auditTotals.blocked }}</span>
+          </span>
+          <span class="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 font-semibold text-emerald-700">
+            <ShieldCheck class="w-3 h-3" />
+            <span>已通过 {{ auditTotals.allowed }}</span>
+          </span>
+          <span class="text-slate-400">
+            保留最近 {{ auditCapacity }} 条（自动落盘至 data/access_audit.jsonl）
+          </span>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-1.5">
+          <Button variant="outline" size="sm" @click="autoRefreshAudit = !autoRefreshAudit">
+            <Pause v-if="autoRefreshAudit" class="w-3.5 h-3.5" />
+            <Play v-else class="w-3.5 h-3.5" />
+            <span>{{ autoRefreshAudit ? '暂停自动刷新' : '恢复自动刷新' }}</span>
+          </Button>
+          <Button variant="outline" size="sm" :loading="auditLoading" @click="loadAudit">
+            <RefreshCw class="w-3.5 h-3.5" /><span>刷新</span>
+          </Button>
+          <Button variant="outline" size="sm" :disabled="!filteredAudit.length" @click="copyAuditText">
+            <Copy class="w-3.5 h-3.5" /><span>复制</span>
+          </Button>
+          <Button variant="danger" size="sm" :disabled="!auditItems.length" @click="clearAudit">
+            <Trash2 class="w-3.5 h-3.5" /><span>清空</span>
+          </Button>
+        </div>
+      </div>
+
+      <!-- 筛选栏 -->
+      <div class="flex flex-wrap items-center gap-2">
+        <div class="relative w-full sm:w-64">
+          <input
+            v-model="auditSearch"
+            type="search"
+            name="diag_audit_filter"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="搜索 IP / 路径 / 原因 / Key 备注"
+            class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 pr-7 text-xs font-mono outline-none focus:bg-white focus:border-brand-500"
+          >
+          <button
+            v-if="auditSearch"
+            type="button"
+            class="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 text-xs px-1 cursor-pointer"
+            @click="auditSearch = ''"
+          >
+            ✕
+          </button>
+        </div>
+
+        <div class="inline-flex rounded-xl bg-slate-100 p-0.5 text-xs">
+          <button
+            v-for="opt in ([
+              { key: 'all', label: '全部' },
+              { key: 'blocked', label: '仅拦截' },
+              { key: 'allowed', label: '仅通过' },
+            ] as const)"
+            :key="opt.key"
+            type="button"
+            class="px-2.5 py-1 rounded-lg transition-all cursor-pointer whitespace-nowrap"
+            :class="auditDecisionFilter === opt.key ? 'bg-white text-slate-900 font-semibold shadow-2xs' : 'text-slate-500'"
+            @click="auditDecisionFilter = opt.key"
+          >
+            {{ opt.label }}
+          </button>
+        </div>
+
+        <div class="inline-flex flex-wrap rounded-xl bg-slate-100 p-0.5 text-xs">
+          <button
+            v-for="sc in ([
+              { key: 'all', label: '全部范围' },
+              { key: 'admin', label: '后台管理' },
+              { key: 'api', label: 'API 调用' },
+              { key: 'csrf', label: 'CSRF' },
+              { key: 'access_request', label: '访客申请' },
+            ] as const)"
+            :key="sc.key"
+            type="button"
+            class="px-2 py-1 rounded-lg transition-all cursor-pointer whitespace-nowrap"
+            :class="auditScopeFilter === sc.key ? 'bg-white text-slate-900 font-semibold shadow-2xs' : 'text-slate-500'"
+            @click="auditScopeFilter = sc.key"
+          >
+            {{ sc.label }}
+          </button>
+        </div>
+      </div>
+
+      <div v-if="!filteredAudit.length" class="rounded-xl border border-dashed border-slate-200 p-10 text-center text-xs text-slate-400">
+        暂无匹配的拦截 / 通过记录。
+      </div>
+
+      <div v-else class="space-y-2 max-h-[64vh] overflow-y-auto pr-0.5">
+        <div
+          v-for="item in filteredAudit"
+          :key="item.id"
+          class="rounded-xl border overflow-hidden transition-colors"
+          :class="item.decision === 'blocked' ? 'border-rose-200/80 bg-rose-50/25' : 'border-slate-200 bg-slate-50/40'"
+        >
+          <button
+            type="button"
+            class="w-full px-3 sm:px-3.5 py-2.5 flex flex-wrap items-center gap-2 text-left text-xs hover:bg-white/70 cursor-pointer"
+            @click="auditOpen = auditOpen === item.id ? null : item.id"
+          >
+            <!-- 拦截 / 通过结论 -->
+            <span
+              class="inline-flex items-center gap-1 whitespace-nowrap shrink-0 rounded-md border px-2 py-0.5 font-semibold"
+              :class="item.decision === 'blocked'
+                ? 'border-rose-200 bg-rose-50 text-rose-700'
+                : 'border-emerald-200 bg-emerald-50 text-emerald-700'"
+            >
+              <ShieldAlert v-if="item.decision === 'blocked'" class="w-3 h-3" />
+              <ShieldCheck v-else class="w-3 h-3" />
+              <span>{{ item.decision === 'blocked' ? '拦截' : '通过' }}</span>
+              <span class="font-mono text-[10px] opacity-80">{{ item.status }}</span>
+            </span>
+
+            <!-- 拦截或通过时间 -->
+            <span
+              class="font-mono text-[11px] text-slate-500 whitespace-nowrap shrink-0"
+              :title="item.decision === 'blocked' ? '拦截时间' : '通过时间'"
+            >
+              {{ item.time }}
+            </span>
+
+            <!-- 来源 IP 地址与归属标签 -->
+            <span
+              class="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-800 whitespace-nowrap shrink-0 hover:border-brand-400"
+              title="点击复制 IP 地址"
+              @click.stop="copyIp(item.client_ip)"
+            >
+              <span>{{ item.client_ip }}</span>
+              <span
+                class="rounded border px-1 py-0 text-[10px] font-sans font-medium"
+                :class="auditIpSourceClass(item.ip_source)"
+              >
+                {{ item.ip_source }}
+              </span>
+            </span>
+
+            <!-- 范围与接口路径 -->
+            <span class="inline-flex items-center rounded border border-slate-200 bg-slate-100/80 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 whitespace-nowrap shrink-0">
+              {{ auditScopeLabel(item.scope) }}
+            </span>
+            <span class="font-mono text-[11px] text-slate-700 shrink-0 max-w-[220px] truncate" :title="`${item.method} ${item.path}`">
+              {{ item.method }} {{ item.path }}
+            </span>
+
+            <!-- 原因与身份 -->
+            <span class="basis-full sm:basis-auto sm:flex-1 min-w-0 truncate text-slate-700" :title="item.reason">
+              {{ item.reason }}
+            </span>
+
+            <span
+              v-if="item.identity"
+              class="inline-flex items-center rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[10px] font-medium text-indigo-700 whitespace-nowrap shrink-0"
+            >
+              {{ item.identity }}
+            </span>
+            <span
+              v-if="item.repeat_count && item.repeat_count > 1"
+              class="inline-flex items-center rounded-full border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[10px] text-slate-500 whitespace-nowrap shrink-0"
+              title="短时间内合并计数的同来源次数"
+            >
+              ×{{ item.repeat_count }}
+            </span>
+
+            <ChevronDown
+              class="w-4 h-4 text-slate-400 shrink-0 ml-auto transition-transform"
+              :class="{ 'rotate-180': auditOpen === item.id }"
+            />
+          </button>
+
+          <div v-if="auditOpen === item.id" class="border-t border-slate-200/80 bg-white p-3.5 space-y-2 text-xs">
+            <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+              <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+                <span>记录编号: <code class="font-mono text-slate-700">{{ item.id }}</code></span>
+                <span>{{ item.decision === 'blocked' ? '拦截时间' : '通过时间' }}: <code class="font-mono text-slate-700">{{ item.time }}</code></span>
+                <span>来源 IP: <code class="font-mono text-slate-700">{{ item.client_ip }}</code> ({{ item.ip_source }})</span>
+                <span>原因码: <code class="font-mono text-slate-700">{{ item.code }}</code></span>
+              </div>
+              <Button variant="outline" size="sm" @click="copyAuditItem(item)">
+                <Copy class="w-3 h-3" /><span>复制详情</span>
+              </Button>
+            </div>
+            <div class="rounded-lg bg-slate-50 border border-slate-200/80 p-2.5 text-[11px] text-slate-700 space-y-1">
+              <div><span class="text-slate-400">请求目标：</span><code class="font-mono">{{ item.method }} {{ item.path }}</code> (HTTP {{ item.status }})</div>
+              <div><span class="text-slate-400">判定说明：</span>{{ item.reason }}</div>
+              <div v-if="item.identity"><span class="text-slate-400">凭据标识：</span>{{ item.identity }}</div>
+              <div v-if="item.user_agent" class="break-all"><span class="text-slate-400">User-Agent：</span><code class="font-mono text-slate-600">{{ item.user_agent }}</code></div>
+            </div>
           </div>
         </div>
       </div>

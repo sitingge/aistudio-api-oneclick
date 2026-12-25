@@ -39,6 +39,7 @@ FIREFOX_EXTENSION_ID = "aistudio-pg-cookie-sync@aistudio-api.local"
 PG_URL = "https://aistudio.google.com/prompts/new_chat"
 _PREFS_FILENAME = "launcher_prefs.json"
 _INSTANCES_FILENAME = "browser_instances.json"
+_PENDING_RELOAD_FILENAME = "pending_ext_reload.json"
 _SERVER_BOOT_ID = f"boot_{uuid.uuid4().hex[:10]}"
 
 _state: dict[str, Any] = {
@@ -51,6 +52,13 @@ _state: dict[str, Any] = {
 # 按 instance_id 独立追踪每个浏览器/配置文件实例，避免多浏览器抢同一条指令
 _instances: dict[str, dict[str, Any]] = {}
 _pending_futures: dict[str, asyncio.Future[dict[str, Any]]] = {}
+_auto_reload_dispatched: set[tuple[str, str]] = set()
+_consent_cache: dict[str, Any] = {
+    "path": "",
+    "mtime": -1.0,
+    "consent": None,
+    "declined_instances": set(),
+}
 
 
 def _prefs_path() -> Path:
@@ -63,6 +71,12 @@ def _instances_path() -> Path:
     from aistudio_api.config import settings
 
     return Path(settings.data_dir) / _INSTANCES_FILENAME
+
+
+def _pending_reload_path() -> Path:
+    from aistudio_api.config import settings
+
+    return Path(settings.data_dir) / _PENDING_RELOAD_FILENAME
 
 
 def load_launcher_prefs() -> dict[str, Any]:
@@ -88,7 +102,80 @@ def save_launcher_prefs(prefs: dict[str, Any]) -> dict[str, Any]:
         json.dumps(merged, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
     tmp.replace(path)
+    _consent_cache["mtime"] = -1.0
     return merged
+
+
+def _get_cached_consent_state() -> tuple[str | None, set[str]]:
+    path = _prefs_path()
+    path_key = str(path)
+    try:
+        mtime = path.stat().st_mtime if path.is_file() else 0.0
+    except OSError:
+        mtime = 0.0
+    if _consent_cache["path"] == path_key and _consent_cache["mtime"] == mtime:
+        return _consent_cache["consent"], set(_consent_cache["declined_instances"])
+    prefs = load_launcher_prefs()
+    consent = str(prefs.get("consent") or "").strip().lower() or None
+    declined = {
+        str(x).strip()
+        for x in (prefs.get("declined_instances") or [])
+        if str(x).strip()
+    }
+    _consent_cache["path"] = path_key
+    _consent_cache["mtime"] = mtime
+    _consent_cache["consent"] = consent
+    _consent_cache["declined_instances"] = declined
+    return consent, set(declined)
+
+
+def _maybe_auto_activate_consent(
+    *,
+    instance_id: str | None = None,
+    version: str | None = None,
+    explicit_action: bool = False,
+) -> None:
+    """当用户未选择或曾选择手动模式，但后来主动安装/接入了浏览器扩展时，自动启用扩展同步模式。"""
+    clean_iid = str(instance_id or "").strip()
+    if not version and (not clean_iid or clean_iid == "default"):
+        return
+    consent, declined_instances = _get_cached_consent_state()
+    if consent == "accepted":
+        return
+    if consent == "declined":
+        # 如果用户刚刚在控制台手动点过「切换为手动导入模式」，对当时已经在线的旧实例不立刻翻回；
+        # 一旦有新装扩展接入（新 instance_id）或在扩展弹窗主动触发同步/导入，即刻自动激活扩展模式。
+        if not explicit_action and clean_iid and clean_iid in declined_instances:
+            return
+    with contextlib.suppress(Exception):
+        save_launcher_prefs({"consent": "accepted", "declined_instances": []})
+        logger.info(
+            "检测到浏览器扩展主动接入（instance=%s, version=%s），已自动启用扩展同步模式",
+            clean_iid or "default",
+            version or "unknown",
+        )
+
+
+def set_extension_consent(consent: str) -> dict[str, Any]:
+    """在控制台手动切换「扩展同步模式 (accepted)」与「手动导入模式 (declined)」。"""
+    norm = str(consent or "").strip().lower()
+    if norm not in ("accepted", "declined"):
+        raise ValueError("consent 仅支持 accepted 或 declined")
+    if norm == "declined":
+        online_ids = [
+            str(item.get("instance_id") or "").strip()
+            for item in get_connected_instances()
+            if str(item.get("instance_id") or "").strip()
+        ]
+        save_launcher_prefs({"consent": "declined", "declined_instances": online_ids})
+        logger.info(
+            "已切换为手动导入模式（declined，记录当前 %d 个在线实例不自动翻回）",
+            len(online_ids),
+        )
+    else:
+        save_launcher_prefs({"consent": "accepted", "declined_instances": []})
+        logger.info("已手动开启扩展同步模式（accepted）")
+    return get_status()
 
 
 def _load_instance_records() -> dict[str, dict[str, Any]]:
@@ -167,6 +254,7 @@ def _ensure_instance(
     version: str | None = None,
     browser_hint: str | None = None,
     browser_label: str | None = None,
+    is_local: bool | None = None,
 ) -> dict[str, Any]:
     iid = (instance_id or "default").strip() or "default"
     inst = _instances.get(iid)
@@ -177,8 +265,11 @@ def _ensure_instance(
             "extension_version": None,
             "browser_hint": None,
             "browser_label": None,
+            "is_local": False,
             "pending_command": None,
             "pending_commands": deque(maxlen=32),
+            "pending_password_sync": None,
+            "pending_reload": None,
             "config_updated": False,
             "wait_event": asyncio.Event(),
         }
@@ -190,6 +281,8 @@ def _ensure_instance(
         inst["browser_hint"] = browser_hint
     if browser_label:
         inst["browser_label"] = browser_label
+    if is_local is not None:
+        inst["is_local"] = bool(is_local)
     return inst
 
 
@@ -199,6 +292,8 @@ def mark_extension_seen(
     browser_hint: str | None = None,
     instance_id: str | None = None,
     browser_label: str | None = None,
+    is_local: bool | None = None,
+    explicit_action: bool = False,
 ) -> None:
     _state["last_seen_at"] = time.time()
     if version:
@@ -210,6 +305,12 @@ def mark_extension_seen(
         version=version,
         browser_hint=browser_hint,
         browser_label=browser_label,
+        is_local=is_local,
+    )
+    _maybe_auto_activate_consent(
+        instance_id=instance_id,
+        version=version,
+        explicit_action=explicit_action,
     )
 
 
@@ -220,6 +321,279 @@ def notify_config_changed() -> None:
         ev = inst.get("wait_event")
         if isinstance(ev, asyncio.Event):
             ev.set()
+
+
+def broadcast_password_sync(new_password: str) -> int:
+    """已废弃：扩展已改为仅限本机直连免密通信，不再向扩展同步管理密码。"""
+    _ = new_password
+    return 0
+
+
+def mark_pending_post_update_reload() -> dict[str, Any]:
+    """在线更新包含扩展变更时落盘标记，重启后旧版扩展首次连接时自动触发一次热重载。"""
+    bundled = get_bundled_extension_versions()
+    now = time.time()
+    payload = {
+        "created_at": now,
+        "expires_at": now + 1800.0,
+        "versions": bundled,
+        "reloaded": [],
+    }
+    _auto_reload_dispatched.clear()
+    path = _pending_reload_path()
+    with contextlib.suppress(Exception):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        tmp.replace(path)
+    return payload
+
+
+def _maybe_pop_post_update_reload(inst: dict[str, Any]) -> dict[str, Any] | None:
+    """检查更新后自动刷新标记：对每个 (instance_id, target_version) 最多下发一次，严防死循环。"""
+    path = _pending_reload_path()
+    if not path.is_file():
+        return None
+    consent, _ = _get_cached_consent_state()
+    if consent != "accepted":
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    now = time.time()
+    expires_at = float(data.get("expires_at") or 0.0)
+    if now > expires_at:
+        with contextlib.suppress(OSError):
+            path.unlink()
+        return None
+
+    versions = data.get("versions") if isinstance(data.get("versions"), dict) else {}
+    hint = str(inst.get("browser_hint") or "").strip().lower()
+    expected_ver = str(
+        (versions.get("firefox") if hint == "firefox" else versions.get("chromium"))
+        or ""
+    ).strip()
+    installed_ver = str(inst.get("extension_version") or "").strip()
+    iid = str(inst.get("instance_id") or "default").strip() or "default"
+    if not expected_ver or not installed_ver or installed_ver == expected_ver:
+        return None
+
+    pair = (iid, expected_ver)
+    token = f"{iid}:{expected_ver}"
+    reloaded_list = [str(x) for x in (data.get("reloaded") or []) if x]
+    if pair in _auto_reload_dispatched or token in reloaded_list:
+        return None
+
+    _auto_reload_dispatched.add(pair)
+    reloaded_list.append(token)
+    data["reloaded"] = reloaded_list[-64:]
+    with contextlib.suppress(Exception):
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        tmp.replace(path)
+
+    logger.info(
+        "检测到更新后旧版扩展接入（%s / %s: v%s -> v%s），已自动下发一次热重载指令",
+        inst.get("browser_label") or hint or "browser",
+        iid,
+        installed_ver,
+        expected_ver,
+    )
+    return {
+        "refresh_requested": False,
+        "config_updated": False,
+        "reload_extension": True,
+        "target_version": expected_ver,
+        "force": False,
+        "reason": "post_update_auto_reload",
+    }
+
+
+def request_extension_reload(
+    *,
+    instance_id: str | None = None,
+    only_mismatched: bool = True,
+) -> dict[str, Any]:
+    """向在线的（默认仅版本不一致的）浏览器扩展下发一键热重载指令。"""
+    now = time.time()
+    bundled = get_bundled_extension_versions()
+    targets: list[dict[str, Any]] = []
+    legacy_targets: list[dict[str, Any]] = []
+    for iid, inst in _instances.items():
+        ts = inst.get("last_seen_at")
+        if not (isinstance(ts, (int, float)) and (now - float(ts)) <= 90.0):
+            continue
+        if instance_id and iid != instance_id:
+            continue
+        hint = str(inst.get("browser_hint") or "").strip().lower()
+        expected_ver = bundled["firefox"] if hint == "firefox" else bundled["chromium"]
+        installed_ver = str(inst.get("extension_version") or "").strip() or None
+        if only_mismatched and expected_ver and installed_ver == expected_ver:
+            continue
+        supports_auto = _version_supports_auto_reload(installed_ver)
+        item_info = {
+            "instance_id": iid,
+            "browser_hint": hint or "chrome",
+            "browser_label": inst.get("browser_label") or hint or "浏览器",
+            "installed_version": installed_ver,
+            "expected_version": expected_ver,
+            "supports_auto_reload": supports_auto,
+            "can_restart_browser": (not supports_auto) and hint in ("edge", "chrome", "chromium"),
+        }
+        if supports_auto:
+            inst["pending_reload"] = {
+                "reload_extension": True,
+                "target_version": expected_ver,
+                "force": True,
+                "reason": "manual_reload",
+                "expires_at": now + 30.0,
+            }
+            ev = inst.get("wait_event")
+            if isinstance(ev, asyncio.Event):
+                ev.set()
+            targets.append(item_info)
+        else:
+            legacy_targets.append(item_info)
+    logger.info(
+        "扩展一键热重载分发完成: 支持热重载=%d, 旧版(<=2.3.4)=%d",
+        len(targets),
+        len(legacy_targets),
+    )
+    if targets and not legacy_targets:
+        msg = f"已向 {len(targets)} 个浏览器扩展发送自动重载指令，请等待 2~3 秒"
+    elif targets and legacy_targets:
+        msg = f"已向 {len(targets)} 个新版扩展发送热重载指令；另有 {len(legacy_targets)} 个旧版扩展（v2.3.4 及以下）需安全重启浏览器或手动点一次重新加载"
+    elif legacy_targets:
+        msg = f"检测到 {len(legacy_targets)} 个旧版扩展（v2.3.4 及以下），请点击「安全重启浏览器升级（保留标签页）」或在扩展管理页手动点一次「重新加载」升级到最新版"
+    else:
+        msg = "当前没有需要重载的在线扩展实例"
+    return {
+        "ok": True,
+        "dispatched_count": len(targets),
+        "legacy_count": len(legacy_targets),
+        "targets": targets,
+        "legacy_targets": legacy_targets,
+        "message": msg,
+    }
+
+
+def restart_browser_for_legacy_extension(
+    *,
+    browser_hint: str,
+    profile_dir: str | None = None,
+) -> dict[str, Any]:
+    """为 v2.3.4 及以下旧版 Chrome / Edge 扩展执行温和重启以从磁盘加载新版 v2.3.5 扩展。
+
+    安全设计：
+    1. 绝不使用强制强杀（避免丢标签页与损坏配置文件），仅发温和关闭信号（CloseMainWindow / SIGTERM / AppleScript quit）；
+    2. 重启时附带 --restore-last-session 自动恢复用户原先打开的全部标签页；
+    3. Firefox 临时加载的扩展重启后会卸载，故明确拒绝自动重启 Firefox 并引导手动重载。
+    """
+    hint = str(browser_hint or "").strip().lower()
+    if hint == "firefox":
+        return {
+            "ok": False,
+            "error": "Firefox 临时加载的扩展在重启浏览器后会被清除，请打开 about:debugging#/runtime/this-firefox 点击「重新载入」升级到 v2.3.5",
+        }
+    if hint not in ("edge", "chrome", "chromium"):
+        return {"ok": False, "error": f"暂不支持自动重启浏览器类型：{hint or '未知'}"}
+
+    exe = find_real_browser_executable("edge" if hint == "edge" else "chrome")
+    if not exe:
+        return {"ok": False, "error": f"未在本机找到 {hint} 浏览器可执行文件"}
+
+    safe_profile: str | None = None
+    if profile_dir:
+        try:
+            safe_profile = _validate_safe_profile_dir(profile_dir)
+        except ValueError:
+            safe_profile = None
+
+    proc_name = "msedge" if hint == "edge" else "chrome"
+    exited_cleanly = False
+
+    try:
+        if sys.platform == "win32":
+            # 温和关闭所有主窗口，绝不强杀（确保 Session Restore 保存全部已打开标签页）
+            ps_script = (
+                f"$procs = Get-Process -Name '{proc_name}' -ErrorAction SilentlyContinue; "
+                "if (-not $procs) { exit 0 }; "
+                "$procs | ForEach-Object { if ($_.MainWindowHandle -ne 0) { [void]$_.CloseMainWindow() } }; "
+                "for ($i = 0; $i -lt 30; $i++) { "
+                f"  if (-not (Get-Process -Name '{proc_name}' -ErrorAction SilentlyContinue)) {{ exit 0 }}; "
+                "  Start-Sleep -Milliseconds 200 "
+                "}; "
+                "exit 2"
+            )
+            res = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps_script],
+                capture_output=True,
+                text=True,
+                timeout=12,
+            )
+            exited_cleanly = res.returncode == 0
+        elif sys.platform == "darwin":
+            app_name = "Microsoft Edge" if hint == "edge" else "Google Chrome"
+            subprocess.run(
+                ["osascript", "-e", f'tell application "{app_name}" to quit'],
+                capture_output=True,
+                timeout=8,
+            )
+            for _ in range(25):
+                chk = subprocess.run(["pgrep", "-x", app_name], capture_output=True)
+                if chk.returncode != 0:
+                    exited_cleanly = True
+                    break
+                time.sleep(0.2)
+        else:
+            linux_bin = Path(exe).name
+            subprocess.run(["pkill", "-TERM", "-x", linux_bin], capture_output=True, timeout=5)
+            for _ in range(25):
+                chk = subprocess.run(["pgrep", "-x", linux_bin], capture_output=True)
+                if chk.returncode != 0:
+                    exited_cleanly = True
+                    break
+                time.sleep(0.2)
+    except Exception as exc:
+        return {"ok": False, "error": f"温和关闭浏览器时出错：{exc}"}
+
+    if not exited_cleanly:
+        return {
+            "ok": False,
+            "still_running": True,
+            "error": (
+                "浏览器未在 6 秒内完全退出（可能有未保存表单弹窗或开启了后台驻留模式）。"
+                "已放弃强杀以保护您的标签页，请手动关闭重开浏览器，或在扩展页点一次「重新加载」。"
+            ),
+        }
+
+    # 重新拉起浏览器并恢复上次全部标签页，此时 Chrome/Edge 会从磁盘全新加载 v2.3.5 扩展
+    launch_args = [exe, "--restore-last-session"]
+    if safe_profile:
+        launch_args.append(f"--profile-directory={safe_profile}")
+    try:
+        subprocess.Popen(
+            launch_args,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception as exc:
+        return {"ok": False, "error": f"浏览器已关闭，但重新拉起失败：{exc}"}
+
+    logger.info("已为旧版扩展执行浏览器温和重启升级: browser=%s, profile=%s", hint, safe_profile or "default")
+    return {
+        "ok": True,
+        "browser_hint": hint,
+        "profile_dir": safe_profile,
+        "message": f"已安全重启 {'Microsoft Edge' if hint == 'edge' else 'Google Chrome'}（已恢复上次标签页），等待扩展回连...",
+    }
 
 
 def is_connected(*, max_age_seconds: float = 90.0) -> bool:
@@ -311,6 +685,80 @@ def _extensions_manage_url(browser_hint: str | None) -> str:
     return "chrome://extensions"
 
 
+def _parse_ext_version_tuple(ver: str | None) -> tuple[int, ...]:
+    raw = str(ver or "").strip().lstrip("vV")
+    if not raw:
+        return ()
+    parts: list[int] = []
+    for seg in raw.split("."):
+        digits = "".join(ch for ch in seg if ch.isdigit())
+        if not digits:
+            break
+        parts.append(int(digits))
+    return tuple(parts)
+
+
+def _version_supports_auto_reload(ver: str | None) -> bool:
+    """v2.3.5 及以上内置 reload_extension 监听，支持免重启一键热重载；v2.3.4 及以下为旧版内核。"""
+    parsed = _parse_ext_version_tuple(ver)
+    if not parsed:
+        return False
+    padded = parsed + (0,) * max(0, 3 - len(parsed))
+    return padded[:3] >= (2, 3, 5)
+
+
+def get_account_extension_bindings(
+    accounts: list[Any] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """查询每个账号是否绑定了本机浏览器扩展（区分扩展同步账号 vs 外部手动导入账号）。"""
+    records = _load_instance_records()
+    profiles = discover_extension_profiles()
+    iid_to_label: dict[str, str] = {}
+    for prof in profiles:
+        disp = str(prof.get("display_name") or prof.get("browser_name") or "").strip()
+        for pid in prof.get("instance_ids") or []:
+            if pid and disp:
+                iid_to_label[str(pid)] = disp
+
+    account_map: dict[str, dict[str, Any]] = {}
+    cookie_map: dict[str, dict[str, Any]] = {}
+    # 优先匹配独立 instance_id，再兜底 legacy "default"
+    for iid, rec in sorted(records.items(), key=lambda kv: kv[0] == "default"):
+        if not isinstance(rec, dict):
+            continue
+        label = iid_to_label.get(iid) or str(
+            rec.get("browser_label") or rec.get("browser_hint") or "浏览器扩展"
+        )
+        info = {
+            "extension_bound": True,
+            "bound_browser_label": label,
+            "bound_instance_id": iid,
+        }
+        for aid in rec.get("account_ids") or []:
+            if aid:
+                account_map.setdefault(str(aid), info)
+        for cid in rec.get("cookie_ids") or []:
+            if cid:
+                cookie_map.setdefault(str(cid), info)
+
+    result: dict[str, dict[str, Any]] = {}
+    for acc in accounts or []:
+        aid = str(getattr(acc, "id", "") or "")
+        if not aid:
+            continue
+        cid = str(getattr(acc, "cookie_id", "") or "")
+        matched = account_map.get(aid) or (cookie_map.get(cid) if cid else None)
+        if matched:
+            result[aid] = dict(matched)
+        else:
+            result[aid] = {
+                "extension_bound": False,
+                "bound_browser_label": None,
+                "bound_instance_id": None,
+            }
+    return result
+
+
 def get_status() -> dict[str, Any]:
     prefs = load_launcher_prefs()
     consent = str(prefs.get("consent") or "").strip().lower() or None
@@ -336,6 +784,7 @@ def get_status() -> dict[str, Any]:
         }
         enriched_connected.append(enriched)
         if is_mismatch:
+            supports_auto = _version_supports_auto_reload(installed_ver)
             mismatched_instances.append(
                 {
                     "instance_id": item.get("instance_id") or "default",
@@ -346,6 +795,8 @@ def get_status() -> dict[str, Any]:
                     "expected_version": expected_ver,
                     "extensions_page_url": _extensions_manage_url(hint),
                     "extension_dir": "extension-firefox" if hint == "firefox" else "extension",
+                    "supports_auto_reload": supports_auto,
+                    "can_restart_browser": (not supports_auto) and hint in ("edge", "chrome", "chromium"),
                 }
             )
 
@@ -354,6 +805,7 @@ def get_status() -> dict[str, Any]:
         expected_ver = bundled["firefox"] if hint == "firefox" else bundled["chromium"]
         installed_ver = str(_state.get("extension_version") or "").strip() or None
         if expected_ver and installed_ver != expected_ver:
+            supports_auto = _version_supports_auto_reload(installed_ver)
             mismatched_instances.append(
                 {
                     "instance_id": "default",
@@ -363,6 +815,8 @@ def get_status() -> dict[str, Any]:
                     "expected_version": expected_ver,
                     "extensions_page_url": _extensions_manage_url(hint),
                     "extension_dir": "extension-firefox" if hint == "firefox" else "extension",
+                    "supports_auto_reload": supports_auto,
+                    "can_restart_browser": (not supports_auto) and hint in ("edge", "chrome", "chromium"),
                 }
             )
 
@@ -400,26 +854,49 @@ async def wait_for_command(
     browser_hint: str | None = None,
     instance_id: str | None = None,
     browser_label: str | None = None,
+    is_local: bool = False,
 ) -> dict[str, Any]:
-    """扩展后台长轮询接口：按 instance_id 分发刷新/配置更新指令。"""
+    """扩展后台长轮询接口：按 instance_id 分发密码同步/热重载/刷新/配置更新指令。"""
     mark_extension_seen(
         version=version,
         browser_hint=browser_hint,
         instance_id=instance_id,
         browser_label=browser_label,
+        is_local=is_local,
     )
     inst = _ensure_instance(
         instance_id,
         version=version,
         browser_hint=browser_hint,
         browser_label=browser_label,
+        is_local=is_local,
     )
 
     def _pop_payload() -> dict[str, Any] | None:
+        now_ts = time.time()
+        # 最高优先级 1：用户在弹窗主动点击「一键自动刷新扩展」下发的热重载指令
+        reload_cmd = inst.get("pending_reload")
+        if isinstance(reload_cmd, dict):
+            inst["pending_reload"] = None
+            exp = float(reload_cmd.get("expires_at") or 0.0)
+            if exp <= 0.0 or now_ts <= exp:
+                return {
+                    "refresh_requested": False,
+                    "config_updated": False,
+                    "reload_extension": True,
+                    "target_version": reload_cmd.get("target_version"),
+                    "force": bool(reload_cmd.get("force", True)),
+                    "reason": str(reload_cmd.get("reason") or "manual_reload"),
+                }
+
+        # 优先级 3：主程序在线更新完成后，旧版扩展首次连回时自动触发一次热重载
+        auto_reload = _maybe_pop_post_update_reload(inst)
+        if auto_reload is not None:
+            return auto_reload
+
         cfg_flag = bool(inst.get("config_updated"))
         queue = inst.get("pending_commands")
         pending: dict[str, Any] | None = None
-        now_ts = time.time()
         if isinstance(queue, deque) and queue:
             while queue:
                 cand = queue.popleft()
@@ -470,6 +947,7 @@ async def wait_for_command(
         browser_hint=browser_hint,
         instance_id=instance_id,
         browser_label=browser_label,
+        is_local=is_local,
     )
     woken = _pop_payload()
     if woken is not None:
@@ -539,11 +1017,23 @@ async def sync_pool_cookies_only(
         probe_account_emails_map,
     )
 
+    reason_lower_pre = (reason or "").strip().lower()
+    is_explicit_popup_sync = reason_lower_pre in {
+        "popup-manual",
+        "popup-refresh",
+        "popup-import-all",
+        "import_all",
+        "console_import_all",
+        "settings-updated",
+        "password-synced",
+        "manual",
+    }
     mark_extension_seen(
         version=version,
         browser_hint=browser_hint,
         instance_id=instance_id,
         browser_label=browser_label,
+        explicit_action=is_explicit_popup_sync,
     )
     service = runtime_state.account_service
     if service is None:
@@ -880,11 +1370,23 @@ async def import_all_from_extension(
         probe_google_accounts_infinite,
     )
 
+    reason_lower_pre = (reason or "").strip().lower()
+    is_explicit_popup_sync = reason_lower_pre in {
+        "popup-manual",
+        "popup-refresh",
+        "popup-import-all",
+        "import_all",
+        "console_import_all",
+        "settings-updated",
+        "password-synced",
+        "manual",
+    }
     mark_extension_seen(
         version=version,
         browser_hint=browser_hint,
         instance_id=instance_id,
         browser_label=browser_label,
+        explicit_action=is_explicit_popup_sync,
     )
     service = runtime_state.account_service
     if service is None:
@@ -1313,12 +1815,12 @@ async def request_refresh(
         elif enforce_owner_only:
             return {
                 "ok": False,
-                "via": "owner_browser_offline",
+                "via": "owner_browser_offline" if matched_iids else "external_manual_account",
                 "needs_login": False,
                 "error": (
                     "该账号所属的浏览器当前未运行或未连接扩展，已跳过后台刷新（绝不会在其他浏览器中操作）"
                     if matched_iids
-                    else "该账号尚未绑定所属浏览器实例，已跳过后台刷新（绝不会在其他浏览器中操作）"
+                    else "该账号为外部手动导入的 Cookie，未绑定本机浏览器扩展，无法使用扩展保活/刷新（可正常调用，过期后请手动重新导入）"
                 ),
             }
 

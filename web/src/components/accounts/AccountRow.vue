@@ -16,6 +16,7 @@ import {
   Mail,
   Tag,
   Check,
+  X,
 } from 'lucide-vue-next'
 import { useAccountsStore } from '@/stores/accounts.ts'
 
@@ -90,6 +91,31 @@ const groupInput = ref('')
 const accountTier = computed(() => {
   return props.account.tier || 'Free'
 })
+
+const isTrialTier = computed(() => {
+  return Boolean(
+    props.account.is_trial
+      && (accountTier.value === 'Pro' || accountTier.value.startsWith('Ultra')),
+  )
+})
+
+const tierDisplayLabel = computed(() => {
+  return isTrialTier.value ? `${accountTier.value} (试用)` : accountTier.value
+})
+
+const unsupportedModelEntries = computed(() => {
+  const raw = props.account.unsupported_models || {}
+  return Object.entries(raw)
+    .filter(([, info]) => info && (info.remaining || 0) > 0)
+    .sort(([a], [b]) => a.localeCompare(b))
+})
+
+function formatRemainingHours(seconds: number): string {
+  if (!seconds || seconds <= 0) return '即将解除'
+  const hours = seconds / 3600
+  if (hours >= 1) return `约 ${hours.toFixed(1)} 小时后自动重测`
+  return `约 ${Math.max(1, Math.ceil(seconds / 60))} 分钟后自动重测`
+}
 
 const isEnabled = computed(() => {
   return props.account.enabled !== false
@@ -186,25 +212,29 @@ async function handleDetectTier() {
           u/{{ account.auth_user }}
         </span>
 
-        <!-- Benefit Tier Badge: Free / Plus / Pro / Ultra -->
+        <!-- Benefit Tier Badge: Free / Plus / Pro / Pro (试用) / Ultra -->
         <button
           type="button"
           class="px-2 py-0.5 rounded-full text-[11px] font-mono font-semibold shrink-0 transition-opacity hover:opacity-80 cursor-pointer"
           :class="[
-            accountTier.startsWith('Ultra')
-              ? 'bg-purple-100 text-purple-800 border border-purple-300'
-              : accountTier === 'Pro'
-                ? 'bg-amber-100 text-amber-800 border border-amber-300'
-                : accountTier === 'Plus'
-                  ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
-                  : 'bg-gray-100 text-gray-600 border border-gray-200/80',
+            isTrialTier
+              ? 'bg-orange-50 text-orange-700 border border-dashed border-orange-400'
+              : accountTier.startsWith('Ultra')
+                ? 'bg-purple-100 text-purple-800 border border-purple-300'
+                : accountTier === 'Pro'
+                  ? 'bg-amber-100 text-amber-800 border border-amber-300'
+                  : accountTier === 'Plus'
+                    ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
+                    : 'bg-gray-100 text-gray-600 border border-gray-200/80',
             { 'opacity-50 cursor-wait': detectingTier },
           ]"
           :disabled="detectingTier"
-          title="点击重新探测此子账号的订阅类型 (Free / Plus / Pro / Ultra)"
+          :title="isTrialTier
+            ? '免费/试用订阅：旗舰付费模型会优先分配给正式付费账号，遇无权模型会自动单模型隔离；点击重新探测订阅类型'
+            : '点击重新探测此子账号的订阅类型 (Free / Plus / Pro / Ultra)'"
           @click="handleDetectTier"
         >
-          {{ detectingTier ? '...' : accountTier }}
+          {{ detectingTier ? '...' : tierDisplayLabel }}
         </button>
 
         <!-- Group Tag / Inline Editor -->
@@ -361,10 +391,10 @@ async function handleDetectTier() {
           </button>
 
           <button
-            v-if="(account.rate_limited || 0) > 0 && !account.session_expired"
+            v-if="((account.rate_limited || 0) > 0 || unsupportedModelEntries.length > 0) && !account.session_expired"
             type="button"
             class="p-1 text-gray-400 hover:text-amber-600 hover:bg-amber-50 rounded-lg transition-colors cursor-pointer"
-            title="清除该账号锁定"
+            title="清除该账号锁定与单模型不支持标记"
             @click="emit('clearCooldown')"
           >
             <RotateCcw class="w-3.5 h-3.5" />
@@ -390,6 +420,27 @@ async function handleDetectTier() {
           </button>
         </div>
       </div>
+    </div>
+
+    <!-- Per-Account Unsupported Models (auto-learned, clickable to clear & retest) -->
+    <div
+      v-if="unsupportedModelEntries.length > 0"
+      class="mt-2 pt-2 border-t border-dashed border-rose-200/70 flex items-center gap-1.5 flex-wrap"
+    >
+      <span class="text-[11px] font-medium text-rose-700 shrink-0">
+        单模型隔离（该号其他模型仍正常可用）：
+      </span>
+      <button
+        v-for="[modelName, info] in unsupportedModelEntries"
+        :key="modelName"
+        type="button"
+        class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-mono bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 transition-colors cursor-pointer"
+        :title="`不支持 ${modelName}（${info.reason || '模型权限/配额为 0'}；${formatRemainingHours(info.remaining)}）。点击可立即解除隔离并重新测试`"
+        @click="emit('clearModel', modelName)"
+      >
+        <span>不支持: {{ modelName }}</span>
+        <X class="w-3 h-3 opacity-70" />
+      </button>
     </div>
 
     <!-- Level 3: Per-Model Independent Quota/Rate Limits -->

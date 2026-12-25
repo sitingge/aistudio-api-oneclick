@@ -9,6 +9,7 @@ import type {
   ExtensionSyncStatus,
 } from '@/types/pool.ts'
 import Button from '@/components/ui/Button.vue'
+import CookieImportModal from '@/components/modals/CookieImportModal.vue'
 import {
   CheckCircle2,
   Download,
@@ -18,6 +19,7 @@ import {
   RefreshCw,
   Save,
   ShieldAlert,
+  Upload,
 } from 'lucide-vue-next'
 
 const toast = useToastStore()
@@ -27,6 +29,8 @@ const extensionStatus = ref<ExtensionSyncStatus | null>(null)
 const browsersData = ref<BrowsersOverviewResponse | null>(null)
 const loading = ref(false)
 const saving = ref(false)
+const switchingConsent = ref(false)
+const importModalOpen = ref(false)
 const formInitialized = ref(false)
 
 const form = ref({
@@ -162,6 +166,26 @@ async function importAllFromBrowsers(instanceId?: string) {
   }
 }
 
+async function toggleExtensionConsentMode() {
+  if (switchingConsent.value) return
+  const nextConsent: 'accepted' | 'declined' =
+    extensionStatus.value?.consent === 'accepted' ? 'declined' : 'accepted'
+  switchingConsent.value = true
+  try {
+    const res = await poolApi.updateExtensionConsent(nextConsent)
+    extensionStatus.value = res.status
+    if (nextConsent === 'accepted') {
+      toast.success('已切换为「扩展同步模式」，本机浏览器安装扩展后将免密自动同步 Cookie')
+    } else {
+      toast.success('已切换为「手动导入模式」，将不再弹出扩展版本提醒；若日后安装扩展会自动重新启用')
+    }
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '切换同步模式失败')
+  } finally {
+    switchingConsent.value = false
+  }
+}
+
 async function openPgAndSync() {
   loading.value = true
   try {
@@ -286,6 +310,19 @@ usePolling(() => void loadAll(false), 15000)
                       : '扩展未连接'
                 }}
               </span>
+              <button
+                v-if="extensionStatus"
+                type="button"
+                class="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-slate-50 hover:bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-600 transition-colors cursor-pointer disabled:opacity-50"
+                :disabled="switchingConsent"
+                @click="toggleExtensionConsentMode"
+              >
+                {{
+                  extensionStatus.consent === 'accepted'
+                    ? '切回手动导入模式'
+                    : '启用扩展同步模式'
+                }}
+              </button>
             </div>
             <p class="mt-0.5 text-xs text-slate-500">
               常规同步与后台续期严格遵循「只更新号池已有账号」；可在 Edge / Chrome / Firefox 多配置文件或火狐多容器中安装扩展，突破单浏览器 10 账号限制。
@@ -296,7 +333,16 @@ usePolling(() => void loadAll(false), 15000)
         <div class="flex flex-wrap items-center gap-2">
           <Button variant="primary" size="sm" :loading="loading" @click="importAllFromBrowsers()">
             <Download class="w-3.5 h-3.5" />
-            <span>一键导入所有 Cookie</span>
+            <span>一键导入扩展 Cookie</span>
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            title="导入不属于本机扩展的其他 Google PG Cookie（可正常调用，仅无法使用扩展自动保活）"
+            @click="importModalOpen = true"
+          >
+            <Upload class="w-3.5 h-3.5" />
+            <span>手动导入外部 Cookie</span>
           </Button>
           <Button variant="outline" size="sm" :loading="loading" @click="openPgAndSync()">
             <ExternalLink class="w-3.5 h-3.5" />
@@ -507,7 +553,23 @@ usePolling(() => void loadAll(false), 15000)
           <tbody class="divide-y divide-slate-100">
             <tr v-for="row in cookieStatus.rows" :key="row.id" class="hover:bg-slate-50/70">
               <td class="px-4 py-2.5">
-                <div class="font-medium text-slate-800">{{ row.email || row.id }}</div>
+                <div class="flex items-center gap-1.5 flex-wrap">
+                  <span class="font-medium text-slate-800">{{ row.email || row.id }}</span>
+                  <span
+                    v-if="row.extension_bound"
+                    class="inline-flex items-center rounded-full border border-emerald-200 bg-emerald-50 px-1.5 py-0.2 text-[10px] font-medium text-emerald-700"
+                    :title="`已绑定本机浏览器扩展：${row.bound_browser_label || '浏览器扩展'}`"
+                  >
+                    扩展保活{{ row.bound_browser_label ? ` · ${row.bound_browser_label}` : '' }}
+                  </span>
+                  <span
+                    v-else
+                    class="inline-flex items-center rounded-full border border-slate-200 bg-slate-100 px-1.5 py-0.2 text-[10px] font-medium text-slate-600"
+                    title="外部手动导入的 Google PG Cookie，未绑定本机浏览器扩展，可正常调用但无法使用扩展自动保活"
+                  >
+                    外部导入 · 无法扩展保活
+                  </span>
+                </div>
                 <div class="text-[11px] font-mono text-slate-400">u/{{ row.auth_user }} · {{ row.id }}</div>
               </td>
               <td class="px-4 py-2.5 whitespace-nowrap text-slate-600 font-mono">
@@ -530,16 +592,29 @@ usePolling(() => void loadAll(false), 15000)
                   class="inline-flex items-center whitespace-nowrap rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[11px] font-medium text-rose-700"
                   :title="row.error || ''"
                 >{{ row.note || row.error || '失效' }}</span>
+                <span v-else-if="!row.extension_bound" class="text-slate-500">外部导入（可正常调用）</span>
                 <span v-else class="text-slate-400">待续期</span>
               </td>
               <td class="px-4 py-2.5 text-right whitespace-nowrap">
                 <div class="inline-flex items-center gap-1.5">
-                  <Button variant="outline" size="sm" :loading="loading" @click="browserRefreshOne(row.id)">
-                    <RefreshCw class="w-3 h-3" /><span>扩展无感知刷新</span>
-                  </Button>
-                  <Button variant="outline" size="sm" @click="browserLoginOne(row.id)">
-                    <KeyRound class="w-3 h-3" /><span>打开 PG 登录</span>
-                  </Button>
+                  <template v-if="row.extension_bound">
+                    <Button variant="outline" size="sm" :loading="loading" @click="browserRefreshOne(row.id)">
+                      <RefreshCw class="w-3 h-3" /><span>扩展无感知刷新</span>
+                    </Button>
+                    <Button variant="outline" size="sm" @click="browserLoginOne(row.id)">
+                      <KeyRound class="w-3 h-3" /><span>打开 PG 登录</span>
+                    </Button>
+                  </template>
+                  <template v-else>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      title="该账号为外部导入 Cookie，无法使用扩展保活，过期后可点此手动重新导入"
+                      @click="importModalOpen = true"
+                    >
+                      <Upload class="w-3 h-3" /><span>重新导入</span>
+                    </Button>
+                  </template>
                   <Button variant="outline" size="sm" :loading="loading" @click="refreshCookiesNow(row.id)">
                     <span>续期</span>
                   </Button>
@@ -550,5 +625,8 @@ usePolling(() => void loadAll(false), 15000)
         </table>
       </div>
     </div>
+
+    <!-- 扩展模式下随时可手动导入外部 Google PG Cookie -->
+    <CookieImportModal v-model="importModalOpen" @imported="loadAll(false)" />
   </div>
 </template>

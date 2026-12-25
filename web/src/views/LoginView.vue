@@ -42,8 +42,16 @@ function lockedMessage(err: unknown): string {
   return err instanceof ApiError && err.status === 429 ? err.detail : ''
 }
 
+function safeRedirectTarget(): string {
+  const raw = typeof route.query.redirect === 'string' ? route.query.redirect.trim() : ''
+  if (raw && raw.startsWith('/') && !raw.startsWith('//') && !raw.includes('\\')) {
+    return raw
+  }
+  return '/'
+}
+
 async function redirectIfAllowed() {
-  const redirect = (route.query.redirect as string) || '/'
+  const redirect = safeRedirectTarget()
   if (authStore.networkUnavailable && !authStore.initialized) return
   if (!authStore.adminAccessAllowed) return
   if (!authStore.authEnabled) {
@@ -121,8 +129,7 @@ async function handleLogin() {
     const ok = await authStore.login(token)
     if (ok) {
       toast.success('登录成功')
-      const redirect = (route.query.redirect as string) || '/'
-      router.replace(redirect)
+      router.replace(safeRedirectTarget())
     } else {
       await authStore.checkAuth()
       if (!authStore.adminAccessAllowed) {

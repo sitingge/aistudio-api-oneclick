@@ -23,11 +23,18 @@ export interface ModelDailyDetail {
   last_limit_badge?: string | null
 }
 
+export interface UnsupportedModelInfo {
+  remaining: number
+  reason?: string
+  until?: string | null
+}
+
 export interface AccountRotationStats {
   name?: string
   email?: string | null
   auth_user?: string
   tier?: string
+  is_trial?: boolean
   enabled?: boolean
   group?: string
   notes?: string
@@ -46,6 +53,7 @@ export interface AccountRotationStats {
   network_avoid_remaining?: number
   cooldown_remaining?: number
   model_cooldowns?: Record<string, number>
+  unsupported_models?: Record<string, UnsupportedModelInfo>
   today_models?: Record<string, ModelDailyDetail>
   tier_default_limit?: number
   model_requests?: Record<string, number>

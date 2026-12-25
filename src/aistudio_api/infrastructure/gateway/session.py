@@ -16,6 +16,7 @@ from aistudio_api.infrastructure.account.cookie_parser import (
     build_makersuite_headers,
     get_auth_user_from_meta,
     get_cookie_id_from_meta,
+    get_is_trial_from_meta,
     get_tier_from_meta,
     load_cookies_from_auth_file,
     parse_raw_cookies,
@@ -38,6 +39,7 @@ class SessionContext:
     auth_user: str = "0"
     auth_file: str | None = None
     tier: str = "Free"
+    is_trial: bool = False
     cookies: dict[str, str] = field(default_factory=dict)
     cookie_id: str = ""
     context_id: int = field(default_factory=itertools.count(1).__next__)
@@ -150,6 +152,7 @@ class GatewaySession:
 
         target_auth_user = get_auth_user_from_meta(auth_file)
         target_tier = get_tier_from_meta(auth_file)
+        target_is_trial = get_is_trial_from_meta(auth_file)
         cookies = load_cookies_from_auth_file(auth_file)
 
         self._auth_file = auth_file
@@ -160,15 +163,17 @@ class GatewaySession:
             auth_user=target_auth_user,
             auth_file=auth_file,
             tier=target_tier,
+            is_trial=target_is_trial,
             cookies=cookies,
             cookie_id=get_cookie_id_from_meta(auth_file),
         )
         self._active_context = new_context
         log.info(
-            "会话已切换: auth_file=%s, u/%s, tier=%s",
+            "会话已切换: auth_file=%s, u/%s, tier=%s%s",
             auth_file,
             target_auth_user,
             target_tier,
+            " (试用)" if target_is_trial else "",
         )
         return new_context
 
@@ -215,6 +220,7 @@ class GatewaySession:
         cookies = active_ctx.cookies
         auth_user = active_ctx.auth_user or "0"
         tier = active_ctx.tier or "Free"
+        is_trial = bool(getattr(active_ctx, "is_trial", False))
 
         if force_recreate:
             proof = await self._signer.generate_snapshot(
@@ -222,6 +228,7 @@ class GatewaySession:
                 cookies=cookies,
                 auth_user=auth_user,
                 tier=tier,
+                is_trial=is_trial,
                 model=model,
                 force_recreate=True,
             )
@@ -231,6 +238,7 @@ class GatewaySession:
                 cookies=cookies,
                 auth_user=auth_user,
                 tier=tier,
+                is_trial=is_trial,
                 model=model,
             )
         dyn_headers = getattr(self._signer, "last_headers", None)
@@ -352,6 +360,7 @@ class GatewaySession:
             body=body,
             auth_user=active_ctx.auth_user,
             tier=active_ctx.tier,
+            is_trial=bool(getattr(active_ctx, "is_trial", False)),
             auth_file=active_ctx.auth_file,
             cookies=active_ctx.cookies,
             expected_cookie_id=active_ctx.cookie_id,
@@ -379,6 +388,7 @@ class GatewaySession:
                 body=body,
                 auth_user=active_ctx.auth_user,
                 tier=active_ctx.tier,
+                is_trial=bool(getattr(active_ctx, "is_trial", False)),
                 auth_file=active_ctx.auth_file,
                 cookies=active_ctx.cookies,
                 expected_cookie_id=active_ctx.cookie_id,

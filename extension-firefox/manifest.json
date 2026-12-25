@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "AI Studio PG · Cookie 同步",
-  "version": "2.3.4",
+  "version": "2.3.6",
   "description": "仿照 Cookie-Editor 仅读取 Google AI Studio (PG) 的登录 Cookie，并无感知同步到本机号池网关（仅更新号池已有账号，支持 Firefox 默认配置与多账号容器）。",
   "browser_specific_settings": {
     "gecko": {
@@ -19,6 +19,10 @@
     "*://*.google.com/*",
     "http://127.0.0.1/*",
     "http://localhost/*"
+  ],
+  "optional_host_permissions": [
+    "http://*/*",
+    "https://*/*"
   ],
   "icons": {
     "16": "icons/icon16.png",

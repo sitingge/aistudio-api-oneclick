@@ -58,6 +58,7 @@ from aistudio_api.domain.errors import (
     AccountVerificationRequiredError,
     AistudioError,
     AuthError,
+    ModelUnavailableForAccountError,
     QuotaErrorInfo,
     RegionNotSupportedError,
     RequestError,
@@ -68,6 +69,7 @@ from aistudio_api.domain.errors import (
     is_quota_counting_503_error,
     is_quota_counting_503_payload,
     is_transient_rpc_error,
+    is_zero_quota_limit_error,
     parse_quota_error_info,
     parse_upstream_grpc_error,
 )
@@ -517,6 +519,55 @@ class Auth403RetryManager:
             "auth_error", model=model, request_ctx=request_ctx
         )
 
+        # 0. 免费/试用 Pro 在付费模型上连续触发 2 次 403：大概率是该试用号无权调用该付费模型，
+        #    直接自动标记该「账号×模型」不支持并秒切其他付费号，避免浪费后续 3 次重签与冷启动。
+        active_acc, failed_id = _request_account(request_ctx)
+        if (
+            self.count >= 2
+            and active_acc is not None
+            and bool(getattr(active_acc, "is_trial", False))
+            and failed_id
+        ):
+            is_paid_target = False
+            try:
+                from aistudio_api.infrastructure.gateway.model_discovery import (
+                    model_discovery,
+                )
+
+                is_paid_target = model_discovery.is_paid_model(model)
+            except Exception:
+                is_paid_target = False
+            if is_paid_target:
+                rotator = runtime_state.rotator
+                if rotator is not None:
+                    rotator.record_model_unsupported(
+                        failed_id,
+                        model,
+                        reason="试用/免费 Pro 账号在付费模型连续触发 403 权限拒绝",
+                    )
+                self.current_prepared = None
+                self.pinned_ctx = None
+                self.force_recreate_signer = False
+                if await try_switch_account(
+                    model=model,
+                    failed_account_id=failed_id,
+                    expected_cookie_id=request_ctx.cookie_id if request_ctx else None,
+                ):
+                    self.count = 0
+                    logger.warning(
+                        "试用 Pro 账号在付费模型 %s 连续 403，已单模型隔离并秒切备用付费账号: %s",
+                        model,
+                        diag,
+                    )
+                    return True
+                raise HTTPException(
+                    403,
+                    detail={
+                        "message": f"当前试用 Pro 账号无法使用付费模型 {model}，且号池中暂无其他可用付费账号（该账号其他模型仍可正常使用）。",
+                        "type": "model_unavailable_for_account",
+                    },
+                ) from exc
+
         # 1. 前 2 次 403: 重放已签名请求
         if self.count <= 2:
             # 本次快照由请求处理器绑定，不读取客户端共享的最近请求。
@@ -699,6 +750,8 @@ def is_network_class_error(exc: Exception) -> bool:
     因此只能计入网络故障分并做「同账号退避 → 再轮询换号」处理。
     但特定高负载 503 仍计入额度且严禁重试，必须排除在外。
     """
+    if isinstance(exc, ModelUnavailableForAccountError):
+        return False
     if isinstance(exc, RegionNotSupportedError):
         return False
     if is_quota_counting_503_error(exc):
@@ -742,6 +795,8 @@ def classify_gemini_error_payload(exc: Exception) -> tuple[int, str, str]:
             "All accounts have expired sessions. Please import fresh cookies.",
             "UNAUTHENTICATED",
         )
+    if isinstance(exc, ModelUnavailableForAccountError):
+        return 403, str(exc), "PERMISSION_DENIED"
     if isinstance(exc, RegionNotSupportedError):
         return 403, str(exc), "PERMISSION_DENIED"
     if isinstance(exc, AuthError):
@@ -1063,6 +1118,44 @@ async def handle_attempt_exception(
             },
         ) from exc
 
+    if isinstance(exc, ModelUnavailableForAccountError):
+        rotator = runtime_state.rotator
+        if rotator is not None and failed_id:
+            rotator.record_model_unsupported(
+                failed_id, target_model, reason=clean_upstream_error_message(str(exc))
+            )
+        logger.warning(
+            "账号 %s 不支持模型 %s，已单模型隔离（不影响该号其他模型）: %s",
+            failed_id or "unknown",
+            target_model,
+            exc,
+        )
+        if not has_yielded_data and await try_switch_account(
+            model=target_model,
+            failed_account_id=failed_id,
+            expected_cookie_id=request_ctx.cookie_id if request_ctx else None,
+        ):
+            shown_failover = (
+                failover_attempt if failover_attempt is not None else attempt
+            ) + 1
+            logger.info(
+                "已自动切换至其他支持模型 %s 的账号重试 (%d/%d)",
+                target_model,
+                shown_failover,
+                MAX_RETRIES,
+            )
+            return True
+        raise HTTPException(
+            403,
+            detail={
+                "message": (
+                    f"号池中当前可用账号均不支持模型 {target_model}"
+                    f"（常见于免费/试用 Pro 无法使用该旗舰模型）：{clean_upstream_error_message(str(exc))}"
+                ),
+                "type": "model_unavailable_for_account",
+            },
+        ) from exc
+
     if isinstance(exc, RegionNotSupportedError):
         # 代理出口地区不受支持与账号本身无关：严禁禁用账号、严禁记 auth_errors、严禁标需验证
         logger.warning(
@@ -1158,8 +1251,6 @@ async def handle_attempt_exception(
             ) from exc
         raise HTTPException(403, detail={"message": str(exc), "type": "auth_error"}) from exc
 
-    if isinstance(exc, RegionNotSupportedError):
-        return 403, str(exc), "PERMISSION_DENIED"
     if isinstance(exc, AuthError):
         logger.warning("账号权限被拒绝 (HTTP 403): %s", exc)
         _record_request_rotator_event(
@@ -1180,7 +1271,14 @@ async def handle_attempt_exception(
         daily_flag = bool(
             quota_info.is_daily or is_daily_quota_message(upstream_detail)
         )
+        zero_quota = is_zero_quota_limit_error(exc)
         runtime_state.record(target_model, "rate_limited")
+        if zero_quota and runtime_state.rotator is not None and failed_id:
+            runtime_state.rotator.record_model_unsupported(
+                failed_id,
+                target_model,
+                reason="上游返回该账号在此模型上的配额上限为 0 (limit=0)",
+            )
         _record_request_rotator_event(
             "rate_limited",
             model=target_model,
@@ -1509,6 +1607,7 @@ async def _do_generate_content(
                     bind_exc,
                     (
                         UsageLimitExceeded,
+                        ModelUnavailableForAccountError,
                         AccountVerificationRequiredError,
                         AccountRestrictedError,
                         SessionExpiredError,
@@ -1726,6 +1825,7 @@ async def _do_generate_content(
                     exc,
                     (
                         UsageLimitExceeded,
+                        ModelUnavailableForAccountError,
                         AccountVerificationRequiredError,
                         AccountRestrictedError,
                         SessionExpiredError,
@@ -3048,6 +3148,7 @@ async def handle_gemini_decisions(
                     exc,
                     (
                         UsageLimitExceeded,
+                        ModelUnavailableForAccountError,
                         AccountVerificationRequiredError,
                         AccountRestrictedError,
                         SessionExpiredError,
@@ -3170,6 +3271,7 @@ async def handle_gemini_count_tokens(
                     exc,
                     (
                         UsageLimitExceeded,
+                        ModelUnavailableForAccountError,
                         AccountVerificationRequiredError,
                         AccountRestrictedError,
                         SessionExpiredError,

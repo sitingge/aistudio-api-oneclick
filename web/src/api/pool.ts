@@ -1,5 +1,6 @@
 import { request } from './client.ts'
 import type {
+  AccessAuditListResponse,
   ActivitySnapshot,
   AccountBrowserOpenResult,
   BackendLogsResponse,
@@ -110,6 +111,69 @@ export const poolApi = {
 
   extensionStatus(): Promise<ExtensionSyncStatus> {
     return request<ExtensionSyncStatus>('/pool/extension/status')
+  },
+
+  reloadExtensions(
+    instanceId?: string,
+    onlyMismatched = true,
+  ): Promise<{
+    ok: boolean
+    dispatched_count: number
+    legacy_count?: number
+    targets: {
+      instance_id: string
+      browser_hint: string
+      browser_label: string
+      installed_version?: string | null
+      expected_version?: string | null
+      supports_auto_reload?: boolean
+      can_restart_browser?: boolean
+    }[]
+    legacy_targets?: {
+      instance_id: string
+      browser_hint: string
+      browser_label: string
+      installed_version?: string | null
+      expected_version?: string | null
+      supports_auto_reload?: boolean
+      can_restart_browser?: boolean
+    }[]
+    message?: string
+  }> {
+    return request('/pool/extension/reload', {
+      method: 'POST',
+      body: JSON.stringify({
+        instance_id: instanceId || null,
+        only_mismatched: onlyMismatched,
+      }),
+    })
+  },
+
+  restartBrowserForLegacyExtension(
+    browserHint: 'edge' | 'chrome' | 'chromium' | 'firefox',
+    profileDir?: string,
+  ): Promise<{
+    ok: boolean
+    still_running?: boolean
+    message?: string
+    error?: string
+  }> {
+    return request('/pool/extension/restart-browser', {
+      method: 'POST',
+      body: JSON.stringify({
+        browser_hint: browserHint,
+        profile_dir: profileDir || null,
+      }),
+    })
+  },
+
+  updateExtensionConsent(
+    consent: 'accepted' | 'declined',
+  ): Promise<{ ok: boolean; status: ExtensionSyncStatus }> {
+    return request<{ ok: boolean; status: ExtensionSyncStatus }>('/pool/extension/consent', {
+      method: 'PUT',
+      body: JSON.stringify({ consent }),
+    })
   },
 
   browsersOverview(): Promise<BrowsersOverviewResponse> {
@@ -260,6 +324,24 @@ export const poolApi = {
 
   clearLogs(): Promise<{ ok: boolean; cleared: number }> {
     return request<{ ok: boolean; cleared: number }>('/pool/logs', { method: 'DELETE' })
+  },
+
+  accessAudit(params?: {
+    limit?: number
+    decision?: 'all' | 'blocked' | 'allowed'
+    scope?: string
+    q?: string
+  }): Promise<AccessAuditListResponse> {
+    const qs = new URLSearchParams()
+    qs.set('limit', String(params?.limit ?? 200))
+    if (params?.decision && params.decision !== 'all') qs.set('decision', params.decision)
+    if (params?.scope && params.scope !== 'all') qs.set('scope', params.scope)
+    if (params?.q && params.q.trim()) qs.set('q', params.q.trim())
+    return request<AccessAuditListResponse>(`/pool/access-audit?${qs.toString()}`)
+  },
+
+  clearAccessAudit(): Promise<{ ok: boolean; cleared: number }> {
+    return request<{ ok: boolean; cleared: number }>('/pool/access-audit', { method: 'DELETE' })
   },
 
   /** 用户确认已完成 Google 身份验证：清除标记并重新启用账号 */

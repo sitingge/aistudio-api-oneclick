@@ -95,6 +95,7 @@ class AccountMeta:
     auth_user: str = "0"
     cookie_id: str | None = None
     tier: str = "Free"
+    is_trial: bool = False
     tier_checked_at: float | None = None
     last_rotated_at: float | None = None
     enabled: bool = True
@@ -125,6 +126,7 @@ class AccountMeta:
             if data.get("cookie_id") is not None
             else None,
             tier=str(data.get("tier") or "Free"),
+            is_trial=bool(data.get("is_trial") or False),
             tier_checked_at=float(str(data["tier_checked_at"]))
             if data.get("tier_checked_at") is not None
             else None,
@@ -447,6 +449,7 @@ class AccountStore:
         auth_user: str = "0",
         cookie_id: str | None = None,
         tier: str = "Free",
+        is_trial: bool | None = None,
         enabled: bool = True,
         group: str = "default",
         notes: str = "",
@@ -457,6 +460,7 @@ class AccountStore:
             now = datetime.now(UTC).isoformat()
             created_at = now
             resolved_tier = tier or "Free"
+            resolved_is_trial: bool | None = is_trial
             resolved_enabled = enabled
             resolved_group = group or "default"
             resolved_notes = notes
@@ -507,6 +511,14 @@ class AccountStore:
             account_dir = _safe_account_dir(self._accounts_dir, account_id)
             safe_id = account_dir.name
             existing_meta = registry.accounts.get(safe_id)
+            if resolved_tier in ("Free", "Plus"):
+                final_is_trial = False
+            elif resolved_is_trial is not None:
+                final_is_trial = bool(resolved_is_trial)
+            elif existing_meta is not None:
+                final_is_trial = bool(getattr(existing_meta, "is_trial", False))
+            else:
+                final_is_trial = False
             meta = AccountMeta(
                 id=safe_id,
                 name=name,
@@ -516,6 +528,7 @@ class AccountStore:
                 auth_user=auth_user,
                 cookie_id=cookie_id or (existing_meta.cookie_id if existing_meta else None),
                 tier=resolved_tier,
+                is_trial=final_is_trial,
                 tier_checked_at=existing_meta.tier_checked_at if existing_meta else None,
                 last_rotated_at=existing_meta.last_rotated_at if existing_meta else None,
                 enabled=resolved_enabled,
@@ -592,9 +605,14 @@ class AccountStore:
             return True
 
     def update_account_tier(
-        self, account_id: str, tier: str, checked_at: float | None = None
+        self,
+        account_id: str,
+        tier: str,
+        checked_at: float | None = None,
+        *,
+        is_trial: bool | None = None,
     ) -> bool:
-        """更新账号的订阅权益等级 (Free / Pro / Ultra / Ultra_20X / Plus)，并持久化 meta.json 与 registry.json。"""
+        """更新账号的订阅权益等级 (Free / Pro / Ultra / Ultra_20X / Plus) 与试用状态，并持久化 meta.json 与 registry.json。"""
         from aistudio_api.infrastructure.account.cookie_parser import (
             normalize_benefit_tier,
         )
@@ -605,8 +623,17 @@ class AccountStore:
             if acc is None:
                 return False
             clean_tier = normalize_benefit_tier(tier)
-            changed = acc.tier != clean_tier
+            if clean_tier in ("Free", "Plus"):
+                next_is_trial = False
+            elif is_trial is not None:
+                next_is_trial = bool(is_trial)
+            else:
+                next_is_trial = bool(getattr(acc, "is_trial", False))
+            tier_changed = acc.tier != clean_tier
+            trial_changed = bool(getattr(acc, "is_trial", False)) != next_is_trial
+            changed = tier_changed or trial_changed
             acc.tier = clean_tier
+            acc.is_trial = next_is_trial
             if checked_at is not None:
                 acc.tier_checked_at = checked_at
             account_dir = _safe_account_dir(self._accounts_dir, acc.id)
@@ -614,7 +641,7 @@ class AccountStore:
             if meta_path.exists():
                 _atomic_write_json(meta_path, acc.to_dict())
             self._save_registry(registry)
-        if changed:
+        if tier_changed:
             _invalidate_model_discovery_cache()
         return changed
 

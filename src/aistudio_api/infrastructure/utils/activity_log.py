@@ -226,6 +226,48 @@ def _is_loopback_ip(ip_str: str | None) -> bool:
         return False
 
 
+_LAN_PRIVATE_V4_NETS: tuple[Any, ...] = ()
+_LAN_PRIVATE_V6_NETS: tuple[Any, ...] = ()
+
+
+def _get_lan_private_nets() -> tuple[tuple[Any, ...], tuple[Any, ...]]:
+    global _LAN_PRIVATE_V4_NETS, _LAN_PRIVATE_V6_NETS
+    if not _LAN_PRIVATE_V4_NETS:
+        import ipaddress
+
+        _LAN_PRIVATE_V4_NETS = (
+            ipaddress.IPv4Network("10.0.0.0/8"),
+            ipaddress.IPv4Network("172.16.0.0/12"),
+            ipaddress.IPv4Network("192.168.0.0/16"),
+            ipaddress.IPv4Network("169.254.0.0/16"),
+        )
+        _LAN_PRIVATE_V6_NETS = (
+            ipaddress.IPv6Network("fc00::/7"),
+            ipaddress.IPv6Network("fe80::/10"),
+        )
+    return _LAN_PRIVATE_V4_NETS, _LAN_PRIVATE_V6_NETS
+
+
+def _is_lan_private_ip(ip_str: str | None) -> bool:
+    """严格判断是否为标准局域网私网 IP（仅 RFC1918 / ULA / Link-Local），避免 Python is_private 误放保留网段，并排除回环与容器 Docker 网桥。"""
+    if not ip_str:
+        return False
+    import ipaddress
+
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    if addr.is_loopback or addr.is_multicast or addr.is_unspecified:
+        return False
+    if _is_docker_bridge_ip(addr):
+        return False
+    v4_nets, v6_nets = _get_lan_private_nets()
+    if isinstance(addr, ipaddress.IPv4Address):
+        return any(addr in net for net in v4_nets)
+    return any(addr in net for net in v6_nets)
+
+
 def _ip_from_forward_headers(headers: Any) -> str | None:
     """按 X-Forwarded-For → X-Real-IP → Forwarded 的顺序取真实来源（仅在直连对端可信时调用）。"""
 
@@ -332,6 +374,25 @@ def is_local_hostname(host_header: str | None) -> bool:
     return _is_loopback_ip(host)
 
 
+def is_local_or_lan_hostname(host_header: str | None) -> bool:
+    """Host 头是否指向本机地址或局域网私网 IP / .local / .lan 主机名（严防公网域名反代透传与 DNS 重绑定）。"""
+    if is_local_hostname(host_header):
+        return True
+    text = str(host_header or "").strip().lower()
+    if not text:
+        return False
+    if text.startswith("["):
+        host = text[1:].partition("]")[0]
+    else:
+        host = text.rsplit(":", 1)[0] if text.count(":") == 1 else text
+    host = host.rstrip(".")
+    if not host:
+        return False
+    if host.endswith((".local", ".lan")):
+        return True
+    return _is_lan_private_ip(host)
+
+
 def is_direct_local_request(request: Any) -> bool:
     """是否为“本机程序直接访问本机地址”。
 
@@ -352,6 +413,26 @@ def is_direct_local_request(request: Any) -> bool:
     if isinstance(scope, dict) and str(scope.get("http_version") or "") == "1.0":
         return False
     return is_local_hostname(headers.get("host"))
+
+
+def is_direct_lan_or_local_request(request: Any) -> bool:
+    """是否为“本机或局域网设备直接连接”（严格排除公网、反向代理、内网穿透隧道与公网域名）。"""
+    if is_direct_local_request(request):
+        return True
+    client = getattr(request, "client", None)
+    raw_peer = str(getattr(client, "host", None) or "")
+    peer_ip = normalize_client_ip(raw_peer) if raw_peer else None
+    if not _is_lan_private_ip(peer_ip):
+        return False
+    headers = getattr(request, "headers", None)
+    if headers is None:
+        return False
+    if any(headers.get(name) for name in _PROXY_HINT_HEADERS):
+        return False
+    scope = getattr(request, "scope", None)
+    if isinstance(scope, dict) and str(scope.get("http_version") or "") == "1.0":
+        return False
+    return is_local_or_lan_hostname(headers.get("host"))
 
 
 def resolve_access_ip(request: Any) -> str:

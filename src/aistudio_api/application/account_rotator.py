@@ -296,6 +296,8 @@ class AccountStats:
     network_avoid_until: float = 0.0
     daily_date_la: str = ""
     daily_models: dict[str, AccountModelDailyStats] = field(default_factory=dict)
+    # 单账号×单模型不支持缓存：clean_model -> {"until": float, "reason": str, "recorded_at": float}
+    unsupported_models: dict[str, dict[str, object]] = field(default_factory=dict)
 
     # 快捷属性，保持调用方代码简洁
     @property
@@ -401,8 +403,82 @@ class AccountStats:
             return False
         return True
 
+    def is_model_unsupported(
+        self, model: str | None, now: float | None = None
+    ) -> bool:
+        """检查该账号是否已自动学习为暂不支持指定模型（精准隔离到单个模型，不连累其他模型）。"""
+        if not model or not self.unsupported_models:
+            return False
+        norm_m = normalize_model_key(model)
+        if not norm_m:
+            return False
+        info = self.unsupported_models.get(norm_m)
+        if not isinstance(info, dict):
+            return False
+        cur = time.time() if now is None else float(now)
+        try:
+            until = float(str(info.get("until") or 0.0))
+        except (ValueError, TypeError):
+            until = 0.0
+        if until > cur:
+            return True
+        self.unsupported_models.pop(norm_m, None)
+        return False
+
+    def record_model_unsupported(
+        self,
+        model: str,
+        reason: str = "",
+        *,
+        duration_seconds: float | None = None,
+    ) -> float:
+        """记录该账号暂不支持指定模型，默认持续至下次每日配额刷新（6~24 小时自动重测）。"""
+        now = time.time()
+        norm_m = normalize_model_key(model)
+        if not norm_m:
+            return now
+        if duration_seconds is not None and duration_seconds > 0:
+            ttl = float(duration_seconds)
+        else:
+            until_reset = get_seconds_until_pacific_midnight(now)
+            ttl = max(21600.0, min(86400.0, until_reset))
+        until = now + ttl
+        self.unsupported_models[norm_m] = {
+            "until": until,
+            "reason": str(reason or "当前账号不支持该模型")[:180],
+            "recorded_at": now,
+        }
+        return until
+
+    def get_active_unsupported_models(
+        self, now: float | None = None
+    ) -> dict[str, dict[str, object]]:
+        """返回仍在有效隔离期内的不支持模型映射，并自动清理过期项。"""
+        cur = time.time() if now is None else float(now)
+        active: dict[str, dict[str, object]] = {}
+        expired: list[str] = []
+        for m_key, info in self.unsupported_models.items():
+            if not isinstance(info, dict):
+                expired.append(m_key)
+                continue
+            try:
+                until = float(str(info.get("until") or 0.0))
+            except (ValueError, TypeError):
+                until = 0.0
+            if until > cur:
+                active[m_key] = {
+                    "remaining": max(1, int(until - cur)),
+                    "reason": str(info.get("reason") or "当前账号不支持该模型"),
+                    "until": datetime.fromtimestamp(until, tz=UTC).isoformat(),
+                }
+            else:
+                expired.append(m_key)
+        for m_key in expired:
+            self.unsupported_models.pop(m_key, None)
+        return active
+
     def is_available(self, model: str | None = None) -> bool:
-        """检查账号在指定模型下是否可用（软限额超标不禁用，仅上游真 429 冷却与有效期内登录态失效不可用）。"""
+        """检查账号在指定模型下是否可用（软限额超标不禁用，仅上游真 429 冷却、单模型不支持与有效期内登录态失效不可用）。"""
         now = time.time()
         if self.is_session_expired_active(now):
             return False
@@ -413,6 +489,8 @@ class AccountStats:
         if global_stats and global_stats.cooldown_until > now:
             return False
         if model:
+            if self.is_model_unsupported(model, now):
+                return False
             for key in self._quota_siblings(model):
                 m_stats = self.daily_models.get(key)
                 if m_stats and m_stats.cooldown_until > now:
@@ -725,6 +803,10 @@ class AccountStats:
         self.session_expired_until = 0.0
         self.session_expired_count = 0
         if model:
+            if not preserve_drip:
+                norm_m = normalize_model_key(model)
+                if norm_m:
+                    self.unsupported_models.pop(norm_m, None)
             for key in self._quota_siblings(model):
                 if key in self.daily_models:
                     st = self.daily_models[key]
@@ -736,6 +818,8 @@ class AccountStats:
                         st.rate_limited = 0
                         st.drip_mode = False
         else:
+            if not preserve_drip:
+                self.unsupported_models.clear()
             for st in self.daily_models.values():
                 if preserve_drip:
                     if st.cooldown_until <= now:
@@ -767,6 +851,7 @@ class AccountStats:
             "daily_models": {
                 m: m_stats.to_dict() for m, m_stats in self.daily_models.items()
             },
+            "unsupported_models": dict(self.unsupported_models),
         }
 
     @classmethod
@@ -830,6 +915,20 @@ class AccountStats:
                     if isinstance(old_model_drips, dict)
                     else False,
                 )
+        raw_unsupported = data.get("unsupported_models")
+        unsupported_models: dict[str, dict[str, object]] = {}
+        now_ts = time.time()
+        if isinstance(raw_unsupported, dict):
+            for m_k, raw_info in raw_unsupported.items():
+                if not isinstance(raw_info, dict):
+                    continue
+                until_val = _as_float(raw_info.get("until"))
+                if until_val > now_ts:
+                    unsupported_models[str(m_k)] = {
+                        "until": until_val,
+                        "reason": str(raw_info.get("reason") or "当前账号不支持该模型")[:180],
+                        "recorded_at": _as_float(raw_info.get("recorded_at")),
+                    }
         return cls(
             account_id=str(data.get("account_id") or ""),
             total_requests=tot_req,
@@ -849,6 +948,7 @@ class AccountStats:
             network_avoid_until=_as_float(data.get("network_avoid_until")),
             daily_date_la=str(data.get("daily_date_la") or get_pacific_date_key()),
             daily_models=daily_models,
+            unsupported_models=unsupported_models,
         )
 
 
@@ -1026,6 +1126,7 @@ class AccountRotator:
                 "email": account.email,
                 "auth_user": account.auth_user,
                 "tier": tier_str,
+                "is_trial": bool(getattr(account, "is_trial", False)),
                 "enabled": account.enabled,
                 "group": account.group,
                 "notes": account.notes,
@@ -1075,6 +1176,7 @@ class AccountRotator:
                 ),
                 "cooldown_remaining": int(stats.get_cooldown_remaining()),
                 "model_cooldowns": model_cooldowns_dict,
+                "unsupported_models": stats.get_active_unsupported_models(),
                 "today_models": today_models_data,
                 "assigned_models": list(assigned_map.get(account.id, [])),
                 "tier_default_limit": resolve_tier_quota_limits(tier_str, None).daily_limit,
@@ -1225,6 +1327,19 @@ class AccountRotator:
         idle_minutes = max(0.0, (now - stats.last_used) / 60.0)
         daily_error_penalty = min(200.0, m_stats.errors * 20.0)
 
+        # 6. 付费旗舰模型优先调度正式付费 Pro/Ultra，试用/免费赠送 Pro 自动降权（仅作软惩罚，池里只剩试用号时仍可兜底）
+        trial_paid_model_penalty = 0.0
+        if model and bool(getattr(account, "is_trial", False)):
+            try:
+                from aistudio_api.infrastructure.gateway.model_discovery import (
+                    model_discovery,
+                )
+
+                if model_discovery.is_paid_model(model):
+                    trial_paid_model_penalty = 600.0
+            except Exception:
+                pass
+
         # 综合成本分：得分越低越优先选派
         return (
             (exhaustion_rate * 1000.0)
@@ -1234,6 +1349,7 @@ class AccountRotator:
             + daily_error_penalty
             + drip_penalty
             + network_penalty
+            + trial_paid_model_penalty
             + stickiness_bonus
             - min(100.0, idle_minutes * 0.5)
         )
@@ -1272,7 +1388,7 @@ class AccountRotator:
         all_assigned_ids: set[str],
         designated_tiers: set[str],
         order_index: dict[str, int],
-    ) -> tuple[int, int, int, int, int, int, float]:
+    ) -> tuple[int, int, int, int, int, int, int, float]:
         """实验性切号优先级排序键（值越小越优先）：
 
         1. 指定模型请求：
@@ -1335,6 +1451,17 @@ class AccountRotator:
             eff_tier_rank = tier_rank if prefer_free else 0
 
         net_rank = 1 if stats.is_network_avoided() else 0
+        trial_rank = 0
+        if model and bool(getattr(account, "is_trial", False)):
+            try:
+                from aistudio_api.infrastructure.gateway.model_discovery import (
+                    model_discovery,
+                )
+
+                if model_discovery.is_paid_model(model):
+                    trial_rank = 1
+            except Exception:
+                pass
         # 同一优先桶内：当前活跃账号未耗尽且健康时保持粘性，避免反复横跳；否则按账号顺序稳定承接直到用完再切下一个
         stick_rank = (
             0
@@ -1343,12 +1470,22 @@ class AccountRotator:
                 and account.id == current_account_id
                 and not exhausted
                 and net_rank == 0
+                and trial_rank == 0
             )
             else 1
         )
         ord_rank = order_index.get(account.id, 999999)
         score = self._score_candidate(account, stats, model, current_account_id)
-        return (bucket, sub_rank, eff_tier_rank, net_rank, stick_rank, ord_rank, score)
+        return (
+            bucket,
+            sub_rank,
+            eff_tier_rank,
+            trial_rank,
+            net_rank,
+            stick_rank,
+            ord_rank,
+            score,
+        )
 
     async def get_next_account(
         self,
@@ -1646,6 +1783,31 @@ class AccountRotator:
                     account_id,
                     marked_siblings,
                 )
+        self.save_state()
+
+    def record_model_unsupported(
+        self,
+        account_id: str,
+        model: str,
+        reason: str = "",
+        *,
+        duration_seconds: float | None = None,
+    ) -> None:
+        """记录指定账号暂不支持指定模型（精准隔离该模型，不影响该号其他模型）。"""
+        if not account_id or not model:
+            return
+        stats = self._stats.setdefault(account_id, AccountStats(account_id=account_id))
+        until = stats.record_model_unsupported(
+            model, reason, duration_seconds=duration_seconds
+        )
+        rem_hours = max(0.1, (until - time.time()) / 3600.0)
+        logger.warning(
+            "账号 %s 已自动标记暂不支持模型 %s（隔离约 %.1f 小时，其他模型不受影响；原因：%s）",
+            account_id,
+            normalize_model_key(model),
+            rem_hours,
+            reason or "模型权益/权限不足",
+        )
         self.save_state()
 
     def clear_cooldown(

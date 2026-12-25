@@ -120,6 +120,7 @@ def record_error(
     account_id: str | None = None,
     auth_user: str | None = None,
     account_email: str | None = None,
+    client_ip: str | None = None,
     method: str = "POST",
     duration_ms: float | None = None,
     detail: Any = None,
@@ -138,6 +139,12 @@ def record_error(
     auth_user = auth_user or ctx.get("auth_user")
     account_email = account_email or ctx.get("account_email")
     model = model or ctx.get("model")
+    if not client_ip:
+        with suppress(Exception):
+            from aistudio_api.infrastructure.utils import activity_log
+
+            req_ctx = activity_log.current_request_context()
+            client_ip = req_ctx.get("client_ip") or None
     error_id = f"err_{secrets.token_hex(6)}"
     record: dict[str, Any] = {
         "id": error_id,
@@ -152,6 +159,7 @@ def record_error(
         "account_id": _safe_utf8(account_id),
         "auth_user": _safe_utf8(auth_user),
         "account_email": _safe_utf8(account_email),
+        "client_ip": _safe_utf8(client_ip),
         "duration_ms": round(duration_ms, 1) if duration_ms is not None else None,
         "source": source,
         "upstream_body": _clip(upstream_body),

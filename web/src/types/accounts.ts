@@ -9,6 +9,7 @@ export interface Account {
   auth_user: string
   cookie_id?: string | null
   tier?: string
+  is_trial?: boolean
   enabled: boolean
   group: string
   notes?: string

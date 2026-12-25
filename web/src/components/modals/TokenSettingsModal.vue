@@ -29,7 +29,8 @@ watch(
 )
 
 function handleSave() {
-  authStore.updateToken(inputToken.value)
+  const pwd = inputToken.value.trim()
+  authStore.updateToken(pwd)
   toast.success('管理控制台访问密码已保存')
   emit('update:modelValue', false)
 }

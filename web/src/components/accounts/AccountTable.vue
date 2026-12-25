@@ -56,7 +56,8 @@ const filteredAccounts = computed<AccountWithStats[]>(() => {
     const inId = acc.id.toLowerCase().includes(kw)
     const inAuthUser = `u/${acc.auth_user}`.toLowerCase().includes(kw) || acc.auth_user === kw
     const inTier = (acc.tier || 'free').toLowerCase().includes(kw)
-    return inName || inEmail || inId || inAuthUser || inTier
+    const inTrial = Boolean(acc.is_trial) && ('试用'.includes(kw) || 'trial'.includes(kw))
+    return inName || inEmail || inId || inAuthUser || inTier || inTrial
   })
 })
 

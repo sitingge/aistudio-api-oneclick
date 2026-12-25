@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 from .jspb_utils import normalize_sparse_jspb
 from .quota_error_parser import QuotaErrorInfo, parse_quota_error_info
@@ -30,6 +31,10 @@ class AccountRestrictedError(AuthError):
 
 class RegionNotSupportedError(AistudioError):
     """当前出口代理节点地区不受 Google AI Studio 支持（与账号本身无关，绝不禁用账号）。"""
+
+
+class ModelUnavailableForAccountError(AistudioError):
+    """当前账号的订阅权益/权限不支持调用该具体模型（仅隔离该账号×该模型，不连累该号其他模型）。"""
 
 
 class StaleSessionError(AistudioError):
@@ -224,6 +229,67 @@ def is_account_restricted_payload(text: str) -> bool:
     )
 
 
+_ZERO_QUOTA_LIMIT_RE = re.compile(
+    r"(?:\bquota\s+limit\s+(?:is|=)\s*0\b|\blimit\s*(?:of|:|is|=)\s*0\b(?!\.\d)|\bfree_tier_requests\b[^.\n]{0,40}\blimit\s*:\s*0\b)",
+    re.IGNORECASE,
+)
+
+
+def is_model_unavailable_for_account_payload(text: str) -> bool:
+    """识别上游明确拒绝当前账号使用指定模型的权限/权益错误（绝不误伤普通 WAA 403 或瞬时路由 404）。"""
+    if not text:
+        return False
+    if (
+        is_region_restricted_payload(text)
+        or is_account_verification_required_payload(text)
+        or is_account_restricted_payload(text)
+    ):
+        return False
+    lower = text.lower()
+    if "ambiguous request for service" in lower:
+        return False
+    hints = (
+        "not available for your",
+        "not available on your",
+        "unavailable for your",
+        "does not have access to this model",
+        "do not have access to this model",
+        "no access to this model",
+        "no access to model",
+        "model is not available for",
+        "model is not supported for your",
+        "model is not enabled for your",
+        "not eligible for this model",
+        "not entitled to access",
+        "not entitled to use",
+        "requires a paid",
+        "requires google ai pro",
+        "requires google ai ultra",
+        "requires a google ai",
+        "requires subscription",
+        "paid subscription required",
+        "paid plan required",
+        "upgrade to google ai",
+        "upgrade your plan",
+        "restricted to paid",
+        "not available for trial",
+        "trial accounts cannot",
+        "access to this model is restricted",
+    )
+    return any(h in lower for h in hints)
+
+
+def is_zero_quota_limit_error(exc: UsageLimitExceeded) -> bool:
+    """识别 429 配额错误中明确标明上限为 0（例如免费/试用号在该模型上 limit: 0）的情况。"""
+    quota_info = getattr(exc, "quota_info", None)
+    if quota_info is not None:
+        limit_val = getattr(quota_info, "limit_value", None)
+        if limit_val is not None and limit_val == 0:
+            return True
+    raw_text = f"{exc}\n{getattr(exc, 'raw_body', '') or ''}"
+    return bool(_ZERO_QUOTA_LIMIT_RE.search(raw_text))
+
+
 def is_quota_counting_503_payload(text: str) -> bool:
     """识别计入账号额度的上游高负载 503 报错文本。"""
     if not text:
@@ -287,7 +353,24 @@ def classify_error(
             body
         ):
             return AccountRestrictedError(f"账号服务受限 (HTTP 403): {clean_msg}")
+        if is_model_unavailable_for_account_payload(
+            clean_msg
+        ) or is_model_unavailable_for_account_payload(body):
+            return ModelUnavailableForAccountError(
+                f"当前账号无权使用该模型 (HTTP 403): {clean_msg}"
+            )
         return AuthError(f"权限被拒绝 (HTTP 403): {clean_msg}")
+    if (
+        not is_html
+        and effective_status in (400, 404)
+        and (
+            is_model_unavailable_for_account_payload(clean_msg)
+            or is_model_unavailable_for_account_payload(body)
+        )
+    ):
+        return ModelUnavailableForAccountError(
+            f"当前账号无权使用该模型 (HTTP {effective_status}): {clean_msg}"
+        )
     if is_html:
         return TransportError(f"上游返回 HTML 错误页 (HTTP {status})")
     return RequestError(effective_status, clean_msg)

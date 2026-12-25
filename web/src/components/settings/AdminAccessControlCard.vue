@@ -90,7 +90,7 @@ async function handleSavePassword() {
     currentPwdInput.value = ''
     newPwdInput.value = ''
     confirmPwdInput.value = ''
-    toast.success('Web 后台登录密码已生效。请同步修改浏览器扩展弹窗里的「管理密码」，否则扩展会断开')
+    toast.success('Web 后台登录密码已生效（仅保护控制台登录，不影响本机扩展正常同步）')
   } catch (err: unknown) {
     toast.error(err instanceof Error ? err.message : '保存后台密码失败')
   } finally {
@@ -119,7 +119,7 @@ async function handleClearPassword() {
     currentPwdInput.value = ''
     newPwdInput.value = ''
     confirmPwdInput.value = ''
-    toast.success('已清除后台登录密码，现在可直接免密进入控制台')
+    toast.success('已清除 Web 后台登录密码并恢复免密进入（仅本机或白名单 IP 可免密访问）')
   } catch (err: unknown) {
     toast.error(err instanceof Error ? err.message : '清除后台密码失败')
   } finally {
@@ -362,7 +362,7 @@ onMounted(() => {
             不设密码时只有本机能直接进入后台，其他设备一律拦截；设置后访问管理后台必须输入密码（至少 {{ MIN_PASSWORD_LENGTH }} 位，支持中英文与符号，仅以加盐哈希保存在本机 <code class="font-mono">data/admin_access.json</code>）。清除密码只能在运行服务的电脑上操作。
           </p>
           <p class="text-[11px] text-amber-700 dark:text-amber-300">
-            设置或修改密码后，请在浏览器扩展「AI Studio PG · Cookie 同步」弹窗的「管理密码」里填写同一密码，否则扩展无法继续同步。
+            后台登录密码仅用于保护 Web 管理控制台，本机专用浏览器扩展采用本机直连免密通信，修改密码或遭遇外部攻击时均不会影响扩展同步。
           </p>
           <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
             <input

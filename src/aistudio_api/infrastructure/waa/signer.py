@@ -116,6 +116,7 @@ class LocalIpcProofSigner:
         cookies: dict[str, str],
         auth_user: str = "0",
         tier: str | None = None,
+        is_trial: bool = False,
         model: str = "models/gemini-3.7-flash",
         prompt: str = "",
         wire_contents: list[Any] | None = None,
@@ -127,7 +128,7 @@ class LocalIpcProofSigner:
         if not cookie_header:
             raise ValueError("Cannot mint proof: cookies are empty")
 
-        g1_tier = get_tier_header_value(tier) or "TIER0"
+        g1_tier = get_tier_header_value(tier, is_trial=is_trial) or "TIER0"
         normalized_model = model if model.startswith("models/") else f"models/{model}"
 
         payload: dict[str, object] = {
@@ -284,6 +285,7 @@ class WaaSigner:
         cookies: dict[str, str],
         auth_user: str = "0",
         tier: str = "Free",
+        is_trial: bool = False,
         model: str = "models/gemini-3.7-flash",
         force_recreate: bool = False,
     ) -> tuple[str, dict[str, str]]:
@@ -293,6 +295,7 @@ class WaaSigner:
             cookies=cookies,
             auth_user=auth_user,
             tier=tier,
+            is_trial=is_trial,
             model=model,
             force_recreate=force_recreate,
         )
@@ -304,6 +307,7 @@ class WaaSigner:
         cookies: dict[str, str],
         auth_user: str = "0",
         tier: str = "Free",
+        is_trial: bool = False,
         model: str = "models/gemini-3.7-flash",
         force_recreate: bool = False,
     ) -> str:
@@ -321,6 +325,7 @@ class WaaSigner:
             cookies=cookies,
             auth_user=auth_user,
             tier=tier,
+            is_trial=is_trial,
             model=model,
             prompt=prompt,
             wire_contents=wire_contents,

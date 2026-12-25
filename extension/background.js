@@ -13,10 +13,11 @@ const DEFAULT_BASE_URL = 'http://127.0.0.1:8080'
 const ALARM_SYNC = 'aistudio-pg-periodic-sync'
 const ALARM_KEEPALIVE = 'aistudio-pg-bridge-keepalive'
 const DEFAULT_INTERVAL_MINUTES = 30
-const EXTENSION_VERSION = '2.3.4'
+const EXTENSION_VERSION = '2.3.6'
 const PASSIVE_MIN_COOLDOWN_MS = 60_000
 
 let pollLoopRunning = false
+let remoteAuthPaused = false
 let passiveSyncTimer = null
 let passiveSyncReason = ''
 let lastPassivePushAt = 0
@@ -25,6 +26,105 @@ let lastKnownAnchor = ''
 let skippedUnmatchedAnchor = ''
 let refreshingNow = false
 const silentTempTabIds = new Set()
+
+function isLocalGatewayUrl(urlStr) {
+  if (!urlStr || typeof urlStr !== 'string') return true
+  try {
+    const parsed = new URL(urlStr.trim())
+    const host = (parsed.hostname || '').toLowerCase()
+    return host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1'
+  } catch {
+    return false
+  }
+}
+
+function encodeHeaderToken(token) {
+  if (!token) return ''
+  let asciiOnly = true
+  for (let i = 0; i < token.length; i += 1) {
+    if (token.charCodeAt(i) > 0x7f) {
+      asciiOnly = false
+      break
+    }
+  }
+  if (asciiOnly) return token
+  const bytes = new TextEncoder().encode(token)
+  let out = ''
+  for (let i = 0; i < bytes.length; i += 1) {
+    out += String.fromCharCode(bytes[i])
+  }
+  return out
+}
+
+function buildGatewayHeaders(settings, extra = {}) {
+  const headers = { ...extra }
+  // 本机直连免密通信（绝不发送管理密码，也不受后台锁定影响）；
+  // 仅当目标地址为其他设备/远程网关时，才附带远程管理密码。
+  if (!settings.isLocal && settings.remotePassword) {
+    headers.Authorization = `Bearer ${encodeHeaderToken(settings.remotePassword)}`
+  }
+  return headers
+}
+
+async function setRemoteAuthPaused(paused, message = '') {
+  remoteAuthPaused = Boolean(paused)
+  if (remoteAuthPaused) {
+    pollLoopRunning = false
+    const errMsg =
+      message ||
+      '向其他设备推送 Cookie 必须填写正确的目标网关管理密码（已暂停同步，修改密码或改回本机地址后自动恢复）'
+    await chrome.storage.local.set({
+      remoteAuthPaused: true,
+      remoteAuthError: errMsg,
+      lastResult: {
+        ok: false,
+        loggedIn: true,
+        at: Date.now(),
+        message: errMsg,
+      },
+    })
+    await updateBadge('!', '#dc2626')
+  } else {
+    await chrome.storage.local.set({
+      remoteAuthPaused: false,
+      remoteAuthError: '',
+    })
+  }
+}
+
+async function triggerExtensionReload(cmd = {}) {
+  const target = String(cmd?.target_version || '').trim()
+  const force = Boolean(cmd?.force)
+  try {
+    const stored = await chrome.storage.local.get(['lastAutoReload'])
+    const prev = stored.lastAutoReload
+    if (
+      !force &&
+      prev &&
+      prev.target === target &&
+      Date.now() - Number(prev.at || 0) < 30_000
+    ) {
+      return
+    }
+    await chrome.storage.local.set({
+      lastAutoReload: { target, at: Date.now() },
+    })
+  } catch {
+    // 忽略存储写入异常
+  }
+  pollLoopRunning = false
+  try {
+    const runtimeApi =
+      typeof browser !== 'undefined' && browser?.runtime?.reload
+        ? browser.runtime
+        : chrome.runtime
+    if (runtimeApi && typeof runtimeApi.reload === 'function') {
+      runtimeApi.reload()
+    }
+  } catch (err) {
+    console.warn('[pg-cookie-sync] 自动重载扩展失败', err)
+  }
+}
 
 function detectBrowserHint() {
   const ua = (navigator.userAgent || '').toLowerCase()
@@ -62,6 +162,7 @@ async function getSettings() {
   const stored = await chrome.storage.local.get([
     'baseUrl',
     'endpoint',
+    'remotePassword',
     'webPassword',
     'intervalMinutes',
     'autoEnabled',
@@ -71,41 +172,22 @@ async function getSettings() {
     baseUrl = String(stored.endpoint).replace(/\/pool\/.*$/, '')
   }
   baseUrl = (baseUrl || DEFAULT_BASE_URL).replace(/\/+$/, '')
+  const isLocal = isLocalGatewayUrl(baseUrl)
   const interval = Number(stored.intervalMinutes)
+  // 兼容旧版远程用户曾填在 webPassword 里的密码（本机地址自动忽略）
+  const rawRemotePwd =
+    stored.remotePassword !== undefined
+      ? stored.remotePassword
+      : !isLocal && stored.webPassword
+        ? stored.webPassword
+        : ''
   return {
     baseUrl,
-    webPassword: stored.webPassword ? String(stored.webPassword) : '',
+    isLocal,
+    remotePassword: rawRemotePwd ? String(rawRemotePwd).trim() : '',
     intervalMinutes: interval >= 1 && interval <= 240 ? interval : DEFAULT_INTERVAL_MINUTES,
     autoEnabled: stored.autoEnabled !== false,
   }
-}
-
-function encodeHeaderToken(token) {
-  if (!token) return ''
-  // 浏览器 fetch Headers 仅接受 ISO-8859-1 字节串；对含中文/Unicode 密码按 UTF-8 字节编码，
-  // 后端按 latin-1 还原即可无损校验中文管理密码。
-  let asciiOnly = true
-  for (let i = 0; i < token.length; i += 1) {
-    if (token.charCodeAt(i) > 0x7f) {
-      asciiOnly = false
-      break
-    }
-  }
-  if (asciiOnly) return token
-  const bytes = new TextEncoder().encode(token)
-  let out = ''
-  for (let i = 0; i < bytes.length; i += 1) {
-    out += String.fromCharCode(bytes[i])
-  }
-  return out
-}
-
-function buildAuthHeaders(webPassword, extra = {}) {
-  const headers = { ...extra }
-  if (webPassword) {
-    headers.Authorization = `Bearer ${encodeHeaderToken(webPassword)}`
-  }
-  return headers
 }
 
 function parseEmailsFromOgsHtml(htmlText, defaultAuthUser = '0') {
@@ -349,11 +431,23 @@ function isPassiveSyncReason(reason) {
 
 async function pushCookiesToGateway(reason = 'manual', requestId = null) {
   const passive = isPassiveSyncReason(reason) && !requestId
-  const [{ baseUrl, webPassword }, identity, items] = await Promise.all([
+  const [settings, identity, items] = await Promise.all([
     getSettings(),
     ensureIdentity(),
     collectGooglePgCookies(),
   ])
+  const { baseUrl } = settings
+  if (!settings.isLocal) {
+    if (!settings.remotePassword) {
+      await setRemoteAuthPaused(true, '向其他设备推送 Cookie 必须先填写目标网关的管理密码')
+      return { ok: false, skipped: true, remoteAuthPaused: true }
+    }
+    if (passive && remoteAuthPaused) {
+      return { ok: false, skipped: true, remoteAuthPaused: true }
+    }
+  } else if (remoteAuthPaused) {
+    await setRemoteAuthPaused(false)
+  }
   const loggedIn = hasCoreLoginCookies(items)
   const coreAnchor = extractCoreAnchor(items)
   const coreFingerprint = buildCoreCookieFingerprint(items)
@@ -399,7 +493,7 @@ async function pushCookiesToGateway(reason = 'manual', requestId = null) {
   try {
     const resp = await fetch(`${baseUrl}/pool/extension/sync`, {
       method: 'POST',
-      headers: buildAuthHeaders(webPassword, { 'Content-Type': 'application/json' }),
+      headers: buildGatewayHeaders(settings, { 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         cookies: items,
         source_url: TARGET_PG_URL,
@@ -414,6 +508,17 @@ async function pushCookiesToGateway(reason = 'manual', requestId = null) {
     })
     if (!resp.ok) {
       const errText = await resp.text().catch(() => `HTTP ${resp.status}`)
+      if (!settings.isLocal && (resp.status === 401 || resp.status === 403 || resp.status === 429)) {
+        await setRemoteAuthPaused(
+          true,
+          resp.status === 403
+            ? '远程目标网关拒绝接入（请确认目标网关已设置后台管理密码且允许当前 IP）'
+            : resp.status === 429
+              ? '远程目标网关触发频率限制，已暂停推送'
+              : '远程目标网关管理密码不正确，已暂停推送',
+        )
+        return { ok: false, status: resp.status, remoteAuthPaused: true, error: errText }
+      }
       await chrome.storage.local.set({
         lastResult: {
           ok: false,
@@ -424,6 +529,9 @@ async function pushCookiesToGateway(reason = 'manual', requestId = null) {
       })
       await updateBadge('!', '#dc2626')
       return { ok: false, status: resp.status, error: errText }
+    }
+    if (remoteAuthPaused) {
+      await setRemoteAuthPaused(false)
     }
 
     const data = await resp.json()
@@ -483,7 +591,12 @@ async function importAllCookiesToGateway({
   namePrefix = 'Google Account',
   group = 'default',
 } = {}) {
-  const [{ baseUrl, webPassword }, identity] = await Promise.all([getSettings(), ensureIdentity()])
+  const [settings, identity] = await Promise.all([getSettings(), ensureIdentity()])
+  const { baseUrl } = settings
+  if (!settings.isLocal && !settings.remotePassword) {
+    await setRemoteAuthPaused(true, '向其他设备推送 Cookie 必须先填写目标网关的管理密码')
+    return { ok: false, skipped: true, remoteAuthPaused: true }
+  }
   try {
     await fetch(TARGET_PG_REFRESH_URL, {
       method: 'GET',
@@ -515,7 +628,7 @@ async function importAllCookiesToGateway({
   try {
     const resp = await fetch(`${baseUrl}/pool/extension/import-all`, {
       method: 'POST',
-      headers: buildAuthHeaders(webPassword, { 'Content-Type': 'application/json' }),
+      headers: buildGatewayHeaders(settings, { 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         stores,
         name_prefix: namePrefix,
@@ -530,8 +643,15 @@ async function importAllCookiesToGateway({
     })
     if (!resp.ok) {
       const errText = await resp.text().catch(() => `HTTP ${resp.status}`)
+      if (!settings.isLocal && (resp.status === 401 || resp.status === 403 || resp.status === 429)) {
+        await setRemoteAuthPaused(true, '远程目标网关管理密码校验失败或拒绝接入，已暂停推送')
+        return { ok: false, status: resp.status, remoteAuthPaused: true, error: errText }
+      }
       await updateBadge('!', '#dc2626')
       return { ok: false, status: resp.status, error: errText }
+    }
+    if (remoteAuthPaused) {
+      await setRemoteAuthPaused(false)
     }
     const data = await resp.json()
     skippedUnmatchedAnchor = ''
@@ -559,10 +679,12 @@ async function importAllCookiesToGateway({
 async function reportRefreshResult(requestId, ok, loggedIn, message) {
   if (!requestId) return
   try {
-    const [{ baseUrl, webPassword }, identity] = await Promise.all([getSettings(), ensureIdentity()])
+    const [settings, identity] = await Promise.all([getSettings(), ensureIdentity()])
+    const { baseUrl } = settings
+    if (!settings.isLocal && !settings.remotePassword) return
     await fetch(`${baseUrl}/pool/extension/report`, {
       method: 'POST',
-      headers: buildAuthHeaders(webPassword, { 'Content-Type': 'application/json' }),
+      headers: buildGatewayHeaders(settings, { 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         request_id: requestId,
         ok,
@@ -733,31 +855,39 @@ async function performSilentPgRefresh({ forceTab = false, reason = 'refresh', re
 
 async function resolveIntervalAndEnsureAlarm(forceReset = false) {
   const settings = await getSettings()
-  const { baseUrl, webPassword } = settings
+  const { baseUrl } = settings
   let effectiveMinutes = settings.intervalMinutes
   let autoEnabled = settings.autoEnabled
 
-  try {
-    const resp = await fetch(`${baseUrl}/pool/cookies`, {
-      method: 'GET',
-      headers: buildAuthHeaders(webPassword),
-    })
-    if (resp.ok) {
-      const data = await resp.json()
-      const mins = Number(data?.config?.extension_interval_minutes)
-      const enabled = data?.config?.enabled !== false
-      autoEnabled = enabled
-      if (mins >= 1 && mins <= 240) {
-        effectiveMinutes = mins
-      }
-      await chrome.storage.local.set({
-        intervalMinutes: effectiveMinutes,
-        autoEnabled,
-        gatewayReachable: true,
+  if (settings.isLocal || settings.remotePassword) {
+    try {
+      const resp = await fetch(`${baseUrl}/pool/extension/config`, {
+        method: 'GET',
+        headers: buildGatewayHeaders(settings),
+        cache: 'no-store',
       })
+      if (!settings.isLocal && (resp.status === 401 || resp.status === 403 || resp.status === 429)) {
+        await setRemoteAuthPaused(true, '远程目标网关管理密码不正确或拒绝接入，已暂停同步')
+      } else if (resp.ok) {
+        if (remoteAuthPaused) {
+          await setRemoteAuthPaused(false)
+        }
+        const data = await resp.json()
+        const mins = Number(data?.config?.extension_interval_minutes)
+        const enabled = data?.config?.enabled !== false
+        autoEnabled = enabled
+        if (mins >= 1 && mins <= 240) {
+          effectiveMinutes = mins
+        }
+        await chrome.storage.local.set({
+          intervalMinutes: effectiveMinutes,
+          autoEnabled,
+          gatewayReachable: true,
+        })
+      }
+    } catch {
+      // 网关离线时保留本地配置
     }
-  } catch {
-    // 网关离线时保留本地配置
   }
 
   if (!autoEnabled) {
@@ -783,13 +913,27 @@ async function resolveIntervalAndEnsureAlarm(forceReset = false) {
 
 async function startLongPollLoop() {
   if (pollLoopRunning) return
+  const preSettings = await getSettings()
+  if (!preSettings.isLocal && (!preSettings.remotePassword || remoteAuthPaused)) {
+    return
+  }
   pollLoopRunning = true
   try {
     while (pollLoopRunning) {
-      const [{ baseUrl, webPassword }, identity] = await Promise.all([
+      const [settings, identity] = await Promise.all([
         getSettings(),
         ensureIdentity(),
       ])
+      const { baseUrl } = settings
+      if (!settings.isLocal) {
+        if (!settings.remotePassword) {
+          await setRemoteAuthPaused(true, '向其他设备推送 Cookie 必须先填写目标网关的管理密码')
+          break
+        }
+        if (remoteAuthPaused) break
+      } else if (remoteAuthPaused) {
+        await setRemoteAuthPaused(false)
+      }
       try {
         const qs = new URLSearchParams({
           timeout: '25',
@@ -800,15 +944,31 @@ async function startLongPollLoop() {
         })
         const resp = await fetch(`${baseUrl}/pool/extension/wait?${qs.toString()}`, {
           method: 'GET',
-          headers: buildAuthHeaders(webPassword),
+          headers: buildGatewayHeaders(settings),
           cache: 'no-store',
         })
+        if (!settings.isLocal && (resp.status === 401 || resp.status === 403 || resp.status === 429)) {
+          await setRemoteAuthPaused(
+            true,
+            resp.status === 403
+              ? '远程目标网关拒绝接入（请确认目标网关已设管理密码且允许当前 IP）'
+              : '远程目标网关管理密码不正确，已暂停同步',
+          )
+          break
+        }
         if (!resp.ok) {
           await sleep(5000)
           continue
         }
+        if (remoteAuthPaused) {
+          await setRemoteAuthPaused(false)
+        }
         await chrome.storage.local.set({ gatewayReachable: true })
         const cmd = await resp.json()
+        if (cmd && cmd.reload_extension) {
+          await triggerExtensionReload(cmd)
+          return
+        }
         if (cmd && cmd.config_updated) {
           await resolveIntervalAndEnsureAlarm(true)
         }
@@ -907,7 +1067,7 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
   }
 })
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   const replyErr = (err) => sendResponse({ ok: false, error: String(err?.message || err || 'unknown error') })
   if (msg?.type === 'push-now') {
     pushCookiesToGateway('popup-manual').then(sendResponse, replyErr)
@@ -925,14 +1085,19 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     Promise.all([
       getSettings(),
       ensureIdentity(),
-      chrome.storage.local.get(['lastResult', 'gatewayReachable']),
+      chrome.storage.local.get(['lastResult', 'gatewayReachable', 'remoteAuthPaused', 'remoteAuthError']),
       collectGooglePgCookies(),
     ]).then(([settings, identity, state, cookies]) => {
+      const isRemotePaused = !settings.isLocal && Boolean(state.remoteAuthPaused || remoteAuthPaused || !settings.remotePassword)
       sendResponse({
         settings,
         identity,
         lastResult: state.lastResult || null,
-        gatewayReachable: Boolean(state.gatewayReachable),
+        gatewayReachable: Boolean(state.gatewayReachable) && !isRemotePaused,
+        remoteAuthPaused: isRemotePaused,
+        remoteAuthError: !settings.isLocal
+          ? (state.remoteAuthError || (!settings.remotePassword ? '向其他设备推送 Cookie 必须先填写目标网关的管理密码' : ''))
+          : '',
         cookieCount: cookies.length,
         hasLogin: hasCoreLoginCookies(cookies),
         browser: identity.browserHint,
@@ -943,18 +1108,31 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
   if (msg?.type === 'save-settings') {
     const baseUrl = String(msg.baseUrl || DEFAULT_BASE_URL).replace(/\/+$/, '')
-    const webPassword = String(msg.webPassword || '')
+    const isLocal = isLocalGatewayUrl(baseUrl)
+    const remotePassword = isLocal ? '' : String(msg.remotePassword || '').trim()
     const browserLabel = String(msg.browserLabel || '').trim() || defaultBrowserLabel()
+    if (!isLocal && !remotePassword) {
+      setRemoteAuthPaused(true, '向其他设备推送 Cookie 必须填写目标网关的管理密码')
+        .then(() => sendResponse({ ok: false, error: '向其他设备推送 Cookie 必须填写目标网关的管理密码' }), replyErr)
+      return true
+    }
+    remoteAuthPaused = false
     chrome.storage.local
-      .set({ baseUrl, webPassword, browserLabel })
+      .set({ baseUrl, remotePassword, browserLabel, remoteAuthPaused: false, remoteAuthError: '' })
+      .then(() => chrome.storage.local.remove(['webPassword', 'authPaused', 'authError']).catch(() => {}))
       .then(() => resolveIntervalAndEnsureAlarm(true))
-      .then(() => pushCookiesToGateway('settings-updated'))
+      .then(() => {
+        startLongPollLoop()
+        return pushCookiesToGateway('settings-updated')
+      })
       .then((res) => sendResponse({ ok: true, res }), replyErr)
     return true
   }
   return false
 })
 
+// 清理旧版残留暂停态；本机直连地址立即免密启动，远程地址按需校验远程管理密码
+chrome.storage.local.remove(['authPaused', 'authError']).catch(() => {})
 ensureIdentity()
   .then(() => resolveIntervalAndEnsureAlarm(false))
   .catch(() => {})

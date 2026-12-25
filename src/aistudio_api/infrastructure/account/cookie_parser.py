@@ -95,41 +95,118 @@ def _parse_tier_scalar(val: object) -> str | None:
     return None
 
 
-def parse_benefit_tier_response(raw_data: object) -> str:
-    """解析 GetAiStudioBenefitTier 响应数组为标准权益名称 (Free / Pro / Ultra / Plus)。"""
+def _parse_bool_flag(val: object) -> bool | None:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(int(val))
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("1", "true", "yes"):
+            return True
+        if low in ("0", "false", "no"):
+            return False
+    return None
+
+
+def parse_benefit_tier_details(raw_data: object) -> dict[str, object]:
+    """解析 GetAiStudioBenefitTier 响应，同时提取订阅等级与试用/非付费标记。
+
+    Google AI Studio 前端原型字段（已从官方生产 JS 实测对齐）：
+    - Field 1 (index 0): benefitTier (0=Free, 1=Pro, 2=Ultra, 3=Plus)
+    - Field 3 (index 2): isPaid (1/true=正式付费, 0/false=试用/免费赠送 Pro/Ultra)
+    当 tier 为 Pro / Ultra 且 isPaid 明确为 0/false 时，判定为 is_trial=True。
+    """
     if isinstance(raw_data, str):
         text = normalize_sparse_jspb(raw_data)
         try:
             raw_data = json.loads(text)
         except Exception:
-            return "Free"
+            low = raw_data.strip().lower()
+            is_trial_hint = ":trial" in low
+            clean = normalize_benefit_tier(raw_data.split(":", 1)[0])
+            return {
+                "tier": clean,
+                "is_trial": bool(
+                    is_trial_hint and clean in ("Pro", "Ultra", "Ultra_20X")
+                ),
+            }
+
     if isinstance(raw_data, dict):
+        parsed_tier = "Free"
+        is_trial_hint = False
         for key in ("benefitTier", "benefit_tier", "tier", "g1Tier"):
-            parsed = _parse_tier_scalar(raw_data.get(key))
+            raw_val = raw_data.get(key)
+            if isinstance(raw_val, str) and ":trial" in raw_val.lower():
+                is_trial_hint = True
+                raw_val = raw_val.split(":", 1)[0]
+            parsed = _parse_tier_scalar(raw_val)
             if parsed is not None:
-                return parsed
-        return "Free"
+                parsed_tier = parsed
+                break
+        is_trial = False
+        if parsed_tier in ("Pro", "Ultra", "Ultra_20X"):
+            explicit_trial = _parse_bool_flag(
+                raw_data.get("isTrial")
+                if "isTrial" in raw_data
+                else raw_data.get("is_trial")
+            )
+            explicit_paid = _parse_bool_flag(
+                raw_data.get("isPaid")
+                if "isPaid" in raw_data
+                else raw_data.get("is_paid")
+            )
+            if explicit_trial is not None:
+                is_trial = explicit_trial
+            elif explicit_paid is not None:
+                is_trial = not explicit_paid
+            else:
+                is_trial = is_trial_hint
+        return {"tier": parsed_tier, "is_trial": is_trial}
+
     if not isinstance(raw_data, list) or not raw_data:
-        return "Free"
-    first = raw_data[0]
+        return {"tier": "Free", "is_trial": False}
+
+    arr: list[object] = raw_data
+    first = arr[0]
     parsed = _parse_tier_scalar(first)
-    if parsed is not None:
-        return parsed
-    # 兼容嵌套单层数组 [[1]]；当 raw_data[0] 为 null 时 Field 1 为默认 0 (Free)，
-    # raw_data[1] 为 Field 2 布尔标志，绝不能当作权益枚举。
-    if isinstance(first, list) and first:
-        nested = _parse_tier_scalar(first[0])
-        if nested is not None:
-            return nested
-    return "Free"
+    # 兼容嵌套单层数组 [[1, null, 0]]
+    if parsed is None and isinstance(first, list) and first:
+        arr = first
+        parsed = _parse_tier_scalar(arr[0])
+
+    tier = parsed or "Free"
+    is_trial = False
+    if tier in ("Pro", "Ultra", "Ultra_20X") and len(arr) >= 3:
+        is_paid = _parse_bool_flag(arr[2])
+        if is_paid is False:
+            is_trial = True
+    return {"tier": tier, "is_trial": is_trial}
 
 
-def get_tier_header_value(tier: str | None) -> str | None:
-    """根据账号权益等级返回对应的 X-AIStudio-G1-Tier 请求头取值。"""
+def parse_benefit_tier_response(raw_data: object) -> str:
+    """解析 GetAiStudioBenefitTier 响应数组为标准权益名称 (Free / Pro / Ultra / Plus)。"""
+    return str(parse_benefit_tier_details(raw_data).get("tier") or "Free")
+
+
+def get_tier_header_value(
+    tier: str | None, *, is_trial: bool = False
+) -> str | None:
+    """根据账号权益等级与试用状态返回官方对齐的 X-AIStudio-G1-Tier 请求头取值。"""
     if not tier:
         return None
-    clean = normalize_benefit_tier(tier)
-    return BENEFIT_TIER_TO_HEADER.get(clean)
+    raw_str = str(tier).strip()
+    trial_flag = bool(is_trial)
+    if ":trial" in raw_str.lower():
+        trial_flag = True
+        raw_str = raw_str.split(":", 1)[0]
+    clean = normalize_benefit_tier(raw_str)
+    base = BENEFIT_TIER_TO_HEADER.get(clean)
+    if not base:
+        return None
+    if trial_flag and clean in ("Pro", "Ultra", "Ultra_20X"):
+        return f"{base}:TRIAL"
+    return base
 
 
 # 外部导入时过滤的遥测与设备绑定 Cookie。
@@ -436,6 +513,7 @@ def build_makersuite_headers(
     *,
     auth_user: str = "0",
     tier: str | None = None,
+    is_trial: bool = False,
     include_visit_id: bool = False,
 ) -> dict[str, str]:
     """Build standard Google AI Studio MakerSuiteService RPC headers."""
@@ -451,7 +529,7 @@ def build_makersuite_headers(
     }
     if include_visit_id:
         headers["X-AIStudio-Visit-Id"] = f"v1_{uuid.uuid4()}"
-    tier_header = get_tier_header_value(tier)
+    tier_header = get_tier_header_value(tier, is_trial=is_trial)
     if tier_header:
         headers["X-AIStudio-G1-Tier"] = tier_header
     if cookies:
@@ -584,6 +662,17 @@ def get_tier_from_meta(auth_file: str | Path | None) -> str:
     """Read benefit tier from meta.json adjacent to auth_file."""
     meta = _read_meta_dict(auth_file)
     return normalize_benefit_tier(str(meta.get("tier") or "Free")) if meta else "Free"
+
+
+def get_is_trial_from_meta(auth_file: str | Path | None) -> bool:
+    """Read trial/non-paid subscription flag from meta.json adjacent to auth_file."""
+    meta = _read_meta_dict(auth_file)
+    if not meta:
+        return False
+    tier = normalize_benefit_tier(str(meta.get("tier") or "Free"))
+    if tier not in ("Pro", "Ultra", "Ultra_20X"):
+        return False
+    return bool(meta.get("is_trial") or False)
 
 
 def load_cookies_from_auth_file(auth_file: str | Path | None) -> dict[str, str]:
@@ -733,14 +822,18 @@ async def probe_account_email(
     return None
 
 
-async def probe_account_benefit_tier(
+async def probe_account_benefit_details(
     raw_or_dict: object,
     auth_user: str = "0",
     *,
     client: httpx.AsyncClient | None = None,
     default: str | None = "Free",
-) -> str | None:
-    """通过 GetAiStudioBenefitTier RPC 探测指定子账号的订阅权益等级。"""
+) -> dict[str, object]:
+    """通过 GetAiStudioBenefitTier RPC 探测指定子账号的订阅权益等级与试用状态。"""
+    fallback: dict[str, object] = {
+        "tier": default,
+        "is_trial": False if default is not None else None,
+    }
     cookie_dict = (
         raw_or_dict
         if isinstance(raw_or_dict, dict)
@@ -748,7 +841,7 @@ async def probe_account_benefit_tier(
         else parse_raw_cookies(raw_or_dict)
     )
     if not cookie_dict:
-        return default
+        return fallback
 
     import httpx
 
@@ -766,14 +859,14 @@ async def probe_account_benefit_tier(
         if client is not None:
             resp = await client.post(tier_url, headers=headers, content="[]")
             if resp.status_code == 200:
-                return parse_benefit_tier_response(resp.text)
+                return parse_benefit_tier_details(resp.text)
             logger.warning(
                 "探测子账号 u/%s 权益等级返回 HTTP %d: %s",
                 u_index,
                 resp.status_code,
                 resp.text[:160],
             )
-            return default
+            return fallback
         from aistudio_api.infrastructure.gateway.ssl_context import (
             get_shared_ssl_context,
         )
@@ -786,7 +879,7 @@ async def probe_account_benefit_tier(
         ) as new_cli:
             resp = await new_cli.post(tier_url, headers=headers, content="[]")
             if resp.status_code == 200:
-                return parse_benefit_tier_response(resp.text)
+                return parse_benefit_tier_details(resp.text)
             logger.warning(
                 "探测子账号 u/%s 权益等级返回 HTTP %d: %s",
                 u_index,
@@ -795,7 +888,25 @@ async def probe_account_benefit_tier(
             )
     except Exception as e:
         logger.warning("探测子账号 u/%s 权益等级失败: %s", u_index, e)
-    return default
+    return fallback
+
+
+async def probe_account_benefit_tier(
+    raw_or_dict: object,
+    auth_user: str = "0",
+    *,
+    client: httpx.AsyncClient | None = None,
+    default: str | None = "Free",
+) -> str | None:
+    """通过 GetAiStudioBenefitTier RPC 探测指定子账号的订阅权益等级。"""
+    details = await probe_account_benefit_details(
+        raw_or_dict,
+        auth_user=auth_user,
+        client=client,
+        default=default,
+    )
+    tier = details.get("tier")
+    return str(tier) if tier is not None else None
 
 
 async def warmup_aistudio_session(
@@ -1084,14 +1195,19 @@ async def probe_google_accounts_infinite(
                     if resp.status_code in (200, 400):
                         consecutive_failures = 0
                         detected_tier = "Free"
+                        detected_is_trial = False
                         tier_url = "https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/GetAiStudioBenefitTier"
                         try:
                             tier_resp = await client.post(
                                 tier_url, headers=headers, content="[]"
                             )
                             if tier_resp.status_code == 200:
-                                detected_tier = parse_benefit_tier_response(
+                                tier_details = parse_benefit_tier_details(
                                     tier_resp.text
+                                )
+                                detected_tier = str(tier_details.get("tier") or "Free")
+                                detected_is_trial = bool(
+                                    tier_details.get("is_trial") or False
                                 )
                         except Exception:
                             pass
@@ -1112,14 +1228,16 @@ async def probe_google_accounts_infinite(
                                 "name": f"Google Account (u/{u_index})",
                                 "email": detected_email,
                                 "tier": detected_tier,
+                                "is_trial": detected_is_trial,
                             }
                         )
                         logger.info(
-                            "探活子账号 u/%s 成功: 状态码=%d, 邮箱=%s, 等级=%s",
+                            "探活子账号 u/%s 成功: 状态码=%d, 邮箱=%s, 等级=%s%s",
                             u_index,
                             resp.status_code,
                             mask_email(detected_email) if detected_email else "无",
                             detected_tier,
+                            " (试用)" if detected_is_trial else "",
                         )
                     elif resp.status_code == 401:
                         consecutive_failures += 1

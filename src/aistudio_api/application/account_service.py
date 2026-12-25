@@ -84,9 +84,17 @@ class AccountService:
         """更新账号的登录邮箱。"""
         return self._store.update_account_email(account_id, email)
 
-    def update_account_tier(self, account_id: str, tier: str) -> bool:
-        """更新账号的订阅权益等级 (Free / Pro / Ultra / Plus)。"""
-        return self._store.update_account_tier(account_id, tier)
+    def update_account_tier(
+        self,
+        account_id: str,
+        tier: str,
+        *,
+        is_trial: bool | None = None,
+    ) -> bool:
+        """更新账号的订阅权益等级 (Free / Pro / Ultra / Plus) 与试用状态。"""
+        return self._store.update_account_tier(
+            account_id, tier, is_trial=is_trial
+        )
 
     def update_account_identity(
         self,
@@ -217,6 +225,7 @@ class AccountService:
         auth_user: str = "0",
         cookie_id: str | None = None,
         tier: str = "Free",
+        is_trial: bool | None = None,
         enabled: bool = True,
         group: str = "default",
         notes: str = "",
@@ -230,6 +239,7 @@ class AccountService:
             auth_user=auth_user,
             cookie_id=cookie_id,
             tier=tier,
+            is_trial=is_trial,
             enabled=enabled,
             group=group,
             notes=notes,
@@ -247,6 +257,11 @@ class AccountService:
         for p in probed_list:
             u_idx = str(p.get("auth_user") or "0")
             tier = str(p.get("tier") or "Free")
+            is_trial = (
+                bool(p.get("is_trial"))
+                if "is_trial" in p and p.get("is_trial") is not None
+                else None
+            )
             email_val = str(p["email"]) if p.get("email") else None
             acc_name = (
                 f"{prefix} (u/{u_idx})"
@@ -260,6 +275,7 @@ class AccountService:
                 auth_user=u_idx,
                 cookie_id=cookie_id,
                 tier=tier,
+                is_trial=is_trial,
             )
             imported.append(account)
 

@@ -11,7 +11,7 @@ import yaml
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from aistudio_api.api.dependencies import get_runtime_state
+from aistudio_api.api.dependencies import get_runtime_state, require_local_extension
 from aistudio_api.api.response_models import (
     HealthResponse,
     ModelStatsResponse,
@@ -910,9 +910,11 @@ async def update_admin_password(
             current_password=req.current_password,
             operator_ip=resolve_access_ip(request),
         )
+        # 扩展已改为仅限本机直连免密通信，不再需要且不再同步后台管理密码
         return {
             "ok": True,
             "password_status": status,
+            "extension_synced_count": 0,
             "snapshot": admin_access_store.get_snapshot(
                 current_ip=resolve_access_ip(request)
             ),
@@ -2220,6 +2222,38 @@ async def pool_logs_clear() -> dict[str, object]:
     return {"ok": True, "cleared": cleared}
 
 
+@protected_router.get("/pool/access-audit")
+async def pool_access_audit(
+    limit: int = 150,
+    decision: str | None = None,
+    scope: str | None = None,
+    q: str | None = None,
+) -> dict[str, object]:
+    """返回最近访问拦截与通过记录（含来源 IP、精确拦截/通过时间、范围与原因）。"""
+    from aistudio_api.infrastructure.utils import access_audit
+
+    items = access_audit.list_access_events(
+        limit=limit,
+        decision=decision,
+        scope=scope,
+        query=q,
+    )
+    return {
+        "items": items,
+        **access_audit.summary(),
+    }
+
+
+@protected_router.delete("/pool/access-audit")
+async def pool_access_audit_clear() -> dict[str, object]:
+    """清空访问拦截/通过审计记录。"""
+    from aistudio_api.infrastructure.utils import access_audit
+
+    cleared = access_audit.clear_access_events()
+    logger.info("已清空访问拦截/通过记录: count=%d", cleared)
+    return {"ok": True, "cleared": cleared}
+
+
 @protected_router.get("/pool/model-quotas")
 async def pool_model_quotas(
     runtime_state: RuntimeState = Depends(get_runtime_state),
@@ -3199,7 +3233,7 @@ async def pool_import(
         async def _enrich_imported(ids: list[str]) -> None:
             from aistudio_api.infrastructure.account.cookie_parser import (
                 load_cookies_from_auth_file as _load_c,
-                probe_account_benefit_tier as _probe_tier,
+                probe_account_benefit_details as _probe_tier_details,
                 probe_account_email as _probe_email,
             )
 
@@ -3219,11 +3253,20 @@ async def pool_import(
                         if em:
                             service.update_account_email(aid, em)
                 with contextlib.suppress(Exception):
-                    tier = await _probe_tier(
+                    details = await _probe_tier_details(
                         cdict, auth_user=acc_obj.auth_user or "0", default=None
                     )
-                    if tier:
-                        service.update_account_tier(aid, tier)
+                    tier = details.get("tier")
+                    if isinstance(tier, str) and tier:
+                        service.update_account_tier(
+                            aid,
+                            tier,
+                            is_trial=(
+                                bool(details.get("is_trial"))
+                                if details.get("is_trial") is not None
+                                else None
+                            ),
+                        )
 
         enrich_task = _asyncio.create_task(_enrich_imported(new_ids))
         _BACKGROUND_TASKS.add(enrich_task)
@@ -3308,12 +3351,15 @@ class BrowserLaunchRequest(BaseModel):
     url: str | None = None
 
 
-@protected_router.post("/pool/extension/sync")
+@public_router.post(
+    "/pool/extension/sync",
+    dependencies=[Depends(require_local_extension)],
+)
 async def pool_extension_sync(
     req: ExtensionSyncRequest,
     runtime_state: RuntimeState = Depends(get_runtime_state),
 ) -> dict[str, object]:
-    """接收浏览器扩展推送的 Google PG Cookie，严格仅更新号池已有账号。"""
+    """接收本机浏览器扩展推送的 Google PG Cookie，严格仅更新号池已有账号（免管理密码，仅限本机直连）。"""
     from aistudio_api.infrastructure.browser import extension_bridge
 
     payload: object = req.cookies if req.cookies is not None else (req.content or "")
@@ -3330,12 +3376,15 @@ async def pool_extension_sync(
     )
 
 
-@protected_router.post("/pool/extension/import-all")
+@public_router.post(
+    "/pool/extension/import-all",
+    dependencies=[Depends(require_local_extension)],
+)
 async def pool_extension_import_all(
     req: ExtensionImportAllRequest,
     runtime_state: RuntimeState = Depends(get_runtime_state),
 ) -> dict[str, object]:
-    """接收扩展采集的全部 Cookie，自动探活并一键导入/更新全部 Google 账号。"""
+    """接收本机扩展采集的全部 Cookie，自动探活并一键导入/更新全部 Google 账号（免管理密码，仅限本机直连）。"""
     from aistudio_api.infrastructure.browser import extension_bridge
 
     payload: object = req.stores if req.stores is not None else (req.cookies or [])
@@ -3353,16 +3402,55 @@ async def pool_extension_import_all(
     )
 
 
-@protected_router.get("/pool/extension/wait")
+class ExtensionReloadRequest(BaseModel):
+    instance_id: str | None = None
+    only_mismatched: bool = True
+
+
+class ExtensionRestartBrowserRequest(BaseModel):
+    browser_hint: Literal["edge", "chrome", "chromium", "firefox"]
+    profile_dir: str | None = None
+
+
+class ExtensionConsentRequest(BaseModel):
+    consent: Literal["accepted", "declined"]
+
+
+@public_router.get(
+    "/pool/extension/config",
+    dependencies=[Depends(require_local_extension)],
+)
+async def pool_extension_config() -> dict[str, object]:
+    """供本机扩展读取定时同步间隔与保活开关（最小信息面，不暴露任何账号或 Cookie 数据）。"""
+    from aistudio_api.infrastructure.gateway.model_defaults import (
+        get_configured_cookie_keepalive,
+    )
+
+    cfg = get_configured_cookie_keepalive()
+    return {
+        "ok": True,
+        "config": {
+            "enabled": bool(cfg.get("enabled", True)),
+            "extension_interval_minutes": int(cfg.get("extension_interval_minutes", 30) or 30),
+        },
+    }
+
+
+@public_router.get(
+    "/pool/extension/wait",
+    dependencies=[Depends(require_local_extension)],
+)
 async def pool_extension_wait(
+    request: Request,
     timeout: float = 25.0,
     version: str | None = None,
     browser: str | None = None,
     instance_id: str | None = None,
     browser_label: str | None = None,
 ) -> dict[str, object]:
-    """扩展后台长轮询等待刷新指令。"""
+    """扩展后台长轮询等待热重载/配置变更/刷新指令（免管理密码，仅限本机直连）。"""
     from aistudio_api.infrastructure.browser import extension_bridge
+    from aistudio_api.infrastructure.utils.activity_log import is_direct_local_request
 
     return await extension_bridge.wait_for_command(
         timeout=timeout,
@@ -3370,12 +3458,67 @@ async def pool_extension_wait(
         browser_hint=browser,
         instance_id=instance_id,
         browser_label=browser_label,
+        is_local=is_direct_local_request(request),
     )
 
 
-@protected_router.post("/pool/extension/report")
+@protected_router.post("/pool/extension/reload")
+async def pool_extension_reload(
+    req: ExtensionReloadRequest | None = Body(default=None),
+) -> dict[str, object]:
+    """向在线的浏览器扩展（Chrome / Edge / Firefox）下发一键热重载指令。"""
+    from aistudio_api.infrastructure.browser import extension_bridge
+
+    payload = req or ExtensionReloadRequest()
+    return extension_bridge.request_extension_reload(
+        instance_id=payload.instance_id,
+        only_mismatched=payload.only_mismatched,
+    )
+
+
+@protected_router.post("/pool/extension/restart-browser")
+async def pool_extension_restart_browser(
+    req: ExtensionRestartBrowserRequest,
+    request: Request,
+) -> dict[str, object]:
+    """为 v2.3.4 及以下旧版 Chrome / Edge 扩展执行本机温和重启（保留标签页）以直接加载最新扩展。"""
+    import asyncio
+
+    from aistudio_api.infrastructure.browser import extension_bridge
+    from aistudio_api.infrastructure.utils.activity_log import is_direct_local_request
+
+    if not is_direct_local_request(request):
+        raise HTTPException(
+            403,
+            detail="仅允许在本机（127.0.0.1）控制台触发浏览器安全重启",
+        )
+    return await asyncio.to_thread(
+        extension_bridge.restart_browser_for_legacy_extension,
+        browser_hint=req.browser_hint,
+        profile_dir=req.profile_dir,
+    )
+
+
+@protected_router.put("/pool/extension/consent")
+async def pool_extension_consent(
+    req: ExtensionConsentRequest,
+) -> dict[str, object]:
+    """切换扩展同步模式（accepted）与手动导入模式（declined）。"""
+    from aistudio_api.infrastructure.browser import extension_bridge
+
+    try:
+        status = extension_bridge.set_extension_consent(req.consent)
+    except ValueError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
+    return {"ok": True, "status": status}
+
+
+@public_router.post(
+    "/pool/extension/report",
+    dependencies=[Depends(require_local_extension)],
+)
 async def pool_extension_report(req: ExtensionReportRequest) -> dict[str, object]:
-    """扩展回报无法获取登录态或刷新异常。"""
+    """本机扩展回报无法获取登录态或刷新异常（免管理密码，仅限本机直连）。"""
     from aistudio_api.infrastructure.browser import extension_bridge
 
     return extension_bridge.report_from_extension(
@@ -4049,6 +4192,12 @@ async def apply_system_update(
     if not result.get("ok"):
         status = 400 if result.get("in_docker") else 502
         raise HTTPException(status, detail=str(result.get("error") or "执行更新失败"))
+
+    if result.get("extension_updated"):
+        with contextlib.suppress(Exception):
+            from aistudio_api.infrastructure.browser import extension_bridge
+
+            extension_bridge.mark_pending_post_update_reload()
 
     restarting = False
     if auto_restart:

@@ -173,6 +173,8 @@ export interface CookieKeepaliveRow {
   psidts_changed?: boolean
   checked_at_text?: string | null
   last_ok_text?: string | null
+  extension_bound?: boolean
+  bound_browser_label?: string | null
 }
 
 export interface BrowserAccountSummary {
@@ -240,6 +242,8 @@ export interface ExtensionVersionMismatchItem {
   expected_version: string
   extensions_page_url: string
   extension_dir: string
+  supports_auto_reload?: boolean
+  can_restart_browser?: boolean
 }
 
 export interface ConnectedExtensionInstance {
@@ -427,6 +431,7 @@ export interface ErrorRecord {
   account_id: string | null
   auth_user: string | null
   account_email?: string | null
+  client_ip?: string | null
   duration_ms: number | null
   source: string
   upstream_body: string | null
@@ -560,6 +565,38 @@ export interface BackendLogsResponse {
   level: string
   count: number
   items: BackendLogEntry[]
+}
+
+export interface AccessAuditEntry {
+  id: string
+  ts: number
+  time: string
+  decision: 'blocked' | 'allowed'
+  scope: 'admin' | 'api' | 'csrf' | 'access_request' | string
+  client_ip: string
+  ip_source: string
+  method: string
+  path: string
+  last_path?: string
+  status: number
+  code: string
+  reason: string
+  identity?: string | null
+  user_agent?: string | null
+  repeat_count?: number
+}
+
+export interface AccessAuditListResponse {
+  count: number
+  capacity: number
+  totals: {
+    blocked: number
+    allowed: number
+    total: number
+    buffer_blocked?: number
+    buffer_allowed?: number
+  }
+  items: AccessAuditEntry[]
 }
 
 export interface PoolAccountRow {

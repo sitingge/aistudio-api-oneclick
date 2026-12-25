@@ -146,18 +146,23 @@ def _get_auth_cookies(auth_file: str | None = None) -> dict[str, str] | None:
     return None
 
 
-def _get_active_account_tier() -> str:
-    """Read active account's subscription tier."""
+def _get_active_account_tier_info() -> tuple[str, bool]:
+    """Read active account's subscription tier and trial flag."""
     try:
         from aistudio_api.infrastructure.account.account_store import AccountStore
 
         store = AccountStore()
         active = store.get_active_account()
         if active and getattr(active, "tier", None):
-            return str(active.tier)
+            return str(active.tier), bool(getattr(active, "is_trial", False))
     except Exception:
         pass
-    return "Free"
+    return "Free", False
+
+
+def _get_active_account_tier() -> str:
+    """Read active account's subscription tier."""
+    return _get_active_account_tier_info()[0]
 
 
 def _sync_response_cookies(
@@ -195,6 +200,7 @@ async def _ensure_authorization_header(
     headers: dict[str, str],
     auth_user: str = "0",
     tier: str | None = None,
+    is_trial: bool | None = None,
     auth_file: str | None = None,
     cookies: dict[str, str] | None = None,
 ) -> dict[str, str]:
@@ -215,8 +221,22 @@ async def _ensure_authorization_header(
     merge_header_case_insensitive(
         clean_headers, "X-Goog-AuthUser", str(auth_user or "0")
     )
-    effective_tier = tier if tier is not None else _get_active_account_tier()
-    tier_header = get_tier_header_value(effective_tier)
+    if tier is not None:
+        effective_tier = tier
+        if is_trial is not None:
+            effective_is_trial = bool(is_trial)
+        elif auth_file:
+            from aistudio_api.infrastructure.account.cookie_parser import (
+                get_is_trial_from_meta,
+            )
+
+            effective_is_trial = get_is_trial_from_meta(auth_file)
+        else:
+            effective_is_trial = False
+    else:
+        effective_tier, active_is_trial = _get_active_account_tier_info()
+        effective_is_trial = bool(is_trial) if is_trial is not None else active_is_trial
+    tier_header = get_tier_header_value(effective_tier, is_trial=effective_is_trial)
     if tier_header:
         merge_header_case_insensitive(clean_headers, "X-AIStudio-G1-Tier", tier_header)
 
@@ -393,6 +413,7 @@ class HTTPStreamTransport:
         body: str,
         auth_user: str = "0",
         tier: str | None = None,
+        is_trial: bool | None = None,
         auth_file: str | None = None,
         cookies: dict[str, str] | None = None,
         expected_cookie_id: str | None = None,
@@ -412,6 +433,7 @@ class HTTPStreamTransport:
             headers,
             auth_user=auth_user,
             tier=tier,
+            is_trial=is_trial,
             auth_file=auth_file,
             cookies=request_cookies,
         )
@@ -553,6 +575,7 @@ class HTTPStreamTransport:
         body: str,
         auth_user: str = "0",
         tier: str | None = None,
+        is_trial: bool | None = None,
         auth_file: str | None = None,
         cookies: dict[str, str] | None = None,
         expected_cookie_id: str | None = None,
@@ -571,6 +594,7 @@ class HTTPStreamTransport:
             headers,
             auth_user=auth_user,
             tier=tier,
+            is_trial=is_trial,
             auth_file=auth_file,
             cookies=request_cookies,
         )

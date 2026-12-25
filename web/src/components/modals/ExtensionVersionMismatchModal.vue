@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { ref } from 'vue'
-import { AlertTriangle, Check, Copy, RefreshCw, Puzzle } from 'lucide-vue-next'
+import { computed, ref } from 'vue'
+import { AlertTriangle, Check, Copy, RefreshCw, Puzzle, Zap, RotateCcw } from 'lucide-vue-next'
 import Modal from '@/components/ui/Modal.vue'
 import Button from '@/components/ui/Button.vue'
 import type { ExtensionVersionMismatchItem } from '@/types'
@@ -9,17 +9,30 @@ interface Props {
   modelValue: boolean
   items: ExtensionVersionMismatchItem[]
   rechecking?: boolean
+  reloading?: boolean
+  restartingBrowser?: string
 }
 
 const props = withDefaults(defineProps<Props>(), {
   rechecking: false,
+  reloading: false,
+  restartingBrowser: '',
 })
 
 const emit = defineEmits<{
   'update:modelValue': [value: boolean]
   dismiss: []
   recheck: []
+  reload: []
+  'restart-browser': [item: ExtensionVersionMismatchItem]
 }>()
+
+const hasAutoReloadable = computed(() =>
+  props.items.some((item) => item.supports_auto_reload !== false),
+)
+const firstRestartableLegacy = computed(() =>
+  props.items.find((item) => item.supports_auto_reload === false && item.can_restart_browser),
+)
 
 const copiedKey = ref('')
 
@@ -63,7 +76,7 @@ function handleDismiss() {
             检测到浏览器中正在运行的同步扩展版本，与当前程序随包版本对不上
           </p>
           <p class="text-xs text-amber-800/90 dark:text-amber-300/90">
-            主程序更新后，浏览器不会自动重载本地加载的扩展。不重载的话，新版扩展修复（例如中文管理密码、换登防串号邮箱上报等）不会生效。
+            v2.3.5 及以上扩展支持直接免重启热重载；对于 v2.3.4 及以下旧版扩展（Edge / Chrome），可直接点下方<strong>「安全重启浏览器升级（保留标签页）」</strong>自动完成升级，升级一次后以后每次更新都可免重启自动刷新。
           </p>
         </div>
       </div>
@@ -88,30 +101,54 @@ function handleDismiss() {
               <span class="text-[11px] font-mono px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 font-semibold">
                 最新随包: v{{ item.expected_version }}
               </span>
+              <span
+                v-if="item.supports_auto_reload === false"
+                class="text-[10px] px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-500/20 text-amber-800 dark:text-amber-200 font-medium"
+              >
+                旧版内核
+              </span>
             </div>
             <p class="text-[11px] text-slate-500 dark:text-slate-400 font-mono truncate">
               扩展页：{{ item.extensions_page_url }}（目录：{{ item.extension_dir }}）
             </p>
+            <p
+              v-if="item.supports_auto_reload === false && !item.can_restart_browser"
+              class="text-[11px] text-amber-700 dark:text-amber-300"
+            >
+              Firefox 临时扩展在浏览器重启后会卸载，请打开调试页点一次「重新载入」升至 v{{ item.expected_version }}，之后即支持免重启自动刷新。
+            </p>
           </div>
 
-          <button
-            type="button"
-            class="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-600 bg-white dark:bg-slate-900 text-xs font-medium text-slate-700 dark:text-slate-200 hover:border-brand-400 hover:text-brand-600 dark:hover:text-brand-300 transition-colors cursor-pointer shrink-0"
-            @click="copyUrl(item.extensions_page_url, item.instance_id)"
-          >
-            <Check v-if="copiedKey === item.instance_id" class="w-3.5 h-3.5 text-emerald-500" />
-            <Copy v-else class="w-3.5 h-3.5" />
-            <span>{{ copiedKey === item.instance_id ? '已复制地址' : '复制扩展页地址' }}</span>
-          </button>
+          <div class="flex items-center gap-2 shrink-0 flex-wrap">
+            <button
+              v-if="item.supports_auto_reload === false && item.can_restart_browser"
+              type="button"
+              class="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-medium transition-colors cursor-pointer disabled:opacity-60"
+              :disabled="Boolean(props.restartingBrowser) || props.reloading || props.rechecking"
+              @click="emit('restart-browser', item)"
+            >
+              <RotateCcw class="w-3.5 h-3.5" :class="{ 'animate-spin': props.restartingBrowser === item.instance_id }" />
+              <span>{{ props.restartingBrowser === item.instance_id ? '正在重启升级...' : '安全重启浏览器升级' }}</span>
+            </button>
+            <button
+              type="button"
+              class="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-600 bg-white dark:bg-slate-900 text-xs font-medium text-slate-700 dark:text-slate-200 hover:border-brand-400 hover:text-brand-600 dark:hover:text-brand-300 transition-colors cursor-pointer shrink-0"
+              @click="copyUrl(item.extensions_page_url, item.instance_id)"
+            >
+              <Check v-if="copiedKey === item.instance_id" class="w-3.5 h-3.5 text-emerald-500" />
+              <Copy v-else class="w-3.5 h-3.5" />
+              <span>{{ copiedKey === item.instance_id ? '已复制地址' : '复制扩展页地址' }}</span>
+            </button>
+          </div>
         </div>
       </div>
 
       <!-- 三步重载指引 -->
       <div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900/50 p-3.5 space-y-1.5 text-xs text-slate-600 dark:text-slate-300">
-        <p class="font-semibold text-slate-800 dark:text-slate-100">三步更新方法（约 5 秒，不会丢失账号）：</p>
+        <p class="font-semibold text-slate-800 dark:text-slate-100">手动兜底方法（约 5 秒，不会丢失账号）：</p>
         <ol class="list-decimal list-inside space-y-1 leading-relaxed">
-          <li>点上方「复制扩展页地址」，粘贴到对应浏览器地址栏打开（Edge 为 <code class="font-mono">edge://extensions</code>，Chrome 为 <code class="font-mono">chrome://extensions</code>）。</li>
-          <li>找到 <strong>「AI Studio PG · Cookie 同步」</strong>，点击卡片上的<strong>「重新加载」</strong>刷新按钮（如果是全新目录，可点「加载解压缩的扩展」重新指向 <code class="font-mono">extension</code> 目录）。</li>
+          <li>点上方「复制扩展页地址」，粘贴到对应浏览器地址栏打开（Edge 为 <code class="font-mono">edge://extensions</code>，Chrome 为 <code class="font-mono">chrome://extensions</code>，Firefox 为 <code class="font-mono">about:debugging#/runtime/this-firefox</code>）。</li>
+          <li>找到 <strong>「AI Studio PG · Cookie 同步」</strong>，点击卡片上的<strong>「重新加载」</strong>刷新按钮（如果是全新目录，Edge/Chrome 指向 <code class="font-mono">extension</code>，Firefox 指向 <code class="font-mono">extension-firefox</code>）。</li>
           <li>回到本页点击下方<strong>「我已重载，重新检测」</strong>，版本号对齐后提醒自动消失。</li>
         </ol>
       </div>
@@ -121,9 +158,34 @@ function handleDismiss() {
       <Button variant="outline" size="sm" @click="handleDismiss">
         稍后提醒
       </Button>
-      <Button variant="primary" size="sm" :disabled="props.rechecking" @click="emit('recheck')">
+      <Button
+        variant="outline"
+        size="sm"
+        :disabled="props.rechecking || props.reloading"
+        @click="emit('recheck')"
+      >
         <RefreshCw class="w-3.5 h-3.5" :class="{ 'animate-spin': props.rechecking }" />
         <span>{{ props.rechecking ? '检测中...' : '我已重载，重新检测' }}</span>
+      </Button>
+      <Button
+        v-if="hasAutoReloadable"
+        variant="primary"
+        size="sm"
+        :disabled="props.reloading || props.rechecking || Boolean(props.restartingBrowser)"
+        @click="emit('reload')"
+      >
+        <Zap class="w-3.5 h-3.5" :class="{ 'animate-pulse': props.reloading }" />
+        <span>{{ props.reloading ? '正在自动刷新扩展...' : '一键自动刷新扩展' }}</span>
+      </Button>
+      <Button
+        v-else-if="firstRestartableLegacy"
+        variant="primary"
+        size="sm"
+        :disabled="Boolean(props.restartingBrowser) || props.rechecking"
+        @click="emit('restart-browser', firstRestartableLegacy)"
+      >
+        <RotateCcw class="w-3.5 h-3.5" :class="{ 'animate-spin': Boolean(props.restartingBrowser) }" />
+        <span>{{ props.restartingBrowser ? '正在安全重启浏览器...' : '安全重启浏览器升级（保留标签页）' }}</span>
       </Button>
     </template>
   </Modal>

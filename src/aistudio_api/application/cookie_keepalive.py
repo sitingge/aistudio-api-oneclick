@@ -115,9 +115,18 @@ def snapshot(accounts: list[Any] | None = None) -> dict[str, Any]:
             "accounts": {k: dict(v) for k, v in _state["accounts"].items()},
         }
     rows = []
+    bindings: dict[str, dict[str, Any]] = {}
+    if accounts:
+        try:
+            from aistudio_api.infrastructure.browser import extension_bridge
+
+            bindings = extension_bridge.get_account_extension_bindings(accounts)
+        except Exception:
+            bindings = {}
     for acc in accounts or []:
         info = state["accounts"].get(acc.id, {})
         last_rot = getattr(acc, "last_rotated_at", None)
+        bind = bindings.get(acc.id) or {}
         rows.append(
             {
                 "id": acc.id,
@@ -129,6 +138,8 @@ def snapshot(accounts: list[Any] | None = None) -> dict[str, Any]:
                 ),
                 "rotated_at": last_rot,
                 "age_minutes": round((now - last_rot) / 60, 1) if last_rot else None,
+                "extension_bound": bool(bind.get("extension_bound", False)),
+                "bound_browser_label": bind.get("bound_browser_label"),
                 **info,
             }
         )
@@ -339,9 +350,14 @@ async def refresh_all(
             and (force or not getattr(acc, "needs_verification", False))
         ]
         # 优先走真实浏览器扩展被动读取同步（只更新号池已有账号，不主动高频请求 Google）
+        bindings = extension_bridge.get_account_extension_bindings(targets)
         ext_covered_ids: set[str] = set()
         ext_online = extension_bridge.is_connected()
-        if targets and ext_online:
+        # 如果本次仅针对外部手动导入（未绑定扩展）的单号/子集续期，跳过等待无关浏览器扩展，避免白等 18 秒超时
+        has_bound_or_batch = (not only_ids) or any(
+            bool((bindings.get(t.id) or {}).get("extension_bound", False)) for t in targets
+        )
+        if targets and ext_online and has_bound_or_batch:
             ext_res = await extension_bridge.request_refresh(
                 force_tab=(reason == "manual" or force),
                 reason=f"batch_{reason}",
@@ -380,18 +396,21 @@ async def refresh_all(
         for acc in targets:
             if acc.id in ext_covered_ids:
                 continue
+            is_ext_bound = bool((bindings.get(acc.id) or {}).get("extension_bound", False))
             if skip_direct_rotation:
+                if not is_ext_bound:
+                    note_text = "外部手动导入账号（未绑定本机扩展，无法使用扩展保活；可正常调用，过期后请手动重新导入）"
+                elif ext_online:
+                    note_text = "扩展在线但该账号所属浏览器未命中，跳过 Python 直连 RotateCookies（避免跨设备风控）"
+                else:
+                    note_text = "已禁用 Python 直连 RotateCookies（防触发 Google 设备不安全登出，请通过浏览器扩展同步）"
                 results[acc.id] = {
                     "ok": False,
                     "skipped": True,
                     "status": 200,
                     "changed": False,
                     "updated": [],
-                    "note": (
-                        "扩展在线，跳过 Python 直连 RotateCookies（避免跨设备风控）"
-                        if ext_online
-                        else "已禁用 Python 直连 RotateCookies（防触发 Google 设备不安全登出，请通过浏览器扩展同步）"
-                    ),
+                    "note": note_text,
                     "error": None,
                 }
                 continue

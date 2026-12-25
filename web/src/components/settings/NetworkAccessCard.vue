@@ -338,7 +338,7 @@ onBeforeUnmount(() => {
         >
           <ShieldCheck v-if="netInfo.api_key_configured" class="w-3 h-3" />
           <ShieldAlert v-else class="w-3 h-3" />
-          {{ netInfo.api_key_configured ? `API Key 已启用 (${netInfo.api_key_count})` : '未设 API Key（公网切勿免密开放）' }}
+          {{ netInfo.api_key_configured ? `API Key 已启用 (${netInfo.api_key_count})` : '未设 API Key（仅本机与局域网直连免密，公网自动拦截）' }}
         </span>
         <span
           class="inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-medium"

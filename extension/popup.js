@@ -7,6 +7,29 @@ function fmtTime(ts) {
   }
 }
 
+function isLocalGatewayUrl(urlStr) {
+  if (!urlStr || typeof urlStr !== 'string') return true
+  try {
+    const parsed = new URL(urlStr.trim())
+    const host = (parsed.hostname || '').toLowerCase()
+    return host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1'
+  } catch {
+    return false
+  }
+}
+
+function updateRemotePwdVisibility(urlStr) {
+  const isLocal = isLocalGatewayUrl(urlStr)
+  const wrap = document.getElementById('remotePwdWrap')
+  const hint = document.getElementById('localModeHint')
+  if (wrap) wrap.style.display = isLocal ? 'none' : 'block'
+  if (hint) {
+    hint.textContent = isLocal
+      ? '当前为本机直连地址：免密通信，不受后台密码或外部攻击影响。'
+      : '检测到跨设备/远程网关地址：必须填写目标网关的管理密码才能推送 Cookie。'
+  }
+}
+
 async function refreshStatus() {
   const res = await chrome.runtime.sendMessage({ type: 'status' })
   if (!res) return
@@ -17,7 +40,7 @@ async function refreshStatus() {
   const statusMsg = document.getElementById('statusMsg')
   const browserLabelInput = document.getElementById('browserLabelInput')
   const baseUrlInput = document.getElementById('baseUrlInput')
-  const pwdInput = document.getElementById('pwdInput')
+  const remotePwdInput = document.getElementById('remotePwdInput')
   const openPanelLink = document.getElementById('openPanelLink')
 
   if (instanceBadge && res.identity) {
@@ -25,8 +48,11 @@ async function refreshStatus() {
     instanceBadge.className = 'badge ok'
   }
 
-  if (res.gatewayReachable) {
-    gwBadge.textContent = '已连接'
+  if (res.remoteAuthPaused) {
+    gwBadge.textContent = '远程需密码(已暂停)'
+    gwBadge.className = 'badge warn'
+  } else if (res.gatewayReachable) {
+    gwBadge.textContent = res.settings?.isLocal ? '本机已连接' : '远程已连接'
     gwBadge.className = 'badge ok'
   } else {
     gwBadge.textContent = '未连接'
@@ -42,7 +68,9 @@ async function refreshStatus() {
   }
 
   const last = res.lastResult
-  if (last && last.message) {
+  if (res.remoteAuthPaused && res.remoteAuthError) {
+    statusMsg.textContent = `已暂停：${res.remoteAuthError}`
+  } else if (last && last.message) {
     statusMsg.textContent = `最近 (${fmtTime(last.at)})：${last.message}`
   } else {
     statusMsg.textContent = '等待首次同步...'
@@ -54,9 +82,10 @@ async function refreshStatus() {
   if (baseUrlInput && !baseUrlInput.dataset.dirty) {
     baseUrlInput.value = res.settings?.baseUrl || 'http://127.0.0.1:8080'
   }
-  if (pwdInput && !pwdInput.dataset.dirty) {
-    pwdInput.value = res.settings?.webPassword || ''
+  if (remotePwdInput && !remotePwdInput.dataset.dirty) {
+    remotePwdInput.value = res.settings?.remotePassword || ''
   }
+  updateRemotePwdVisibility(baseUrlInput?.value || res.settings?.baseUrl || 'http://127.0.0.1:8080')
   if (openPanelLink) {
     openPanelLink.href = `${(res.settings?.baseUrl || 'http://127.0.0.1:8080').replace(/\/+$/, '')}/`
   }
@@ -65,7 +94,7 @@ async function refreshStatus() {
 document.addEventListener('DOMContentLoaded', () => {
   const browserLabelInput = document.getElementById('browserLabelInput')
   const baseUrlInput = document.getElementById('baseUrlInput')
-  const pwdInput = document.getElementById('pwdInput')
+  const remotePwdInput = document.getElementById('remotePwdInput')
   const syncBtn = document.getElementById('syncBtn')
   const refreshBtn = document.getElementById('refreshBtn')
   const importAllBtn = document.getElementById('importAllBtn')
@@ -73,8 +102,11 @@ document.addEventListener('DOMContentLoaded', () => {
   const statusMsg = document.getElementById('statusMsg')
 
   browserLabelInput?.addEventListener('input', () => { browserLabelInput.dataset.dirty = '1' })
-  baseUrlInput?.addEventListener('input', () => { baseUrlInput.dataset.dirty = '1' })
-  pwdInput?.addEventListener('input', () => { pwdInput.dataset.dirty = '1' })
+  baseUrlInput?.addEventListener('input', () => {
+    baseUrlInput.dataset.dirty = '1'
+    updateRemotePwdVisibility(baseUrlInput.value)
+  })
+  remotePwdInput?.addEventListener('input', () => { remotePwdInput.dataset.dirty = '1' })
 
   syncBtn?.addEventListener('click', async () => {
     syncBtn.disabled = true
@@ -113,18 +145,37 @@ document.addEventListener('DOMContentLoaded', () => {
   })
 
   saveBtn?.addEventListener('click', async () => {
+    const nextUrl = baseUrlInput?.value?.trim() || 'http://127.0.0.1:8080'
+    const isLocal = isLocalGatewayUrl(nextUrl)
+    const remotePassword = isLocal ? '' : (remotePwdInput?.value || '').trim()
+    if (!isLocal && !remotePassword) {
+      statusMsg.textContent = '向其他设备推送 Cookie 必须填写目标网关的管理密码。'
+      remotePwdInput?.focus()
+      return
+    }
     saveBtn.disabled = true
     try {
-      await chrome.runtime.sendMessage({
+      // 跨设备推送时按需申请目标站点的可选主机权限（拒绝也不阻断标准 CORS 请求）
+      if (!isLocal && chrome.permissions?.request) {
+        try {
+          const parsed = new URL(nextUrl)
+          await chrome.permissions.request({ origins: [`${parsed.protocol}//${parsed.host}/*`] })
+        } catch {
+          // 忽略可选权限申请异常
+        }
+      }
+      const saveResp = await chrome.runtime.sendMessage({
         type: 'save-settings',
         browserLabel: browserLabelInput?.value?.trim() || '',
-        baseUrl: baseUrlInput?.value?.trim() || 'http://127.0.0.1:8080',
-        webPassword: pwdInput?.value || '',
+        baseUrl: nextUrl,
+        remotePassword,
       })
       delete browserLabelInput.dataset.dirty
       delete baseUrlInput.dataset.dirty
-      delete pwdInput.dataset.dirty
-      statusMsg.textContent = '设置已保存并已尝试同步。'
+      if (remotePwdInput) delete remotePwdInput.dataset.dirty
+      statusMsg.textContent = saveResp?.ok === false
+        ? (saveResp.error || '保存失败')
+        : '设置已保存并已尝试同步。'
       await refreshStatus()
     } finally {
       saveBtn.disabled = false

@@ -249,6 +249,7 @@ export const systemApi = {
   }): Promise<{
     ok: boolean
     password_status: NonNullable<AdminAccessSnapshot['password_status']>
+    extension_synced_count?: number
     snapshot: AdminAccessSnapshot
   }> {
     return request('/admin/access/password', {

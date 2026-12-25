@@ -10,6 +10,7 @@ defineProps<{
 
 const emit = defineEmits<{
   'update:modelValue': [val: boolean]
+  imported: []
 }>()
 
 const accountsStore = useAccountsStore()
@@ -81,6 +82,7 @@ async function handleSubmit() {
     if (ok) {
       clearSelectedFile()
       localFilePath.value = ''
+      emit('imported')
       emit('update:modelValue', false)
     }
     return
@@ -95,6 +97,7 @@ async function handleSubmit() {
       cookieInput.value = ''
       namePrefix.value = ''
       singleEmail.value = ''
+      emit('imported')
       emit('update:modelValue', false)
     }
     return
@@ -114,6 +117,7 @@ async function handleSubmit() {
     cookieInput.value = ''
     namePrefix.value = ''
     singleEmail.value = ''
+    emit('imported')
     emit('update:modelValue', false)
   }
 }
@@ -127,6 +131,10 @@ async function handleSubmit() {
     @update:model-value="emit('update:modelValue', $event)"
   >
     <div class="space-y-4">
+      <div class="rounded-xl border border-sky-200/80 bg-sky-50/70 px-3 py-2 text-[11px] leading-relaxed text-sky-900">
+        即使当前处于<strong>扩展同步模式</strong>，也随时可以在此导入其他设备或其他浏览器的 Google PG Cookie。导入后可正常加入号池参与调用，仅未绑定本机扩展的账号<strong>无法使用扩展自动保活</strong>（过期后请手动重新导入）。
+      </div>
+
       <!-- Tab Switcher -->
       <div class="flex items-center p-1 bg-gray-100 rounded-xl">
         <button

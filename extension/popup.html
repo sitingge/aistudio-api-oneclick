@@ -131,10 +131,13 @@
     <div class="card">
       <label for="browserLabelInput">浏览器显示名称（多配置分号用）</label>
       <input id="browserLabelInput" type="text" placeholder="如：Edge 配置2 / Chrome 工作号" />
-      <label for="baseUrlInput">本机网关地址</label>
+      <label for="baseUrlInput">网关地址（本机直连免密；其他设备必填管理密码）</label>
       <input id="baseUrlInput" type="text" placeholder="http://127.0.0.1:8080" />
-      <label for="pwdInput">管理密码（未设置可留空）</label>
-      <input id="pwdInput" type="password" placeholder="可选 AISTUDIO_WEB_PASSWORD" />
+      <div id="remotePwdWrap" style="display:none;">
+        <label for="remotePwdInput">目标网关管理密码（推送到其他设备必填）</label>
+        <input id="remotePwdInput" type="password" placeholder="请输入目标设备 Web 后台管理密码" />
+      </div>
+      <div id="localModeHint" class="muted" style="margin-bottom:8px;">当前为本机直连地址：免密通信，不受后台密码或外部攻击影响。</div>
       <button id="saveBtn" class="btn-secondary" type="button" style="width:100%;">保存设置并测试连接</button>
     </div>
 

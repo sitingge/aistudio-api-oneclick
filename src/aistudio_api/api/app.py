@@ -163,13 +163,19 @@ async def lifespan(_app: FastAPI):
                             if em:
                                 account_store.update_account_email(a.id, em)
                         old_tier = a.tier or "Free"
-                        probed_tier = await probe_account_benefit_tier(
+                        old_is_trial = bool(getattr(a, "is_trial", False))
+                        from aistudio_api.infrastructure.account.cookie_parser import (
+                            probe_account_benefit_details,
+                        )
+
+                        tier_details = await probe_account_benefit_details(
                             cdict,
                             auth_user=a.auth_user or "0",
                             client=probe_client,
                             default=None,
                         )
-                        if probed_tier is None:
+                        probed_tier = tier_details.get("tier")
+                        if not isinstance(probed_tier, str) or not probed_tier:
                             logger.debug(
                                 "账号 %s (u/%s) 订阅等级探测未成功，保留原等级 %s",
                                 a.id,
@@ -183,18 +189,37 @@ async def lifespan(_app: FastAPI):
                             if old_tier == "Ultra_20X" and probed_tier == "Ultra"
                             else probed_tier
                         )
-                        account_store.update_account_tier(
-                            a.id, resolved_tier, checked_at=now_ts
+                        probed_is_trial = (
+                            bool(tier_details.get("is_trial"))
+                            if tier_details.get("is_trial") is not None
+                            else None
                         )
-                        if resolved_tier != old_tier:
+                        account_store.update_account_tier(
+                            a.id,
+                            resolved_tier,
+                            checked_at=now_ts,
+                            is_trial=probed_is_trial,
+                        )
+                        final_is_trial = (
+                            False
+                            if resolved_tier in ("Free", "Plus")
+                            else (
+                                probed_is_trial
+                                if probed_is_trial is not None
+                                else old_is_trial
+                            )
+                        )
+                        if resolved_tier != old_tier or final_is_trial != old_is_trial:
                             if old_tier == "Free" and resolved_tier != "Free":
                                 upgraded_count += 1
                             logger.info(
-                                "账号订阅等级更新: id=%s (u/%s) %s -> %s",
+                                "账号订阅等级更新: id=%s (u/%s) %s%s -> %s%s",
                                 a.id,
                                 a.auth_user,
                                 old_tier,
+                                " (试用)" if old_is_trial else "",
                                 resolved_tier,
+                                " (试用)" if final_is_trial else "",
                             )
                     except Exception as e:
                         logger.debug("账号 %s 订阅检测失败: %s", a.id, e)
@@ -430,9 +455,11 @@ _QUIET_PATHS = (
     "/pool/cookies",
     "/pool/errors",
     "/pool/logs",
+    "/pool/access-audit",
     "/pool/model-quotas",
     "/pool/enhancements",
     "/pool/extension/wait",
+    "/pool/extension/config",
     "/pool/extension/status",
     "/pool/extension/browsers",
     "/rotation",
@@ -556,8 +583,18 @@ def _is_same_origin_request(request: Request, origin: str) -> bool:
     except Exception:
         return False
 
+    from aistudio_api.infrastructure.utils.activity_log import (
+        _is_trusted_proxy_ip,
+        normalize_client_ip,
+    )
+
+    raw_peer = request.client.host if request.client else None
+    peer_ip = normalize_client_ip(str(raw_peer)) if raw_peer else None
+    trust_fwd = _is_trusted_proxy_ip(peer_ip)
     req_host_header = (
-        request.headers.get("x-forwarded-host") or request.headers.get("host") or ""
+        (request.headers.get("x-forwarded-host") if trust_fwd else None)
+        or request.headers.get("host")
+        or ""
     ).split(",")[0].strip().lower()
     if not req_host_header:
         return True
@@ -616,7 +653,21 @@ async def _extension_cors(request: Request, call_next):
     if is_mutating and not is_public_api and path != "/auth/request-access":
         sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
         if not is_allowed_ext:
+            from aistudio_api.infrastructure.utils.access_audit import record_access_event
+            from aistudio_api.infrastructure.utils.activity_log import resolve_access_ip
+
             if origin and not _is_same_origin_request(request, origin):
+                record_access_event(
+                    decision="blocked",
+                    scope="csrf",
+                    client_ip=resolve_access_ip(request),
+                    method=request.method,
+                    path=path,
+                    status=403,
+                    code="csrf_origin_mismatch",
+                    reason=f"已拦截跨站管理请求 (Origin={origin[:80]})",
+                    user_agent=request.headers.get("user-agent") or "",
+                )
                 return JSONResponse(
                     status_code=403,
                     content={
@@ -627,6 +678,17 @@ async def _extension_cors(request: Request, call_next):
                     },
                 )
             if sec_fetch_site == "cross-site":
+                record_access_event(
+                    decision="blocked",
+                    scope="csrf",
+                    client_ip=resolve_access_ip(request),
+                    method=request.method,
+                    path=path,
+                    status=403,
+                    code="csrf_cross_site_blocked",
+                    reason="已拦截跨站管理请求 (Sec-Fetch-Site=cross-site)",
+                    user_agent=request.headers.get("user-agent") or "",
+                )
                 return JSONResponse(
                     status_code=403,
                     content={
@@ -638,6 +700,11 @@ async def _extension_cors(request: Request, call_next):
                 )
 
     response = await call_next(request)
+    # 基础 Web 安全响应头（防止点击劫持、MIME 嗅探与 Referer 泄露）
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    if not is_public_api:
+        response.headers.setdefault("X-Frame-Options", "DENY")
     if is_allowed_ext:
         response.headers["Access-Control-Allow-Origin"] = origin
         response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
@@ -713,6 +780,7 @@ async def http_exception_handler(_request: Request, exc: HTTPException) -> JSONR
             resolved_email = looked_up.email
             resolved_auth_user = resolved_auth_user or looked_up.auth_user
     noisy = _is_auth_noise(_request, code)
+    err_client_ip = str(getattr(_request.state, "activity_client_ip", None) or "") or None
     record = {"id": f"err_{secrets.token_hex(6)}"} if noisy else record_error(
         path=_request.url.path,
         method=_request.method,
@@ -724,6 +792,7 @@ async def http_exception_handler(_request: Request, exc: HTTPException) -> JSONR
         account_id=resolved_id,
         auth_user=resolved_auth_user,
         account_email=resolved_email,
+        client_ip=err_client_ip,
         detail=exc.detail,
         exc=exc,
         source="http",
@@ -812,6 +881,7 @@ async def validation_exception_handler(
         status=code,
         message=msg,
         code=status_str,
+        client_ip=str(getattr(_request.state, "activity_client_ip", None) or "") or None,
         detail=exc.errors(),
         exc=exc,
         source="validation",
@@ -1088,6 +1158,20 @@ async def auth_check(request: Request):
     client_ip = resolve_access_ip(request)
     decision = evaluate_admin_access(request)
     is_pending = bool(decision["is_pending"])
+    if not decision["allowed"]:
+        from aistudio_api.infrastructure.utils.access_audit import record_access_event
+
+        record_access_event(
+            decision="blocked",
+            scope="admin",
+            client_ip=client_ip,
+            method=request.method,
+            path="/auth/check",
+            status=503 if decision["code"] == "admin_config_corrupted" else 403,
+            code=str(decision["code"] or "admin_blocked"),
+            reason=str(decision["message"] or "后台访问预检被拦截"),
+            user_agent=request.headers.get("user-agent") or "",
+        )
     if not decision["allowed"] and decision["can_request_approval"]:
         recorded = admin_access_store.record_pending_request(
             client_ip,
@@ -1128,8 +1212,21 @@ async def auth_request_access(request: Request):
         note = ""
 
     client_ip = resolve_access_ip(request)
+    from aistudio_api.infrastructure.utils.access_audit import record_access_event
+
     req_ok, retry_after = auth_rate_limiter.allow_request_access(client_ip)
     if not req_ok:
+        record_access_event(
+            decision="blocked",
+            scope="access_request",
+            client_ip=client_ip,
+            method=request.method,
+            path="/auth/request-access",
+            status=429,
+            code="request_access_rate_limited",
+            reason=f"访客提交访问申请过于频繁（限速 {retry_after} 秒）",
+            user_agent=request.headers.get("user-agent") or "",
+        )
         raise HTTPException(
             status_code=429,
             detail={
@@ -1148,6 +1245,17 @@ async def auth_request_access(request: Request):
             "message": "当前 IP 已有后台访问权限，请直接进入控制台",
         }
     if not decision["can_request_approval"]:
+        record_access_event(
+            decision="blocked",
+            scope="access_request",
+            client_ip=client_ip,
+            method=request.method,
+            path="/auth/request-access",
+            status=403,
+            code=str(decision["code"] or "access_request_denied"),
+            reason=str(decision["message"] or "拒绝提交访问申请"),
+            user_agent=request.headers.get("user-agent") or "",
+        )
         raise HTTPException(
             status_code=403,
             detail={
@@ -1162,6 +1270,17 @@ async def auth_request_access(request: Request):
         note=note,
         user_agent=request.headers.get("user-agent") or "",
         path="/auth/request-access",
+    )
+    record_access_event(
+        decision="blocked",
+        scope="access_request",
+        client_ip=client_ip,
+        method=request.method,
+        path="/auth/request-access",
+        status=403,
+        code="approval_requested",
+        reason=f"未授权 IP 提交后台访问申请（备注: {note}）" if note else "未授权 IP 提交后台访问申请（待审批）",
+        user_agent=request.headers.get("user-agent") or "",
     )
     return {
         "ok": True,
@@ -1357,7 +1476,7 @@ def _announce_admin_password(port: int) -> None:
             f"    登录地址: http://<服务器地址>:{port}\n"
             f"    初始密码: {password}\n"
             f"  密码同时保存在 data/{INITIAL_PASSWORD_FILENAME}，修改密码后该文件会自动删除\n"
-            "  浏览器扩展弹窗里的「管理密码」也要填同一个密码\n"
+            "  本机浏览器扩展采用本机直连免密通信，无需填写管理密码\n"
             "==================================================================\n"
         )
         try:
@@ -1392,12 +1511,10 @@ def main():
     settings.host = listen_host
     settings.port = listen_port
 
-    # 安全加固：绝不使用 forwarded_allow_ips="*"，默认仅信任本机反向代理，可通过 AISTUDIO_TRUSTED_PROXIES 显式配置
-    trusted_proxies = (
-        os.getenv("AISTUDIO_TRUSTED_PROXIES", "127.0.0.1,::1").strip()
-        or "127.0.0.1,::1"
-    )
-
+    # 安全加固：关闭 Uvicorn 内置 ProxyHeadersMiddleware（其会在路由前直接覆盖 request.client.host，
+    # 导致反向代理/Cloudflare Tunnel 下丢失原始 TCP 对端 IP，进而误拦 X-Forwarded-Host 同源校验与 CF-Connecting-IP 解析）。
+    # 真实客户端 IP、可信代理白名单（AISTUDIO_TRUSTED_PROXIES / 本机回环 / Docker 网桥）与反代同源校验
+    # 统一由 activity_log.resolve_access_ip() 与 _is_same_origin_request() 严格把关。
     import uvicorn
 
     logger.info(
@@ -1414,8 +1531,7 @@ def main():
         log_level=get_log_level().lower(),
         log_config=None,
         access_log=False,
-        proxy_headers=True,
-        forwarded_allow_ips=trusted_proxies,
+        proxy_headers=False,
     )
     server = uvicorn.Server(config)
     runtime_state.uvicorn_server = server

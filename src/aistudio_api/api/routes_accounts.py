@@ -17,7 +17,7 @@ from aistudio_api.infrastructure.account.account_store import AccountMeta
 from aistudio_api.infrastructure.account.cookie_parser import (
     load_cookies_from_auth_file,
     parse_cookie_string,
-    probe_account_benefit_tier,
+    probe_account_benefit_details,
     probe_account_email,
 )
 from aistudio_api.infrastructure.utils.common import mask_email
@@ -41,6 +41,7 @@ class AccountResponse(BaseModel):
     auth_user: str = "0"
     cookie_id: str | None = None
     tier: str = "Free"
+    is_trial: bool = False
     enabled: bool = True
     group: str = "default"
     notes: str = ""
@@ -63,6 +64,7 @@ def to_account_response(account: AccountMeta) -> AccountResponse:
         auth_user=getattr(account, "auth_user", "0") or "0",
         cookie_id=cid,
         tier=getattr(account, "tier", "Free") or "Free",
+        is_trial=bool(getattr(account, "is_trial", False)),
         enabled=getattr(account, "enabled", True),
         group=getattr(account, "group", "default") or "default",
         notes=getattr(account, "notes", "") or "",
@@ -227,6 +229,7 @@ async def detect_account_email(
     target_auth = account_service.get_account_auth_path(account_id)
     email: str | None = None
     detected_tier: str | None = None
+    detected_is_trial: bool | None = None
 
     if target_auth:
         try:
@@ -235,15 +238,18 @@ async def detect_account_email(
                 email = await probe_account_email(
                     cookie_dict, auth_user=acc.auth_user or "0"
                 )
-                http_tier = await probe_account_benefit_tier(
+                tier_details = await probe_account_benefit_details(
                     cookie_dict, auth_user=acc.auth_user or "0", default=None
                 )
-                if http_tier:
+                http_tier = tier_details.get("tier")
+                if isinstance(http_tier, str) and http_tier:
                     detected_tier = (
                         "Ultra_20X"
                         if acc.tier == "Ultra_20X" and http_tier == "Ultra"
                         else http_tier
                     )
+                    if tier_details.get("is_trial") is not None:
+                        detected_is_trial = bool(tier_details.get("is_trial"))
         except Exception as e:
             log.debug("探测账号 %s 邮箱/等级失败: %s", account_id, e)
     if email:
@@ -251,8 +257,15 @@ async def detect_account_email(
         log.info("更新账号邮箱: id=%s, email=%s", account_id, mask_email(email))
 
     if detected_tier:
-        account_service.update_account_tier(account_id, detected_tier)
-        log.info("更新账号订阅等级: id=%s, tier=%s", account_id, detected_tier)
+        account_service.update_account_tier(
+            account_id, detected_tier, is_trial=detected_is_trial
+        )
+        log.info(
+            "更新账号订阅等级: id=%s, tier=%s%s",
+            account_id,
+            detected_tier,
+            " (试用)" if detected_is_trial else "",
+        )
     acc = account_service.get_account(account_id)
     if not acc:
         raise HTTPException(status_code=404, detail="账号不存在")
@@ -264,32 +277,43 @@ async def detect_account_tier(
     account_id: str = FastApiPath(..., pattern=r"^[a-zA-Z0-9_\-\.@]+$"),
     account_service: AccountService = Depends(get_account_service),
 ) -> AccountResponse:
-    """探测并更新指定账号的订阅权益等级 (Free / Pro / Ultra / Plus)。"""
+    """探测并更新指定账号的订阅权益等级 (Free / Pro / Ultra / Plus) 与试用标记。"""
     acc = account_service.get_account(account_id)
     if not acc:
         raise HTTPException(status_code=404, detail="账号不存在")
 
     detected_tier: str | None = None
+    detected_is_trial: bool | None = None
     target_auth = account_service.get_account_auth_path(account_id)
     if target_auth:
         try:
             cookie_dict = load_cookies_from_auth_file(target_auth)
             if cookie_dict:
-                probed_tier = await probe_account_benefit_tier(
+                tier_details = await probe_account_benefit_details(
                     cookie_dict, auth_user=acc.auth_user or "0", default=None
                 )
-                if probed_tier:
+                probed_tier = tier_details.get("tier")
+                if isinstance(probed_tier, str) and probed_tier:
                     detected_tier = (
                         "Ultra_20X"
                         if acc.tier == "Ultra_20X" and probed_tier == "Ultra"
                         else probed_tier
                     )
+                    if tier_details.get("is_trial") is not None:
+                        detected_is_trial = bool(tier_details.get("is_trial"))
         except Exception as e:
             log.debug("探测账号 %s 订阅等级失败: %s", account_id, e)
 
     if detected_tier:
-        account_service.update_account_tier(account_id, detected_tier)
-        log.info("更新账号订阅等级: id=%s, tier=%s", account_id, detected_tier)
+        account_service.update_account_tier(
+            account_id, detected_tier, is_trial=detected_is_trial
+        )
+        log.info(
+            "更新账号订阅等级: id=%s, tier=%s%s",
+            account_id,
+            detected_tier,
+            " (试用)" if detected_is_trial else "",
+        )
     acc = account_service.get_account(account_id)
     if not acc:
         raise HTTPException(status_code=404, detail="账号不存在")
@@ -819,6 +843,7 @@ async def import_cookies(
 ) -> ImportCookiesResponse:
     """从 Cookie 导入账号（支持 JSON 数组、Netscape、KV 或 JSON 对象）。"""
     raw_text = req.cookies.strip()
+    imported_is_trial: bool | None = None
     if raw_text.startswith(("{", "[")):
         with contextlib.suppress(Exception):
             parsed_json = json.loads(raw_text)
@@ -899,12 +924,19 @@ async def import_cookies(
                     req.auth_user = _clean_auth_user(parsed_json["authUser"])
                 if "g1Tier" in parsed_json and parsed_json["g1Tier"] is not None and not req.tier:
                     tm_tier = str(parsed_json["g1Tier"]).upper()
+                    if ":TRIAL" in tm_tier:
+                        imported_is_trial = True
+                        tm_tier = tm_tier.split(":", 1)[0]
                     if tm_tier == "TIER1":
                         req.tier = "Pro"
                     elif tm_tier == "TIER2":
                         req.tier = "Ultra"
                     elif tm_tier == "TIER0":
                         req.tier = "Free"
+                if "is_trial" in parsed_json and parsed_json["is_trial"] is not None:
+                    imported_is_trial = bool(parsed_json["is_trial"])
+                elif "isTrial" in parsed_json and parsed_json["isTrial"] is not None:
+                    imported_is_trial = bool(parsed_json["isTrial"])
                 if "email" in parsed_json and not req.email:
                     req.email = _clean_opt_email(parsed_json["email"])
     had_active_account = account_service.get_active_account() is not None
@@ -934,6 +966,7 @@ async def import_cookies(
     cid = f"cookie_{secrets.token_hex(4)}"
     detected_email = req.email
     detected_tier = req.tier
+    detected_is_trial: bool | None = imported_is_trial
     if not detected_email or not detected_tier:
         raw_cookies_list = storage_state.get("cookies")
         if isinstance(raw_cookies_list, list):
@@ -950,11 +983,14 @@ async def import_cookies(
                         )
                 if not detected_tier:
                     with contextlib.suppress(Exception):
-                        probed = await probe_account_benefit_tier(
+                        probed_details = await probe_account_benefit_details(
                             cookie_dict, auth_user=req.auth_user or "0"
                         )
-                        if probed and probed != "Free":
+                        probed = probed_details.get("tier")
+                        if isinstance(probed, str) and probed and probed != "Free":
                             detected_tier = probed
+                        if probed_details.get("is_trial") is not None:
+                            detected_is_trial = bool(probed_details.get("is_trial"))
     detected_tier = detected_tier or "Free"
     account = account_service.save_account_from_cookies(
         name=name,
@@ -964,6 +1000,7 @@ async def import_cookies(
         auth_user=req.auth_user or "0",
         cookie_id=cid,
         tier=detected_tier,
+        is_trial=detected_is_trial,
     )
     if runtime_state.rotator:
         runtime_state.rotator.add_account(account.id)
@@ -1167,6 +1204,15 @@ async def import_bundle(
         )
         acc_auth_user = _au_cand if _re.fullmatch(r"\d{1,2}", _au_cand) else "0"
         acc_tier = str(item.get("tier") or "")
+        acc_is_trial: bool | None = (
+            bool(item.get("is_trial"))
+            if "is_trial" in item and item.get("is_trial") is not None
+            else (
+                bool(item.get("isTrial"))
+                if "isTrial" in item and item.get("isTrial") is not None
+                else None
+            )
+        )
         if not acc_email or not acc_tier:
             raw_cookies_list = storage_state.get("cookies")
             if isinstance(raw_cookies_list, list):
@@ -1183,11 +1229,14 @@ async def import_bundle(
                             )
                     if not acc_tier:
                         with contextlib.suppress(Exception):
-                            probed = await probe_account_benefit_tier(
+                            probed_details = await probe_account_benefit_details(
                                 cookie_dict, auth_user=acc_auth_user
                             )
-                            if probed and probed != "Free":
+                            probed = probed_details.get("tier")
+                            if isinstance(probed, str) and probed and probed != "Free":
                                 acc_tier = probed
+                            if probed_details.get("is_trial") is not None:
+                                acc_is_trial = bool(probed_details.get("is_trial"))
         acc_tier = acc_tier or "Free"
         cid = f"cookie_{secrets.token_hex(4)}"
 
@@ -1198,6 +1247,7 @@ async def import_bundle(
             auth_user=acc_auth_user,
             cookie_id=cid,
             tier=acc_tier,
+            is_trial=acc_is_trial,
         )
         rotator = getattr(runtime_state, "rotator", None)
         if rotator:
