@@ -37,8 +37,9 @@ from typing import Any
 DEFAULT_REPO = "sitingge/aistudio-api-oneclick"
 DEFAULT_BRANCH = "save"
 DEFAULT_CHANNEL = "stable"
-UPDATER_PROTOCOL_VERSION = 4
-USER_AGENT = "aistudio-api-oneclick-updater/4.0"
+UPDATER_PROTOCOL_VERSION = 5
+USER_AGENT = "aistudio-api-oneclick-updater/5.0"
+SIGNER_SOURCE_FINGERPRINT_REL = "waa-signer/.signer_source_sha256"
 # 第三方镜像只用来加速：查询更新信息，以及下载「已知官方 SHA-256」的发布包（下载后必须比对一致）。
 # 没有官方校验值时一律只走 GitHub 官方地址，避免镜像站被劫持或替换后把恶意代码装进来。
 GITHUB_MIRRORS: tuple[str, ...] = (
@@ -1285,6 +1286,7 @@ def check_upstream_update(
             releases_override=releases_override,
         )
         if rel_res is not None:
+            rel_res.update(_get_docker_update_status(root))
             return rel_res
     except Exception as exc:
         release_err = exc
@@ -1473,6 +1475,7 @@ def check_upstream_update(
                 }
             )
 
+    docker_meta = _get_docker_update_status(root)
     return {
         "ok": True,
         "has_update": has_update,
@@ -1492,6 +1495,7 @@ def check_upstream_update(
         "commits": pending_commits,
         "recent_commits": recent_commits,
         "changed_files": changed_files,
+        **docker_meta,
     }
 
 
@@ -1704,10 +1708,17 @@ def _try_bootstrap_newer_updater(
     return None
 
 
-def _prune_removed_managed_files(extract_root: Path, root: Path) -> list[str]:
+def _prune_removed_managed_files(
+    extract_root: Path,
+    root: Path,
+    *,
+    skip_prefixes: tuple[str, ...] = (),
+) -> list[str]:
     """清理受管源码目录中上游已删除的旧文件，避免大规模重构后残留旧模块或冲突 Go/Python 文件。"""
     removed: list[str] = []
     for rel_dir in MANAGED_SYNC_DIRS:
+        if skip_prefixes and any(rel_dir.startswith(p) for p in skip_prefixes):
+            continue
         src_dir = extract_root / rel_dir
         dst_dir = root / rel_dir
         if not src_dir.is_dir() or not dst_dir.is_dir():
@@ -1763,6 +1774,112 @@ def _is_running_in_docker() -> bool:
     except OSError:
         pass
     return False
+
+
+def compute_signer_source_fingerprint(
+    root: Path,
+    *,
+    signer_dir: Path | None = None,
+) -> str:
+    """计算 waa-signer 源码（排除 bin/、.deps/ 与构建产物）的跨平台确定性 SHA-256 指纹。"""
+    base = signer_dir if signer_dir is not None else (root / "waa-signer")
+    if not base.is_dir():
+        return ""
+    hasher = hashlib.sha256()
+    file_count = 0
+    for p in sorted(base.rglob("*"), key=lambda x: x.relative_to(base).as_posix()):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(base).as_posix()
+        top = rel.split("/", 1)[0]
+        if top in ("bin", ".deps", "__pycache__") or rel == ".signer_source_sha256":
+            continue
+        if p.suffix.lower() in (".exe", ".old", ".dll", ".so", ".dylib", ".a", ".o", ".tmp"):
+            continue
+        raw = p.read_bytes()
+        # 统一文本文件换行符为 LF，确保 Windows 打包与 Linux Docker 构建算出的指纹完全一致
+        if _is_text_file(p) or p.suffix.lower() in (".go", ".mod", ".sum", ".c", ".h", ".zig", ".sh", ".env"):
+            raw = raw.replace(b"\r\n", b"\n")
+        hasher.update(rel.encode("utf-8"))
+        hasher.update(b"\x00")
+        hasher.update(raw)
+        hasher.update(b"\x00")
+        file_count += 1
+    return hasher.hexdigest() if file_count > 0 else ""
+
+
+def read_local_signer_source_fingerprint(root: Path) -> str:
+    """读取本地签名器源码指纹（优先读取镜像构建时落盘的 .signer_source_sha256，其次实时计算）。"""
+    fp_file = root / SIGNER_SOURCE_FINGERPRINT_REL
+    if fp_file.is_file():
+        with contextlib.suppress(OSError):
+            val = fp_file.read_text(encoding="utf-8", errors="ignore").strip().lower()
+            if len(val) == 64 and all(ch in "0123456789abcdef" for ch in val):
+                return val
+    return compute_signer_source_fingerprint(root)
+
+
+def _infer_local_release_type(local: dict[str, Any]) -> str:
+    local_tag = str(local.get("release_tag") or "").strip()
+    local_is_pre = bool(local.get("release_prerelease")) or (
+        "beta" in local_tag.lower() if local_tag else local.get("channel") == "beta"
+    )
+    return "beta" if local_is_pre else "stable"
+
+
+def _get_docker_update_status(root: Path) -> dict[str, Any]:
+    in_docker = _is_running_in_docker()
+    supervised = os.getenv("AISTUDIO_DOCKER_SUPERVISED") == "1"
+    has_fp = bool(read_local_signer_source_fingerprint(root)) if in_docker else False
+    return {
+        "in_docker": in_docker,
+        "docker_supervised": supervised,
+        "docker_hot_update_supported": bool(in_docker and has_fp),
+    }
+
+
+def _parse_requirement_specs(req_file: Path) -> dict[str, str]:
+    """解析 requirements.txt 中的规范化依赖行（忽略注释与空行），返回 {norm_pkg_name: normalized_line}。"""
+    if not req_file.is_file():
+        return {}
+    specs: dict[str, str] = {}
+    with contextlib.suppress(OSError):
+        for raw_line in req_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw_line.split("#", 1)[0].strip()
+            if not line or line.startswith(("-", "--")):
+                continue
+            m = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)", line)
+            if not m:
+                continue
+            norm_name = re.sub(r"[-_.]+", "-", m.group(1)).lower()
+            specs[norm_name] = re.sub(r"\s+", "", line)
+    return specs
+
+
+def _find_missing_docker_dependencies(old_req: Path, new_req: Path) -> list[str]:
+    """检查 Docker 容器内本次更新的 requirements.txt 是否有当前镜像未安装的新增/变动依赖。"""
+    new_specs = _parse_requirement_specs(new_req)
+    if not new_specs:
+        return []
+    old_specs = _parse_requirement_specs(old_req)
+    changed_pkgs = [
+        (name, spec)
+        for name, spec in new_specs.items()
+        if old_specs.get(name) != spec
+    ]
+    if not changed_pkgs:
+        return []
+    import importlib.metadata
+
+    missing: list[str] = []
+    for norm_name, spec in changed_pkgs:
+        try:
+            importlib.metadata.version(norm_name)
+        except importlib.metadata.PackageNotFoundError:
+            missing.append(spec)
+        except Exception:
+            missing.append(spec)
+    return missing
 
 
 def _ensure_unix_exec_bit(path: Path, rel_posix: str) -> None:
@@ -1862,20 +1979,25 @@ def apply_upstream_update(
     _bootstrapped: bool = False,
 ) -> dict[str, Any]:
     """Download and safely overlay upstream Release (or branch) files onto ``root`` while preserving user data."""
-    if archive_bytes is None and _is_running_in_docker():
-        return {
-            "ok": False,
-            "in_docker": True,
-            "error": (
-                "检测到当前运行在 Docker 容器内：运行时镜像不含 Go/Zig 编译工具链，"
-                "且容器内在线覆盖文件在重建后会丢失，PID 1 退出也可能导致容器停机。"
-                "请在宿主机更新代码或切换分支后执行 `docker compose build --no-cache && docker compose up -d` 完成升级。"
-            ),
-        }
-
+    in_docker = _is_running_in_docker()
     repo_name, branch_name = _detect_repo_and_branch(root, repo, branch)
     resolved_channel = _resolve_update_channel(root, channel)
     update_source = "release"
+
+    if in_docker:
+        local_info = read_local_version_info(root)
+        local_type = _infer_local_release_type(local_info)
+        target_type = "beta" if resolved_channel == "beta" else "stable"
+        if local_type != target_type:
+            return {
+                "ok": False,
+                "in_docker": True,
+                "docker_rebuild_required": True,
+                "error": (
+                    "Docker 容器内不支持直接跨通道切换（稳定版 SpiderMonkey 152 ↔ 测试版 SpiderMonkey 159 需要重编底层签名器）。"
+                    "请在宿主机切换对应代码包后执行 `docker compose build --no-cache && docker compose up -d`。"
+                ),
+            }
 
     if remote_override is not None:
         remote = dict(remote_override)
@@ -1893,6 +2015,16 @@ def apply_upstream_update(
         )
         if not check.get("ok"):
             return {"ok": False, "error": check.get("error") or "检查上游更新失败"}
+        if in_docker and check.get("is_channel_switch"):
+            return {
+                "ok": False,
+                "in_docker": True,
+                "docker_rebuild_required": True,
+                "error": (
+                    "Docker 容器内不支持直接跨通道切换（稳定版 ↔ 测试版需要重编底层签名器）。"
+                    "请在宿主机切换对应代码包后执行 `docker compose build --no-cache && docker compose up -d`。"
+                ),
+            }
         remote = dict(check.get("remote") or {})
         update_source = str(check.get("source") or ("release" if remote.get("tag_name") else "branch"))
 
@@ -1938,6 +2070,51 @@ def apply_upstream_update(
         entries = list(tmp_path.iterdir())
         extract_root = entries[0] if len(entries) == 1 and entries[0].is_dir() else tmp_path
 
+        # Docker 容器智能预检（零文件落盘前校验）：
+        # 1) 签名器源码指纹必须与当前镜像一致（容器内无 Go/Zig 工具链无法重编）
+        # 2) requirements.txt 不能新增当前镜像未安装的 Python 依赖包
+        if in_docker:
+            local_fp = read_local_signer_source_fingerprint(root)
+            remote_fp = (
+                read_local_signer_source_fingerprint(extract_root)
+                or compute_signer_source_fingerprint(extract_root)
+            )
+            if not local_fp:
+                return {
+                    "ok": False,
+                    "in_docker": True,
+                    "docker_rebuild_required": True,
+                    "error": (
+                        "当前 Docker 镜像为旧版构建，尚未写入签名器指纹与原地守护脚本。"
+                        "请先在宿主机最后重建一次镜像（`git pull && docker compose build --no-cache && docker compose up -d`），"
+                        "升级后日常代码/前端/扩展更新即可直接在后台一键拉取生效。"
+                    ),
+                }
+            if remote_fp and local_fp != remote_fp:
+                return {
+                    "ok": False,
+                    "in_docker": True,
+                    "docker_rebuild_required": True,
+                    "error": (
+                        "本次更新涉及底层 waa-signer 签名器源码变更，而 Docker 运行时容器不含 Go/Zig 编译工具链。"
+                        "请在宿主机更新代码后执行 `docker compose build --no-cache && docker compose up -d` 完成升级。"
+                    ),
+                }
+            missing_deps = _find_missing_docker_dependencies(
+                root / "requirements.txt", extract_root / "requirements.txt"
+            )
+            if missing_deps:
+                return {
+                    "ok": False,
+                    "in_docker": True,
+                    "docker_rebuild_required": True,
+                    "missing_dependencies": missing_deps,
+                    "error": (
+                        f"本次更新新增了容器内尚未安装的 Python 依赖（{', '.join(missing_deps[:6])}）。"
+                        "请在宿主机更新代码后执行 `docker compose build --no-cache && docker compose up -d` 完成升级。"
+                    ),
+                }
+
         # 两段式自举：若上游携带更新版本的 updater.py，先升级更新器再由新版接管大规模落盘
         if not _bootstrapped:
             boot_res = _try_bootstrap_newer_updater(
@@ -1973,6 +2150,10 @@ def apply_upstream_update(
             if _should_preserve(rel_posix):
                 skipped_files.append(rel_posix)
                 continue
+            # Docker 容器热更新时保护镜像编译好的 Linux waa-signer 二进制与签名器指纹，不写入 Windows .exe 或多余源码
+            if in_docker and (rel_posix == "waa-signer" or rel_posix.startswith("waa-signer/")):
+                skipped_files.append(rel_posix)
+                continue
             dst_file = root / rel
             if _files_have_same_content(src_file, dst_file):
                 unchanged_count += 1
@@ -2002,14 +2183,18 @@ def apply_upstream_update(
                 failed_files.append(rel_posix)
 
         # 清理受管源码目录中上游已删除的旧文件
-        removed_files = _prune_removed_managed_files(extract_root, root)
-        if any(
+        removed_files = _prune_removed_managed_files(
+            extract_root,
+            root,
+            skip_prefixes=("waa-signer/",) if in_docker else (),
+        )
+        if not in_docker and any(
             r.startswith("waa-signer/") and not r.startswith("waa-signer/bin/")
             for r in removed_files
         ):
             signer_source_updated = True
 
-    if sys.platform != "win32":
+    if sys.platform != "win32" and not in_docker:
         unix_signer_bin = root / "waa-signer" / "bin" / "waa-signer"
         build_sh = root / "waa-signer" / "build.sh"
         need_unix_rebuild = build_sh.is_file() and (
@@ -2070,6 +2255,9 @@ def apply_upstream_update(
         "signer_source_updated": signer_source_updated,
         "signer_rebuilt": signer_rebuilt,
         "signer_check": signer_check,
+        "in_docker": in_docker,
+        "docker_hot_updated": in_docker,
+        "docker_supervised": os.getenv("AISTUDIO_DOCKER_SUPERVISED") == "1",
     }
 
 

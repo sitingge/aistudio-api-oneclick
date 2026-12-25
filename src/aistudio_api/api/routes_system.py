@@ -3481,7 +3481,7 @@ async def pool_extension_restart_browser(
     req: ExtensionRestartBrowserRequest,
     request: Request,
 ) -> dict[str, object]:
-    """为 v2.3.4 及以下旧版 Chrome / Edge 扩展执行本机温和重启（保留标签页）以直接加载最新扩展。"""
+    """为 v2.3.4 及以下旧版 Chrome / Edge / Firefox（永久安装版）执行本机温和重启（保留标签页）以加载最新扩展。"""
     import asyncio
 
     from aistudio_api.infrastructure.browser import extension_bridge
@@ -3496,6 +3496,28 @@ async def pool_extension_restart_browser(
         extension_bridge.restart_browser_for_legacy_extension,
         browser_hint=req.browser_hint,
         profile_dir=req.profile_dir,
+    )
+
+
+@protected_router.post("/pool/extension/open-firefox-debug")
+async def pool_extension_open_firefox_debug(
+    request: Request,
+    profile_dir: str | None = Body(default=None, embed=True),
+) -> dict[str, object]:
+    """仅限本机：在 Firefox 中打开 about:debugging#/runtime/this-firefox 方便标准版火狐用户点「重新载入」。"""
+    import asyncio
+
+    from aistudio_api.infrastructure.browser import extension_bridge
+    from aistudio_api.infrastructure.utils.activity_log import is_direct_local_request
+
+    if not is_direct_local_request(request):
+        raise HTTPException(
+            403,
+            detail="仅允许在本机（127.0.0.1）控制台打开本机 Firefox 调试页",
+        )
+    return await asyncio.to_thread(
+        extension_bridge.open_firefox_debug_page,
+        profile_dir=profile_dir,
     )
 
 
@@ -3770,7 +3792,10 @@ async def get_server_listen_config() -> dict[str, object]:
     cfg_host = str(cfg.get("host") or "0.0.0.0")
     can_auto_restart = bool(
         getattr(runtime_state, "uvicorn_server", None) is not None
-        and not (sys.platform != "win32" and os.getpid() == 1)
+        and (
+            not (sys.platform != "win32" and os.getpid() == 1)
+            or os.getenv("AISTUDIO_DOCKER_SUPERVISED") == "1"
+        )
     )
     return {
         "listen_host": active_host,
@@ -4058,12 +4083,38 @@ def _schedule_gateway_restart(
     server = getattr(runtime_state, "uvicorn_server", None)
     if server is None or os.getenv("PYTEST_CURRENT_TEST"):
         return False
-    if sys.platform != "win32" and os.getpid() == 1:
+
+    docker_supervised = os.getenv("AISTUDIO_DOCKER_SUPERVISED") == "1"
+    if sys.platform != "win32" and os.getpid() == 1 and not docker_supervised:
         logger.warning("当前进程为容器 PID 1，跳过进程内接力重启（请通过容器编排重启）")
         return False
 
     target_host = str(host or getattr(runtime_state, "listen_host", None) or settings.host or "0.0.0.0")
     old_port = int(getattr(runtime_state, "listen_port", None) or port)
+
+    if docker_supervised:
+        try:
+            restart_exit_code = int(os.getenv("AISTUDIO_RESTART_EXIT_CODE") or "42")
+        except ValueError:
+            restart_exit_code = 42
+
+        async def _do_docker_supervised_restart() -> None:
+            await asyncio.sleep(delay_seconds)
+            logger.info(
+                "Docker 守护模式：正在优雅停止当前进程并以退出码 %d 触发原地热重启...",
+                restart_exit_code,
+            )
+            runtime_state.requested_exit_code = restart_exit_code
+            try:
+                server.should_exit = True
+            except Exception:
+                pass
+            # 兜底：若优雅关闭超过 6 秒仍未退出，直接以约定退出码交由 docker-entrypoint.sh 原地拉起新版
+            await asyncio.sleep(6.0)
+            os._exit(restart_exit_code)
+
+        _BACKGROUND_TASKS.add(asyncio.create_task(_do_docker_supervised_restart()))
+        return True
 
     async def _do_restart() -> None:
         await asyncio.sleep(delay_seconds)
@@ -4119,19 +4170,11 @@ async def apply_system_update(
     proxy_url = settings.proxy_url or ""
     async with lock:
         logger.info("收到 Web 控制台在线更新请求（通道=%s），先执行更新前置检查...", channel or "默认")
-        # 1) 前置检查：Docker 容器或上游元数据不可达时直接报错，不中断当前运行中的 waa-signer 与请求
+        # 1) 前置检查：上游元数据不可达或 Docker 内跨通道切换时直接报错，不中断当前运行中的 waa-signer 与请求
         in_docker_fn = getattr(updater, "_is_running_in_docker", None) or getattr(
             updater, "is_running_in_docker", None
         )
-        if callable(in_docker_fn) and in_docker_fn():
-            raise HTTPException(
-                400,
-                detail=(
-                    "检测到当前运行在 Docker 容器内：运行时镜像不含 Go/Zig 编译工具链，"
-                    "且容器内在线覆盖文件在重建后会丢失，PID 1 退出也可能导致容器停机。"
-                    "请在宿主机更新代码或切换分支后执行 `docker compose build --no-cache && docker compose up -d` 完成升级。"
-                ),
-            )
+        in_docker_runtime = bool(callable(in_docker_fn) and in_docker_fn())
 
         preflight_remote: dict[str, Any] | None = None
         check_fn = getattr(updater, "check_upstream_update", None)
@@ -4151,25 +4194,29 @@ async def apply_system_update(
                 raise HTTPException(502, detail=f"检查上游更新失败: {exc}") from exc
             if not isinstance(check_res, dict):
                 raise HTTPException(502, detail="检查上游更新返回格式异常")
-            if check_res.get("in_docker"):
-                raise HTTPException(
-                    400,
-                    detail=str(check_res.get("error") or "Docker 容器内不支持在线更新"),
-                )
             if not check_res.get("ok"):
                 raise HTTPException(
                     502,
                     detail=str(check_res.get("error") or "检查上游更新失败"),
                 )
+            if in_docker_runtime and check_res.get("is_channel_switch"):
+                raise HTTPException(
+                    400,
+                    detail=(
+                        "Docker 容器内不支持直接跨通道切换（稳定版 ↔ 测试版需要重编底层签名器）。"
+                        "请在宿主机切换对应代码包后执行 `docker compose build --no-cache && docker compose up -d`。"
+                    ),
+                )
             raw_remote = check_res.get("remote")
             if isinstance(raw_remote, dict) and raw_remote:
                 preflight_remote = raw_remote
 
-        # 2) 前置检查通过后再优雅释放托管的 waa-signer 子进程文件锁，确保可平滑替换 waa-signer.exe
-        with contextlib.suppress(Exception):
-            from aistudio_api.infrastructure.waa.daemon import stop_signer_daemon
+        # 2) 前置检查通过后再优雅释放托管的 waa-signer 子进程文件锁（Docker 热更新不替换签名器二进制，避免无谓中断）
+        if not in_docker_runtime:
+            with contextlib.suppress(Exception):
+                from aistudio_api.infrastructure.waa.daemon import stop_signer_daemon
 
-            await stop_signer_daemon()
+                await stop_signer_daemon()
         try:
             apply_kwargs: dict[str, Any] = {
                 "channel": channel or None,

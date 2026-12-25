@@ -92,7 +92,11 @@ COPY main.py VERSION.txt ./
 COPY defaults/config.yaml /app/defaults/config.yaml
 COPY docker-entrypoint.sh /app/docker-entrypoint.sh
 
-RUN sed -i 's/\r$//' /app/docker-entrypoint.sh \
+# Compute exact waa-signer source fingerprint using updater.py so Docker hot-updates can safely verify signer parity
+COPY --from=signer-builder /build/waa-signer /tmp/_waa_signer_src
+RUN python3 -c "from pathlib import Path; import sys; sys.path.insert(0, '/app/scripts'); import updater; fp = updater.compute_signer_source_fingerprint(Path('/app'), signer_dir=Path('/tmp/_waa_signer_src')); Path('/app/waa-signer/.signer_source_sha256').write_text((fp or '') + '\n', encoding='utf-8')" \
+    && rm -rf /tmp/_waa_signer_src \
+    && sed -i 's/\r$//' /app/docker-entrypoint.sh \
     && mkdir -p /app/data/accounts /app/data/waa_workers /tmp \
     && chmod +x /app/main.py /app/docker-entrypoint.sh /app/waa-signer/bin/waa-signer
 

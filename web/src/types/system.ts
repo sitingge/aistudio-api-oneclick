@@ -261,6 +261,9 @@ export interface SystemUpdateCheckResponse {
   commits?: UpdateCommitItem[]
   recent_commits?: UpdateCommitItem[]
   changed_files?: UpdateChangedFileItem[]
+  in_docker?: boolean
+  docker_supervised?: boolean
+  docker_hot_update_supported?: boolean
   error?: string
 }
 
@@ -290,6 +293,9 @@ export interface SystemUpdateApplyResponse {
   deps_changed_files?: string[]
   signer_updated?: boolean
   signer_check?: { ok?: boolean; engine?: string; mode?: string; error?: string } | null
+  in_docker?: boolean
+  docker_hot_updated?: boolean
+  docker_supervised?: boolean
   restarting?: boolean
   error?: string
 }

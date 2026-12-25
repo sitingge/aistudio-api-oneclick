@@ -44,6 +44,22 @@ const selectedChannel = ref<'stable' | 'beta'>(
     : 'stable',
 )
 
+const DOCKER_REBUILD_CMD = 'git pull origin save && docker compose build --no-cache && docker compose up -d'
+const dockerCmdCopied = ref(false)
+
+async function copyDockerRebuildCmd() {
+  try {
+    await navigator.clipboard.writeText(DOCKER_REBUILD_CMD)
+    dockerCmdCopied.value = true
+    toast.success('已复制宿主机 Docker 重建升级命令')
+    setTimeout(() => {
+      dockerCmdCopied.value = false
+    }, 2000)
+  } catch {
+    toast.warning('未能写入剪贴板，请手动复制上方命令')
+  }
+}
+
 const isReleaseMode = computed(() => data.value?.source === 'release')
 
 const localReleaseType = computed<'stable' | 'beta'>(() => {
@@ -325,6 +341,40 @@ watch(
             测试版
           </button>
         </div>
+      </div>
+
+      <!-- Docker 容器智能在线更新说明卡 -->
+      <div
+        v-if="data?.in_docker"
+        class="rounded-xl border border-sky-200 dark:border-sky-500/40 bg-sky-50/80 dark:bg-sky-500/10 px-3.5 py-2.5 text-xs text-sky-900 dark:text-sky-200 space-y-1.5"
+      >
+        <div class="font-semibold flex items-center justify-between gap-2 flex-wrap">
+          <span>
+            {{
+              data.docker_hot_update_supported
+                ? 'Docker 容器模式：支持日常代码 / 前端 / 扩展在线热更新'
+                : 'Docker 容器模式：当前镜像需先在宿主机重建一次'
+            }}
+          </span>
+          <button
+            type="button"
+            class="px-2 py-0.5 rounded-md border border-sky-300 dark:border-sky-500/50 bg-white/80 dark:bg-slate-900/60 text-[11px] font-medium hover:border-sky-500 cursor-pointer"
+            @click="copyDockerRebuildCmd"
+          >
+            {{ dockerCmdCopied ? '已复制重建命令' : '复制宿主机重建命令' }}
+          </button>
+        </div>
+        <p class="text-[11px] opacity-90 leading-relaxed">
+          <template v-if="data.docker_hot_update_supported">
+            日常同通道代码与界面更新可直接点击下方按钮拉取{{ data.docker_supervised ? '并自动原地重启生效' : '（更新后在宿主机执行 docker restart 生效）' }}；若涉及底层签名器变更、跨通道切换（稳定版↔测试版）或新增 Python 依赖，会自动拦截并提示在宿主机重建镜像。注意：删除重建容器后会回到构建镜像时的版本。
+          </template>
+          <template v-else>
+            旧版 Docker 镜像尚未写入签名器指纹与原地守护脚本，请先在宿主机执行一次重建命令升级镜像，之后日常小版本即可在后台直接拉取热更新。
+          </template>
+        </p>
+        <code class="block font-mono text-[11px] bg-white/80 dark:bg-slate-900/70 rounded-lg px-2.5 py-1.5 text-slate-700 dark:text-slate-200 break-all">
+          {{ DOCKER_REBUILD_CMD }}
+        </code>
       </div>
 
       <!-- 顶部状态横幅 -->

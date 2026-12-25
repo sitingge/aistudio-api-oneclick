@@ -1,3 +1,5 @@
+const extApi = typeof browser !== 'undefined' && browser?.runtime ? browser : chrome
+
 function fmtTime(ts) {
   if (!ts) return '-'
   try {
@@ -31,7 +33,7 @@ function updateRemotePwdVisibility(urlStr) {
 }
 
 async function refreshStatus() {
-  const res = await chrome.runtime.sendMessage({ type: 'status' })
+  const res = await extApi.runtime.sendMessage({ type: 'status' })
   if (!res) return
 
   const instanceBadge = document.getElementById('instanceBadge')
@@ -112,7 +114,7 @@ document.addEventListener('DOMContentLoaded', () => {
     syncBtn.disabled = true
     syncBtn.textContent = '同步中...'
     try {
-      await chrome.runtime.sendMessage({ type: 'push-now' })
+      await extApi.runtime.sendMessage({ type: 'push-now' })
       await refreshStatus()
     } finally {
       syncBtn.disabled = false
@@ -124,7 +126,7 @@ document.addEventListener('DOMContentLoaded', () => {
     importAllBtn.disabled = true
     importAllBtn.textContent = '正在探活并导入全部账号...'
     try {
-      await chrome.runtime.sendMessage({ type: 'import-all' })
+      await extApi.runtime.sendMessage({ type: 'import-all' })
       await refreshStatus()
     } finally {
       importAllBtn.disabled = false
@@ -136,7 +138,7 @@ document.addEventListener('DOMContentLoaded', () => {
     refreshBtn.disabled = true
     refreshBtn.textContent = '刷新中...'
     try {
-      await chrome.runtime.sendMessage({ type: 'refresh-now' })
+      await extApi.runtime.sendMessage({ type: 'refresh-now' })
       await refreshStatus()
     } finally {
       refreshBtn.disabled = false
@@ -155,16 +157,16 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     saveBtn.disabled = true
     try {
-      // 跨设备推送时按需申请目标站点的可选主机权限（拒绝也不阻断标准 CORS 请求）
-      if (!isLocal && chrome.permissions?.request) {
+      // 跨设备推送时在用户点击同步调用栈中按需申请目标站点的可选主机权限（符合 Firefox 用户手势策略）
+      if (!isLocal && extApi.permissions?.request) {
         try {
           const parsed = new URL(nextUrl)
-          await chrome.permissions.request({ origins: [`${parsed.protocol}//${parsed.host}/*`] })
+          await extApi.permissions.request({ origins: [`${parsed.protocol}//${parsed.host}/*`] })
         } catch {
           // 忽略可选权限申请异常
         }
       }
-      const saveResp = await chrome.runtime.sendMessage({
+      const saveResp = await extApi.runtime.sendMessage({
         type: 'save-settings',
         browserLabel: browserLabelInput?.value?.trim() || '',
         baseUrl: nextUrl,

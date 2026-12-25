@@ -1,22 +1,29 @@
 ================================================================
- AI Studio PG · Cookie 同步扩展（Firefox 火狐专用版 v2.3.1）
+ AI Studio PG · Cookie 同步扩展（Firefox 火狐专用版 v2.3.6）
 ================================================================
 
 【说明】
   本目录为 Mozilla Firefox 109+ 专用 MV3 扩展包（含 gecko 固定 ID 与
-  background.scripts 事件页，兼容火狐默认容器与 Multi-Account Containers）。
+  background.scripts 事件页，兼容火狐默认配置与 Multi-Account Containers）。
   扩展固定 ID：aistudio-pg-cookie-sync@aistudio-api.local
+
+【双模式安全通信（v2.3.6）】
+  · 本机直连（127.0.0.1 / localhost）：免管理密码自动同步，不受后台 429 防爆破锁定影响。
+  · 跨设备 / VPS 推送：将网关地址改为局域网其他机器或远程地址时，弹窗自动出现
+    「目标网关管理密码（必填）」输入框（支持中文密码），目标网关未设密码时一律拒收。
 
 【方式一：标准版火狐（Firefox Release）快速加载】
   1. 在火狐地址栏打开：about:debugging#/runtime/this-firefox
   2. 点击「临时载入附加组件…」
   3. 选择本目录下的 manifest.json 文件即可立即生效并连接本机网关。
-  （注：标准版火狐出于官方签名策略，临时载入会在重启火狐后失效，下次按同样 3 步重新载入即可。）
+  （注：标准版火狐受官方签名策略限制，重启火狐后临时扩展会卸载；但在同一次运行期间，
+    v2.3.5+ 扩展支持在 Web 控制台点「一键自动刷新扩展」直接免重启热重载。）
 
 【方式二：永久安装（Firefox Developer Edition / Nightly / ESR）】
   1. 在地址栏打开 about:config，搜索 xpinstall.signatures.required 并设为 false
   2. 打开 about:addons，把本目录下的 aistudio-pg-cookie-sync.xpi 拖进页面确认安装
-  3. 安装完成后永久常驻，重启火狐无需再手动加载。
+  3. 安装完成后永久常驻，重启火狐无需再手动加载；如未来需升级旧版，Web 控制台
+     也支持自动更新 XPI 并安全重启火狐（保留标签页）。
 
 【支持多开】
   · 可用火狐多配置文件（firefox -P）或 Multi-Account Containers 多容器登录多组 Google 账号，

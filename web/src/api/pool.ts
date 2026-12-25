@@ -155,6 +155,8 @@ export const poolApi = {
   ): Promise<{
     ok: boolean
     still_running?: boolean
+    firefox_temporary?: boolean
+    ff_xpi_updated?: number
     message?: string
     error?: string
   }> {
@@ -164,6 +166,19 @@ export const poolApi = {
         browser_hint: browserHint,
         profile_dir: profileDir || null,
       }),
+    })
+  },
+
+  openFirefoxDebugPage(profileDir?: string): Promise<{
+    ok: boolean
+    url?: string
+    manifest_path?: string
+    message?: string
+    error?: string
+  }> {
+    return request('/pool/extension/open-firefox-debug', {
+      method: 'POST',
+      body: JSON.stringify({ profile_dir: profileDir || null }),
     })
   },
 

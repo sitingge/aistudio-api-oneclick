@@ -244,6 +244,8 @@ export interface ExtensionVersionMismatchItem {
   extension_dir: string
   supports_auto_reload?: boolean
   can_restart_browser?: boolean
+  firefox_install_mode?: 'permanent' | 'temporary' | null
+  profile_dir?: string | null
 }
 
 export interface ConnectedExtensionInstance {

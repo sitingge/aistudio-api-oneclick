@@ -438,6 +438,14 @@ def request_extension_reload(
         if only_mismatched and expected_ver and installed_ver == expected_ver:
             continue
         supports_auto = _version_supports_auto_reload(installed_ver)
+        ff_mode: str | None = None
+        ff_profile: str | None = None
+        if hint == "firefox":
+            ff_mode, ff_profile = _detect_firefox_install_mode(iid)
+        can_restart = (not supports_auto) and (
+            hint in ("edge", "chrome", "chromium")
+            or (hint == "firefox" and ff_mode == "permanent")
+        )
         item_info = {
             "instance_id": iid,
             "browser_hint": hint or "chrome",
@@ -445,7 +453,9 @@ def request_extension_reload(
             "installed_version": installed_ver,
             "expected_version": expected_ver,
             "supports_auto_reload": supports_auto,
-            "can_restart_browser": (not supports_auto) and hint in ("edge", "chrome", "chromium"),
+            "can_restart_browser": can_restart,
+            "firefox_install_mode": ff_mode,
+            "profile_dir": ff_profile,
         }
         if supports_auto:
             inst["pending_reload"] = {
@@ -484,30 +494,164 @@ def request_extension_reload(
     }
 
 
+def _find_firefox_permanent_install_targets(
+    profile_dir: str | None = None,
+) -> list[tuple[str, Path, Path, str]]:
+    """查找本机 Firefox 配置文件中永久安装的本扩展位置（.xpi 或解压目录）。"""
+    safe_prof = None
+    if profile_dir:
+        try:
+            safe_prof = _validate_safe_profile_dir(profile_dir)
+        except ValueError:
+            safe_prof = None
+    targets: list[tuple[str, Path, Path, str]] = []
+    for prof_name, prof_path in _iter_firefox_profiles():
+        if safe_prof and prof_name != safe_prof and prof_path.name != safe_prof:
+            continue
+        xpi_path = prof_path / "extensions" / f"{FIREFOX_EXTENSION_ID}.xpi"
+        dir_path = prof_path / "extensions" / FIREFOX_EXTENSION_ID
+        if xpi_path.is_file():
+            targets.append((prof_name, prof_path, xpi_path, "xpi"))
+        elif dir_path.is_dir():
+            targets.append((prof_name, prof_path, dir_path, "dir"))
+    return targets
+
+
+def _detect_firefox_install_mode(
+    instance_id: str | None = None,
+) -> tuple[str, str | None]:
+    """区分 Firefox 扩展是永久安装（permanent）还是标准版临时载入（temporary）。"""
+    targets = _find_firefox_permanent_install_targets()
+    if not targets:
+        return "temporary", None
+    iid = str(instance_id or "").strip()
+    if iid and iid != "default":
+        for prof_name, prof_path, _, _ in targets:
+            if iid in _read_firefox_profile_instance_ids(prof_path):
+                return "permanent", prof_name
+    return "permanent", targets[0][0]
+
+
+def _sync_firefox_permanent_extension_files(
+    targets: list[tuple[str, Path, Path, str]],
+) -> int:
+    """将随包最新 extension-firefox XPI / 源码原子同步到 Firefox 永久安装目录。"""
+    import zipfile
+
+    root = _resolve_project_root()
+    src_dir = root / "extension-firefox"
+    src_xpi = src_dir / "aistudio-pg-cookie-sync.xpi"
+    updated = 0
+    for _, _, dst_path, kind in targets:
+        if kind == "xpi":
+            if not src_xpi.is_file():
+                raise FileNotFoundError(f"缺少随包 Firefox XPI：{src_xpi}")
+            # 先验证源 XPI 完整可读，再原子替换，避免写入残缺包
+            with zipfile.ZipFile(src_xpi, "r") as zf:
+                zf.read("manifest.json")
+            tmp_path = dst_path.with_suffix(".xpi.tmp")
+            shutil.copy2(src_xpi, tmp_path)
+            tmp_path.replace(dst_path)
+            updated += 1
+        elif kind == "dir":
+            if not (src_dir / "manifest.json").is_file():
+                raise FileNotFoundError(f"缺少随包 Firefox 扩展源码：{src_dir}")
+            for rel in (
+                "manifest.json",
+                "background.js",
+                "popup.html",
+                "popup.js",
+                "icons/icon16.png",
+                "icons/icon48.png",
+                "icons/icon128.png",
+            ):
+                s = src_dir / rel
+                if s.is_file():
+                    d = dst_path / rel
+                    d.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(s, d)
+            stale_bridge = dst_path / "content_bridge.js"
+            if stale_bridge.is_file():
+                with contextlib.suppress(OSError):
+                    stale_bridge.unlink()
+            updated += 1
+    return updated
+
+
+def open_firefox_debug_page(profile_dir: str | None = None) -> dict[str, Any]:
+    """在本机 Firefox 中打开 about:debugging#/runtime/this-firefox 方便标准版火狐用户点「重新载入」。"""
+    exe = find_real_browser_executable("firefox")
+    if not exe or not Path(exe).stem.lower().startswith("firefox"):
+        return {
+            "ok": False,
+            "error": "未在本机找到 Mozilla Firefox 可执行文件，请手动打开 about:debugging#/runtime/this-firefox",
+        }
+    safe_profile: str | None = None
+    if profile_dir:
+        try:
+            safe_profile = _validate_safe_profile_dir(profile_dir)
+        except ValueError:
+            safe_profile = None
+    debug_url = "about:debugging#/runtime/this-firefox"
+    args = [exe]
+    if safe_profile:
+        args.extend(["-P", safe_profile])
+    args.extend(["-new-tab", debug_url])
+    try:
+        subprocess.Popen(
+            args,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception as exc:
+        return {"ok": False, "error": f"打开 Firefox 调试页失败：{exc}"}
+    manifest_path = str((_resolve_project_root() / "extension-firefox" / "manifest.json").resolve())
+    return {
+        "ok": True,
+        "browser_exe": exe,
+        "url": debug_url,
+        "manifest_path": manifest_path,
+        "message": "已在 Firefox 打开扩展调试页，请点击「AI Studio PG · Cookie 同步」旁的「重新载入」完成升级",
+    }
+
+
 def restart_browser_for_legacy_extension(
     *,
     browser_hint: str,
     profile_dir: str | None = None,
 ) -> dict[str, Any]:
-    """为 v2.3.4 及以下旧版 Chrome / Edge 扩展执行温和重启以从磁盘加载新版 v2.3.5 扩展。
+    """为 v2.3.4 及以下旧版 Chrome / Edge / Firefox（永久安装版）执行温和重启以加载最新扩展。
 
     安全设计：
     1. 绝不使用强制强杀（避免丢标签页与损坏配置文件），仅发温和关闭信号（CloseMainWindow / SIGTERM / AppleScript quit）；
-    2. 重启时附带 --restore-last-session 自动恢复用户原先打开的全部标签页；
-    3. Firefox 临时加载的扩展重启后会卸载，故明确拒绝自动重启 Firefox 并引导手动重载。
+    2. Chrome / Edge 重启时附带 --restore-last-session 自动恢复上次全部标签页；
+    3. Firefox 永久安装版在浏览器干净退出后自动将随包最新 XPI 原子覆盖到 Profile extensions 目录再重开；
+       标准版 Firefox 临时载入的扩展重启后会卸载，故明确提示改用调试页一键重载。
     """
     hint = str(browser_hint or "").strip().lower()
-    if hint == "firefox":
-        return {
-            "ok": False,
-            "error": "Firefox 临时加载的扩展在重启浏览器后会被清除，请打开 about:debugging#/runtime/this-firefox 点击「重新载入」升级到 v2.3.5",
-        }
-    if hint not in ("edge", "chrome", "chromium"):
+    if hint not in ("edge", "chrome", "chromium", "firefox"):
         return {"ok": False, "error": f"暂不支持自动重启浏览器类型：{hint or '未知'}"}
 
-    exe = find_real_browser_executable("edge" if hint == "edge" else "chrome")
+    ff_targets: list[tuple[str, Path, Path, str]] = []
+    if hint == "firefox":
+        ff_targets = _find_firefox_permanent_install_targets(profile_dir)
+        if not ff_targets:
+            return {
+                "ok": False,
+                "firefox_temporary": True,
+                "error": (
+                    "检测到当前 Firefox 为标准版「临时载入」模式，重启浏览器会卸载临时扩展。"
+                    "请点击「打开火狐调试页」，在 about:debugging#/runtime/this-firefox 点一次「重新载入」升级，"
+                    "之后即可支持免重启一键热重载。"
+                ),
+            }
+
+    exe_pref = "firefox" if hint == "firefox" else ("edge" if hint == "edge" else "chrome")
+    exe = find_real_browser_executable(exe_pref)
     if not exe:
         return {"ok": False, "error": f"未在本机找到 {hint} 浏览器可执行文件"}
+    if hint == "firefox" and not Path(exe).stem.lower().startswith("firefox"):
+        return {"ok": False, "error": "未在本机找到 Mozilla Firefox 可执行文件"}
 
     safe_profile: str | None = None
     if profile_dir:
@@ -516,7 +660,7 @@ def restart_browser_for_legacy_extension(
         except ValueError:
             safe_profile = None
 
-    proc_name = "msedge" if hint == "edge" else "chrome"
+    proc_name = "firefox" if hint == "firefox" else ("msedge" if hint == "edge" else "chrome")
     exited_cleanly = False
 
     try:
@@ -540,18 +684,33 @@ def restart_browser_for_legacy_extension(
             )
             exited_cleanly = res.returncode == 0
         elif sys.platform == "darwin":
-            app_name = "Microsoft Edge" if hint == "edge" else "Google Chrome"
-            subprocess.run(
-                ["osascript", "-e", f'tell application "{app_name}" to quit'],
-                capture_output=True,
-                timeout=8,
-            )
-            for _ in range(25):
-                chk = subprocess.run(["pgrep", "-x", app_name], capture_output=True)
-                if chk.returncode != 0:
-                    exited_cleanly = True
-                    break
-                time.sleep(0.2)
+            if hint == "firefox":
+                mac_apps = ["Firefox", "Firefox Developer Edition", "Firefox Nightly"]
+                for app_name in mac_apps:
+                    subprocess.run(
+                        ["osascript", "-e", f'tell application "{app_name}" to quit'],
+                        capture_output=True,
+                        timeout=6,
+                    )
+                for _ in range(25):
+                    chk = subprocess.run(["pgrep", "-x", "firefox"], capture_output=True)
+                    if chk.returncode != 0:
+                        exited_cleanly = True
+                        break
+                    time.sleep(0.2)
+            else:
+                app_name = "Microsoft Edge" if hint == "edge" else "Google Chrome"
+                subprocess.run(
+                    ["osascript", "-e", f'tell application "{app_name}" to quit'],
+                    capture_output=True,
+                    timeout=8,
+                )
+                for _ in range(25):
+                    chk = subprocess.run(["pgrep", "-x", app_name], capture_output=True)
+                    if chk.returncode != 0:
+                        exited_cleanly = True
+                        break
+                    time.sleep(0.2)
         else:
             linux_bin = Path(exe).name
             subprocess.run(["pkill", "-TERM", "-x", linux_bin], capture_output=True, timeout=5)
@@ -574,10 +733,23 @@ def restart_browser_for_legacy_extension(
             ),
         }
 
-    # 重新拉起浏览器并恢复上次全部标签页，此时 Chrome/Edge 会从磁盘全新加载 v2.3.5 扩展
-    launch_args = [exe, "--restore-last-session"]
-    if safe_profile:
-        launch_args.append(f"--profile-directory={safe_profile}")
+    # Firefox 永久安装版：浏览器干净退出释放文件锁后，先原子覆盖更新 Profile 内的 .xpi / 扩展目录
+    updated_ff_count = 0
+    if hint == "firefox" and ff_targets:
+        try:
+            updated_ff_count = _sync_firefox_permanent_extension_files(ff_targets)
+        except Exception as exc:
+            return {"ok": False, "error": f"Firefox 已关闭，但更新本地 XPI 扩展包失败：{exc}"}
+
+    # 重新拉起浏览器并恢复上次全部标签页，此时浏览器会从磁盘全新加载最新扩展
+    if hint == "firefox":
+        launch_args = [exe]
+        if safe_profile:
+            launch_args.extend(["-P", safe_profile])
+    else:
+        launch_args = [exe, "--restore-last-session"]
+        if safe_profile:
+            launch_args.append(f"--profile-directory={safe_profile}")
     try:
         subprocess.Popen(
             launch_args,
@@ -587,12 +759,24 @@ def restart_browser_for_legacy_extension(
     except Exception as exc:
         return {"ok": False, "error": f"浏览器已关闭，但重新拉起失败：{exc}"}
 
-    logger.info("已为旧版扩展执行浏览器温和重启升级: browser=%s, profile=%s", hint, safe_profile or "default")
+    logger.info(
+        "已为旧版扩展执行浏览器温和重启升级: browser=%s, profile=%s, ff_xpi_updated=%d",
+        hint,
+        safe_profile or "default",
+        updated_ff_count,
+    )
+    if hint == "firefox":
+        browser_cn = "Mozilla Firefox"
+        msg = f"已更新 Firefox 本地 XPI 扩展包（{updated_ff_count} 处）并安全重启 Mozilla Firefox，等待扩展回连..."
+    else:
+        browser_cn = "Microsoft Edge" if hint == "edge" else "Google Chrome"
+        msg = f"已安全重启 {browser_cn}（已恢复上次标签页），等待扩展回连..."
     return {
         "ok": True,
         "browser_hint": hint,
         "profile_dir": safe_profile,
-        "message": f"已安全重启 {'Microsoft Edge' if hint == 'edge' else 'Google Chrome'}（已恢复上次标签页），等待扩展回连...",
+        "ff_xpi_updated": updated_ff_count,
+        "message": msg,
     }
 
 
@@ -785,6 +969,14 @@ def get_status() -> dict[str, Any]:
         enriched_connected.append(enriched)
         if is_mismatch:
             supports_auto = _version_supports_auto_reload(installed_ver)
+            ff_mode: str | None = None
+            ff_profile: str | None = None
+            if hint == "firefox":
+                ff_mode, ff_profile = _detect_firefox_install_mode(item.get("instance_id"))
+            can_restart = (not supports_auto) and (
+                hint in ("edge", "chrome", "chromium")
+                or (hint == "firefox" and ff_mode == "permanent")
+            )
             mismatched_instances.append(
                 {
                     "instance_id": item.get("instance_id") or "default",
@@ -796,7 +988,9 @@ def get_status() -> dict[str, Any]:
                     "extensions_page_url": _extensions_manage_url(hint),
                     "extension_dir": "extension-firefox" if hint == "firefox" else "extension",
                     "supports_auto_reload": supports_auto,
-                    "can_restart_browser": (not supports_auto) and hint in ("edge", "chrome", "chromium"),
+                    "can_restart_browser": can_restart,
+                    "firefox_install_mode": ff_mode,
+                    "profile_dir": ff_profile,
                 }
             )
 
@@ -806,6 +1000,14 @@ def get_status() -> dict[str, Any]:
         installed_ver = str(_state.get("extension_version") or "").strip() or None
         if expected_ver and installed_ver != expected_ver:
             supports_auto = _version_supports_auto_reload(installed_ver)
+            ff_mode = None
+            ff_profile = None
+            if hint == "firefox":
+                ff_mode, ff_profile = _detect_firefox_install_mode("default")
+            can_restart = (not supports_auto) and (
+                hint in ("edge", "chrome", "chromium")
+                or (hint == "firefox" and ff_mode == "permanent")
+            )
             mismatched_instances.append(
                 {
                     "instance_id": "default",
@@ -816,7 +1018,9 @@ def get_status() -> dict[str, Any]:
                     "extensions_page_url": _extensions_manage_url(hint),
                     "extension_dir": "extension-firefox" if hint == "firefox" else "extension",
                     "supports_auto_reload": supports_auto,
-                    "can_restart_browser": (not supports_auto) and hint in ("edge", "chrome", "chromium"),
+                    "can_restart_browser": can_restart,
+                    "firefox_install_mode": ff_mode,
+                    "profile_dir": ff_profile,
                 }
             )
 
@@ -2739,7 +2943,10 @@ def open_pg_in_real_browser(
                     args.extend(["-P", safe_profile])
                 else:
                     args.append(f"--profile-directory={safe_profile}")
-            args.extend(["--", safe_url])
+            if is_firefox:
+                args.extend(["-new-tab", safe_url])
+            else:
+                args.extend(["--", safe_url])
             subprocess.Popen(
                 args,
                 stdout=subprocess.DEVNULL,
@@ -2827,6 +3034,7 @@ __all__ = [
     "mark_extension_seen",
     "notify_config_changed",
     "open_account_in_bound_browser",
+    "open_firefox_debug_page",
     "open_pg_in_real_browser",
     "report_from_extension",
     "request_refresh",

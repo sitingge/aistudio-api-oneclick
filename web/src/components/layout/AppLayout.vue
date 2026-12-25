@@ -197,17 +197,23 @@ async function handleAutoReloadExtensions() {
 async function handleRestartBrowserForLegacy(item: ExtensionVersionMismatchItem) {
   if (restartingBrowserId.value) return
   const hint = (item.browser_hint || '').toLowerCase() as 'edge' | 'chrome' | 'chromium' | 'firefox'
-  const label = item.browser_label || (hint === 'edge' ? 'Microsoft Edge' : 'Google Chrome')
+  const label =
+    item.browser_label ||
+    (hint === 'edge' ? 'Microsoft Edge' : hint === 'firefox' ? 'Mozilla Firefox' : 'Google Chrome')
+  const extraLine =
+    hint === 'firefox'
+      ? `• 关闭后自动将最新 v${item.expected_version} 火狐 XPI 覆盖更新到您的配置文件，再重新拉起火狐；\n`
+      : `• 重启后浏览器会直接加载最新 v${item.expected_version} 扩展，今后每次更新即可免重启一键自动刷新；\n`
   const ok = confirm(
     `将为旧版扩展（${label}）执行温和重启：\n` +
       `• 仅发送温和关闭信号，绝不强杀，重启时自动恢复您刚才打开的全部标签页；\n` +
-      `• 重启后浏览器会直接加载最新 v${item.expected_version} 扩展，今后每次更新即可免重启一键自动刷新。\n\n` +
-      `确定现在重启 ${label} 吗？`,
+      extraLine +
+      `\n确定现在重启 ${label} 吗？`,
   )
   if (!ok) return
   restartingBrowserId.value = item.instance_id
   try {
-    const res = await poolApi.restartBrowserForLegacyExtension(hint)
+    const res = await poolApi.restartBrowserForLegacyExtension(hint, item.profile_dir || undefined)
     if (!res.ok) {
       toast.warning(res.error || '浏览器未能自动重启，请按下方指引手动点一次「重新加载」', 7000)
       return
@@ -219,6 +225,26 @@ async function handleRestartBrowserForLegacy(item: ExtensionVersionMismatchItem)
     toast.error(err instanceof Error ? err.message : '安全重启浏览器失败，请手动重载扩展')
   } finally {
     restartingBrowserId.value = ''
+  }
+}
+
+async function handleOpenFirefoxDebug(item: ExtensionVersionMismatchItem) {
+  try {
+    const res = await poolApi.openFirefoxDebugPage(item.profile_dir || undefined)
+    if (!res.ok) {
+      toast.warning(res.error || '未能自动打开火狐调试页，请复制 about:debugging#/runtime/this-firefox 手动打开', 7000)
+      return
+    }
+    if (res.manifest_path) {
+      try {
+        await navigator.clipboard.writeText(res.manifest_path)
+      } catch {
+        // 忽略剪贴板受限
+      }
+    }
+    toast.success(res.message || '已在 Firefox 打开调试页，请点一次「重新载入」完成升级', 6000)
+  } catch (err: unknown) {
+    toast.error(err instanceof Error ? err.message : '打开 Firefox 调试页失败')
   }
 }
 
@@ -355,6 +381,7 @@ async function handleRefresh() {
       @recheck="checkExtensionVersion('manual')"
       @reload="handleAutoReloadExtensions"
       @restart-browser="handleRestartBrowserForLegacy"
+      @open-firefox-debug="handleOpenFirefoxDebug"
     />
   </div>
 </template>

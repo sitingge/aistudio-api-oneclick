@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { AlertTriangle, Check, Copy, RefreshCw, Puzzle, Zap, RotateCcw } from 'lucide-vue-next'
+import { AlertTriangle, Check, Copy, RefreshCw, Puzzle, Zap, RotateCcw, ExternalLink } from 'lucide-vue-next'
 import Modal from '@/components/ui/Modal.vue'
 import Button from '@/components/ui/Button.vue'
 import type { ExtensionVersionMismatchItem } from '@/types'
@@ -25,6 +25,7 @@ const emit = defineEmits<{
   recheck: []
   reload: []
   'restart-browser': [item: ExtensionVersionMismatchItem]
+  'open-firefox-debug': [item: ExtensionVersionMismatchItem]
 }>()
 
 const hasAutoReloadable = computed(() =>
@@ -32,6 +33,14 @@ const hasAutoReloadable = computed(() =>
 )
 const firstRestartableLegacy = computed(() =>
   props.items.find((item) => item.supports_auto_reload === false && item.can_restart_browser),
+)
+const firstTemporaryFirefox = computed(() =>
+  props.items.find(
+    (item) =>
+      item.supports_auto_reload === false &&
+      !item.can_restart_browser &&
+      (item.browser_hint || '').toLowerCase() === 'firefox',
+  ),
 )
 
 const copiedKey = ref('')
@@ -76,7 +85,7 @@ function handleDismiss() {
             检测到浏览器中正在运行的同步扩展版本，与当前程序随包版本对不上
           </p>
           <p class="text-xs text-amber-800/90 dark:text-amber-300/90">
-            v2.3.5 及以上扩展支持直接免重启热重载；对于 v2.3.4 及以下旧版扩展（Edge / Chrome），可直接点下方<strong>「安全重启浏览器升级（保留标签页）」</strong>自动完成升级，升级一次后以后每次更新都可免重启自动刷新。
+            v2.3.5 及以上扩展（Chrome / Edge / Firefox）均支持直接免重启热重载；对于 v2.3.4 及以下旧版扩展（Edge / Chrome / Firefox 永久安装版），可直接点下方<strong>「安全重启浏览器升级（保留标签页）」</strong>自动更新并重载，升级一次后以后每次更新都可免重启自动刷新。
           </p>
         </div>
       </div>
@@ -115,7 +124,13 @@ function handleDismiss() {
               v-if="item.supports_auto_reload === false && !item.can_restart_browser"
               class="text-[11px] text-amber-700 dark:text-amber-300"
             >
-              Firefox 临时扩展在浏览器重启后会卸载，请打开调试页点一次「重新载入」升至 v{{ item.expected_version }}，之后即支持免重启自动刷新。
+              标准版 Firefox 临时载入的扩展在重启后会卸载，请点右侧「打开火狐调试页」并点一次「重新载入」升至 v{{ item.expected_version }}，之后同次运行期间即可免重启自动刷新。
+            </p>
+            <p
+              v-else-if="item.supports_auto_reload === false && item.browser_hint === 'firefox' && item.can_restart_browser"
+              class="text-[11px] text-emerald-700 dark:text-emerald-300"
+            >
+              已检测到 Firefox 永久安装扩展，点右侧「安全重启浏览器升级」将自动覆盖最新 XPI 并温和重启火狐完成升级。
             </p>
           </div>
 
@@ -129,6 +144,16 @@ function handleDismiss() {
             >
               <RotateCcw class="w-3.5 h-3.5" :class="{ 'animate-spin': props.restartingBrowser === item.instance_id }" />
               <span>{{ props.restartingBrowser === item.instance_id ? '正在重启升级...' : '安全重启浏览器升级' }}</span>
+            </button>
+            <button
+              v-else-if="item.supports_auto_reload === false && (item.browser_hint || '').toLowerCase() === 'firefox'"
+              type="button"
+              class="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-medium transition-colors cursor-pointer disabled:opacity-60"
+              :disabled="props.reloading || props.rechecking"
+              @click="emit('open-firefox-debug', item)"
+            >
+              <ExternalLink class="w-3.5 h-3.5" />
+              <span>打开火狐调试页</span>
             </button>
             <button
               type="button"
@@ -186,6 +211,16 @@ function handleDismiss() {
       >
         <RotateCcw class="w-3.5 h-3.5" :class="{ 'animate-spin': Boolean(props.restartingBrowser) }" />
         <span>{{ props.restartingBrowser ? '正在安全重启浏览器...' : '安全重启浏览器升级（保留标签页）' }}</span>
+      </Button>
+      <Button
+        v-else-if="firstTemporaryFirefox"
+        variant="primary"
+        size="sm"
+        :disabled="props.rechecking || props.reloading"
+        @click="emit('open-firefox-debug', firstTemporaryFirefox)"
+      >
+        <ExternalLink class="w-3.5 h-3.5" />
+        <span>打开火狐调试页升级</span>
       </Button>
     </template>
   </Modal>

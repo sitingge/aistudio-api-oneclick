@@ -49,6 +49,7 @@ class RuntimeState:
     uvicorn_server: object | None = field(default=None, repr=False)
     listen_port: int | None = None
     listen_host: str | None = None
+    requested_exit_code: int | None = None
 
     def __post_init__(self) -> None:
         self.load_stats()

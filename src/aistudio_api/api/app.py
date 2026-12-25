@@ -1537,4 +1537,8 @@ def main():
     runtime_state.uvicorn_server = server
     runtime_state.listen_host = listen_host
     runtime_state.listen_port = listen_port
+    runtime_state.requested_exit_code = None
     server.run()
+    req_exit = getattr(runtime_state, "requested_exit_code", None)
+    if isinstance(req_exit, int) and req_exit != 0:
+        raise SystemExit(req_exit)
