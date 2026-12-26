@@ -340,3 +340,225 @@ def test_updater_v4_same_tag_asset_refresh_and_channel_changelog_order(tmp_path)
         tmp_path, channel="stable", releases_override=releases
     )
     assert all("beta" not in c["sha"] for c in res_stable["recent_commits"])
+
+
+def test_h2_keepalive_silent_ping_cap_reset_and_read_timeout(monkeypatch):
+    """验证 HTTP/2 静默 PING 上限防 GFE too_many_pings、业务帧清零计数及总读超时不被 PING ACK 续命。"""
+    import time
+
+    import h2.config
+    import h2.connection
+    import h2.errors
+    import h2.events
+    import httpcore
+
+    from aistudio_api.infrastructure.gateway import h2_keepalive as h2k
+
+    assert h2k.H2_PING_INTERVAL_SECONDS == 50.0
+    assert h2k.H2_MAX_SILENT_PINGS == 16
+
+    monkeypatch.delenv("AISTUDIO_H2_MAX_SILENT_PINGS", raising=False)
+    assert h2k._h2_max_silent_pings() == 16
+    monkeypatch.setenv("AISTUDIO_H2_MAX_SILENT_PINGS", "0")
+    assert h2k._h2_max_silent_pings() == 0
+    monkeypatch.setenv("AISTUDIO_H2_MAX_SILENT_PINGS", "unlimited")
+    assert h2k._h2_max_silent_pings() is None
+    monkeypatch.setenv("AISTUDIO_H2_MAX_SILENT_PINGS", "-1")
+    assert h2k._h2_max_silent_pings() is None
+    monkeypatch.setenv("AISTUDIO_H2_MAX_SILENT_PINGS", "12")
+    assert h2k._h2_max_silent_pings() == 12
+    monkeypatch.delenv("AISTUDIO_H2_MAX_SILENT_PINGS", raising=False)
+
+    _install_http2_ping_keepalive()
+
+    class _SimGFEStream(httpcore.AsyncNetworkStream):
+        def __init__(
+            self,
+            *,
+            chunks: list[tuple[float, bytes]] | None,
+            gfe_ping_limit: int = 23,
+        ) -> None:
+            self._server = h2.connection.H2Connection(
+                config=h2.config.H2Configuration(client_side=False)
+            )
+            self._server.initiate_connection()
+            self._to_client: asyncio.Queue[bytes] = asyncio.Queue()
+            self._closed = False
+            self._chunks = chunks
+            self._gfe_ping_limit = gfe_ping_limit
+            self.total_pings = 0
+            self.consecutive_silent_pings = 0
+            self.max_consecutive_silent_pings = 0
+            self._task: asyncio.Task[None] | None = None
+            init_bytes = self._server.data_to_send()
+            if init_bytes:
+                self._to_client.put_nowait(init_bytes)
+
+        async def _drive_response(self, stream_id: int) -> None:
+            if self._chunks is None:
+                return
+            try:
+                for idx, (delay, payload) in enumerate(self._chunks):
+                    await asyncio.sleep(delay)
+                    if self._closed:
+                        return
+                    self.consecutive_silent_pings = 0
+                    if idx == 0:
+                        self._server.send_headers(
+                            stream_id,
+                            [(":status", "200"), ("content-type", "application/json")],
+                        )
+                    is_last = idx == len(self._chunks) - 1
+                    self._server.send_data(stream_id, payload, end_stream=is_last)
+                    out = self._server.data_to_send()
+                    if out:
+                        await self._to_client.put(out)
+            except asyncio.CancelledError:
+                raise
+
+        async def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+            if self._closed and self._to_client.empty():
+                return b""
+            try:
+                if timeout is None:
+                    return await self._to_client.get()
+                return await asyncio.wait_for(self._to_client.get(), timeout=timeout)
+            except TimeoutError as exc:
+                raise httpcore.ReadTimeout("sim read timeout") from exc
+
+        async def write(self, buffer: bytes, timeout: float | None = None) -> None:
+            if self._closed:
+                return
+            events = self._server.receive_data(buffer)
+            for ev in events:
+                if isinstance(ev, h2.events.RequestReceived):
+                    self._task = asyncio.create_task(self._drive_response(ev.stream_id))
+                elif isinstance(ev, h2.events.PingReceived):
+                    self.total_pings += 1
+                    self.consecutive_silent_pings += 1
+                    self.max_consecutive_silent_pings = max(
+                        self.max_consecutive_silent_pings,
+                        self.consecutive_silent_pings,
+                    )
+                    if self.consecutive_silent_pings >= self._gfe_ping_limit:
+                        self._server.close_connection(
+                            error_code=h2.errors.ErrorCodes.ENHANCE_YOUR_CALM,
+                            additional_data=b"too_many_pings",
+                            last_stream_id=1,
+                        )
+                        out = self._server.data_to_send()
+                        if out:
+                            await self._to_client.put(out)
+                        self._closed = True
+                        if self._task is not None:
+                            self._task.cancel()
+                        await self._to_client.put(b"")
+                        return
+            out = self._server.data_to_send()
+            if out:
+                await self._to_client.put(out)
+
+        async def aclose(self) -> None:
+            self._closed = True
+            if self._task is not None:
+                self._task.cancel()
+
+    async def _run_all() -> None:
+        origin = httpcore.Origin(
+            b"https", b"alkalimakersuite-pa.clients6.google.com", 443
+        )
+        req = httpcore.Request(
+            method="POST",
+            url="https://alkalimakersuite-pa.clients6.google.com/$rpc/MakerSuiteService/GenerateContent",
+            headers=[(b"host", b"alkalimakersuite-pa.clients6.google.com")],
+            content=b"[]",
+            extensions={"timeout": {"read": 4.0, "write": 4.0}},
+        )
+
+        # 场景 1：默认上限 16 次，单次长静默超过 23 个 PING 周期也不会撞上 GFE 的 23 次 too_many_pings
+        monkeypatch.setenv("AISTUDIO_H2_PING_INTERVAL", "0.02")
+        monkeypatch.delenv("AISTUDIO_H2_MAX_SILENT_PINGS", raising=False)
+        s1 = _SimGFEStream(chunks=[(0.72, b'{"ok":1}')], gfe_ping_limit=23)
+        c1 = hc_http2.AsyncHTTP2Connection(origin=origin, stream=s1)
+        try:
+            r1 = await c1.handle_async_request(req)
+            body1 = await r1.aread()
+            await r1.aclose()
+            assert r1.status == 200 and body1 == b'{"ok":1}'
+            assert s1.total_pings == 16
+            assert getattr(c1, "_aistudio_silent_pings", None) == 0
+        finally:
+            await c1.aclose()
+
+        # 场景 2：对照验证——若主动关闭上限(unlimited)，同一模拟 GFE 会精确报 too_many_pings
+        monkeypatch.setenv("AISTUDIO_H2_MAX_SILENT_PINGS", "unlimited")
+        s2 = _SimGFEStream(chunks=[(0.85, b'{"ok":2}')], gfe_ping_limit=23)
+        c2 = hc_http2.AsyncHTTP2Connection(origin=origin, stream=s2)
+        try:
+            try:
+                r2 = await c2.handle_async_request(req)
+                await r2.aread()
+                await r2.aclose()
+                raise AssertionError("expected GFE too_many_pings RemoteProtocolError")
+            except httpcore.RemoteProtocolError as exc:
+                assert "746f6f5f6d616e795f70696e6773" in str(exc)
+                assert s2.total_pings == 23
+        finally:
+            await c2.aclose()
+
+        # 场景 3：流式两段静默期，中间收到业务帧后静默 PING 计数清零（两段各发 6 次，总计 12 > 上限 8，但单段不超 8）
+        monkeypatch.setenv("AISTUDIO_H2_PING_INTERVAL", "0.02")
+        monkeypatch.setenv("AISTUDIO_H2_MAX_SILENT_PINGS", "8")
+        s3 = _SimGFEStream(
+            chunks=[(0.16, b"chunk1-"), (0.16, b"chunk2")],
+            gfe_ping_limit=23,
+        )
+        c3 = hc_http2.AsyncHTTP2Connection(origin=origin, stream=s3)
+        try:
+            r3 = await c3.handle_async_request(req)
+            body3 = await r3.aread()
+            await r3.aclose()
+            assert r3.status == 200 and body3 == b"chunk1-chunk2"
+            assert s3.max_consecutive_silent_pings <= 8
+            assert s3.total_pings >= 8
+        finally:
+            await c3.aclose()
+
+        # 场景 4：服务端只回 PING ACK 永不发响应时，总读超时 read=0.25s 必须按时触发，不能被 PING ACK 无限续命
+        monkeypatch.setenv("AISTUDIO_H2_PING_INTERVAL", "0.02")
+        monkeypatch.setenv("AISTUDIO_H2_MAX_SILENT_PINGS", "unlimited")
+        short_req = httpcore.Request(
+            method="POST",
+            url="https://alkalimakersuite-pa.clients6.google.com/$rpc/MakerSuiteService/GenerateContent",
+            headers=[(b"host", b"alkalimakersuite-pa.clients6.google.com")],
+            content=b"[]",
+            extensions={"timeout": {"read": 0.25, "write": 4.0}},
+        )
+        s4 = _SimGFEStream(chunks=None, gfe_ping_limit=999)
+        c4 = hc_http2.AsyncHTTP2Connection(origin=origin, stream=s4)
+        t0 = time.monotonic()
+        try:
+            try:
+                await c4.handle_async_request(short_req)
+                raise AssertionError("expected ReadTimeout")
+            except httpcore.ReadTimeout:
+                elapsed = time.monotonic() - t0
+                assert 0.20 <= elapsed <= 0.90, f"unexpected timeout elapsed={elapsed:.3f}s"
+        finally:
+            await c4.aclose()
+
+        # 场景 5：AISTUDIO_H2_MAX_SILENT_PINGS=0 时不发任何 H2 PING，仍正常收包
+        monkeypatch.setenv("AISTUDIO_H2_PING_INTERVAL", "0.02")
+        monkeypatch.setenv("AISTUDIO_H2_MAX_SILENT_PINGS", "0")
+        s5 = _SimGFEStream(chunks=[(0.12, b'{"ok":5}')], gfe_ping_limit=23)
+        c5 = hc_http2.AsyncHTTP2Connection(origin=origin, stream=s5)
+        try:
+            r5 = await c5.handle_async_request(req)
+            body5 = await r5.aread()
+            await r5.aclose()
+            assert r5.status == 200 and body5 == b'{"ok":5}'
+            assert s5.total_pings == 0
+        finally:
+            await c5.aclose()
+
+    asyncio.run(_run_all())

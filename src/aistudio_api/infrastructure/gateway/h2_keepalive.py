@@ -13,10 +13,14 @@ from aistudio_api.infrastructure.utils.logger import get_logger
 
 logger = get_logger("h2_keepalive")
 
-# 上游长思考/长工具调用无数据时，默认每 25s 发送一次端到端 HTTP/2 PING 帧（穿透代理与 NAT），
-# 防止中间代理、TUN 或 Google GFE 在 60s~120s 静默期强制断连导致静默假死或 502。
-# 可通过环境变量 AISTUDIO_H2_PING_INTERVAL（秒，<=0 关闭）和 AISTUDIO_TCP_KEEPALIVE（1/0）排障调整。
-H2_PING_INTERVAL_SECONDS = 25.0
+# 上游长思考/长工具调用无数据时，默认每 50s 发送一次端到端 HTTP/2 PING 帧（低于常见代理/NAT 的 60s~120s 空闲超时，
+# 同时 10 分钟仅约 11 次、15 分钟最多 16 次，远低于 Google GFE 的 ~23 次 too_many_pings 断连阈值）。
+# 单次静默等待（未收到 HEADERS/DATA 业务帧）默认最多连续发送 16 次 HTTP/2 PING，达到上限后交由底层 TCP SO_KEEPALIVE 维持；
+# 收到真实响应头或数据帧后计数自动清零。
+# 可通过环境变量 AISTUDIO_H2_PING_INTERVAL（秒，<=0 关闭）、AISTUDIO_H2_MAX_SILENT_PINGS（次数，<=0 关闭或 unlimited 不限）
+# 和 AISTUDIO_TCP_KEEPALIVE（1/0）排障调整。
+H2_PING_INTERVAL_SECONDS = 50.0
+H2_MAX_SILENT_PINGS = 16
 _h2_ping_installed = False
 
 
@@ -36,6 +40,24 @@ def _h2_ping_interval_seconds() -> float:
         return val if val > 0.0 else 0.0
     except ValueError:
         return H2_PING_INTERVAL_SECONDS
+
+
+def _h2_max_silent_pings() -> int | None:
+    """返回单次静默等待期间允许连续发送的 HTTP/2 PING 次数上限；None 表示不限，0 表示禁用。"""
+    raw = (os.getenv("AISTUDIO_H2_MAX_SILENT_PINGS") or "").strip().lower()
+    if not raw:
+        return H2_MAX_SILENT_PINGS
+    if raw in ("unlimited", "none", "inf", "infinite"):
+        return None
+    if raw in ("0", "false", "off", "no"):
+        return 0
+    try:
+        val = int(raw)
+        if val < 0:
+            return None
+        return val
+    except ValueError:
+        return H2_MAX_SILENT_PINGS
 
 
 def _build_keepalive_socket_options() -> list[tuple[int, int, int]]:
@@ -91,13 +113,34 @@ def _install_http2_ping_keepalive() -> None:
         _h2_ping_installed = True
         return
 
+    try:
+        import h2.events as _h2_events
+
+        business_event_types: tuple[type[object], ...] = tuple(
+            ev_cls
+            for ev_cls in (
+                getattr(_h2_events, "ResponseReceived", None),
+                getattr(_h2_events, "InformationalResponseReceived", None),
+                getattr(_h2_events, "DataReceived", None),
+                getattr(_h2_events, "TrailersReceived", None),
+                getattr(_h2_events, "StreamEnded", None),
+                getattr(_h2_events, "StreamReset", None),
+            )
+            if isinstance(ev_cls, type)
+        )
+    except Exception:
+        business_event_types = ()
+
     orig_read_incoming = getattr(conn_cls, "_read_incoming_data", None)
 
     async def _read_incoming_data_with_ping(
         self: object, request: httpcore.Request
     ) -> list[object]:
         ping_interval = _h2_ping_interval_seconds()
-        if ping_interval <= 0.0 and callable(orig_read_incoming):
+        max_silent_pings = _h2_max_silent_pings()
+        if (ping_interval <= 0.0 or max_silent_pings == 0) and callable(
+            orig_read_incoming
+        ):
             return await orig_read_incoming(self, request)  # type: ignore[misc]
 
         timeouts = request.extensions.get("timeout", {})
@@ -108,22 +151,51 @@ def _install_http2_ping_keepalive() -> None:
         if read_exc is not None:
             raise read_exc
 
-        deadline = (
-            time.monotonic() + float(total_timeout)
-            if total_timeout is not None
-            else None
-        )
+        # 新请求流在复用连接上发出 HEADERS 后，重置本轮读超时起点（保守保留未清零的静默 PING 计数，直至收到服务端业务帧）
+        h2_state = getattr(self, "_h2_state", None)
+        outbound_stream = int(getattr(h2_state, "highest_outbound_stream_id", 0) or 0)
+        if outbound_stream != int(
+            getattr(self, "_aistudio_last_outbound_stream_id", 0) or 0
+        ):
+            self._aistudio_last_outbound_stream_id = outbound_stream  # type: ignore[attr-defined]
+            self._aistudio_silent_since = None  # type: ignore[attr-defined]
+
+        # 使用连接级 _aistudio_silent_since 追踪整段静默等待时间，避免每次 PING ACK 返回重入时无限重置 read 超时
+        if total_timeout is not None:
+            silent_since = getattr(self, "_aistudio_silent_since", None)
+            if silent_since is None:
+                silent_since = time.monotonic()
+                self._aistudio_silent_since = silent_since  # type: ignore[attr-defined]
+            deadline: float | None = float(silent_since) + float(total_timeout)
+        else:
+            deadline = None
+
         ping_seq = int(getattr(self, "_aistudio_ping_seq", 0))
 
         try:
             while True:
+                silent_pings = int(getattr(self, "_aistudio_silent_pings", 0))
+                can_send_ping = (
+                    max_silent_pings is None or silent_pings < max_silent_pings
+                )
+                if not can_send_ping and not getattr(
+                    self, "_aistudio_silent_cap_logged", False
+                ):
+                    self._aistudio_silent_cap_logged = True  # type: ignore[attr-defined]
+                    logger.debug(
+                        "HTTP/2 静默等待已达到最大连续 PING 次数上限(%d次)，后续交由 TCP SO_KEEPALIVE 维持连接以避免触发上游 too_many_pings",
+                        max_silent_pings,
+                    )
+
                 if deadline is not None:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise httpcore.ReadTimeout("Timed out reading HTTP/2 stream")
-                    slice_timeout: float | None = min(remaining, ping_interval)
+                    slice_timeout: float | None = (
+                        min(remaining, ping_interval) if can_send_ping else remaining
+                    )
                 else:
-                    slice_timeout = ping_interval
+                    slice_timeout = ping_interval if can_send_ping else None
 
                 try:
                     data = await self._network_stream.read(  # type: ignore[attr-defined]
@@ -131,6 +203,8 @@ def _install_http2_ping_keepalive() -> None:
                         slice_timeout,
                     )
                 except httpcore.ReadTimeout:
+                    if not can_send_ping:
+                        raise
                     if deadline is not None and time.monotonic() >= deadline:
                         raise
                     if (
@@ -140,6 +214,7 @@ def _install_http2_ping_keepalive() -> None:
                         raise
                     ping_seq += 1
                     self._aistudio_ping_seq = ping_seq  # type: ignore[attr-defined]
+                    self._aistudio_silent_pings = silent_pings + 1  # type: ignore[attr-defined]
                     opaque = struct.pack("!Q", ping_seq & 0xFFFFFFFFFFFFFFFF)
                     async with self._write_lock:  # type: ignore[attr-defined]
                         self._h2_state.ping(opaque)  # type: ignore[attr-defined]
@@ -158,7 +233,15 @@ def _install_http2_ping_keepalive() -> None:
             self._connection_error = True  # type: ignore[attr-defined]
             raise exc
 
-        return list(self._h2_state.receive_data(data))  # type: ignore[attr-defined]
+        events = list(self._h2_state.receive_data(data))  # type: ignore[attr-defined]
+        if business_event_types and any(
+            isinstance(ev, business_event_types) for ev in events
+        ):
+            # 仅收到真实业务帧（响应头/数据/流结束等）才清零静默 PING 计数与静默起点；PING ACK 绝不清零
+            self._aistudio_silent_pings = 0  # type: ignore[attr-defined]
+            self._aistudio_silent_since = None  # type: ignore[attr-defined]
+            self._aistudio_silent_cap_logged = False  # type: ignore[attr-defined]
+        return events
 
     conn_cls._read_incoming_data = _read_incoming_data_with_ping  # type: ignore[method-assign]
     conn_cls._aistudio_h2_ping_installed = True

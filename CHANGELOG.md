@@ -9,6 +9,7 @@
 
 | 日期 | 版本标签 / 提交 | 适用通道 | 重点更新与修复摘要 |
 |---|---|---|---|
+| **2026-12-26** | `v2026.12.26.3` | 稳定版 / 测试版 | **彻底修复超长思考/超长回复在 ~580s 触发 Google GFE `too_many_pings` 断连（502）**（优化 `h2_keepalive.py`：默认 HTTP/2 PING 间隔由 `25s` 调优为 `50s`，仍低于 60s~120s 常见代理/NAT 空闲超时且 10 分钟仅发 ~11 次；新增连接级「静默期最大连续 PING 次数」硬上限默认 `16` 次，支持 `AISTUDIO_H2_MAX_SILENT_PINGS` 配置，达到上限后停止发应用层 PING、剩余等待交由底层 `TCP SO_KEEPALIVE` 维持，仅在收到真实业务帧 `HEADERS`/`DATA`/`END_STREAM` 后清零；同步修复 `PING ACK` 重入时重置 `read=900s` 总超时的隐性问题；未改动 `waa-signer`，Docker 容器支持直接一键在线热更新） |
 | **2026-12-26** | `v2026.12.26.2` | 稳定版 / 测试版 | **修复调用记录 Token 生成速率虚高爆表问题**（新增 `first_token_kind` 区分「思考首包 / 正文首包 / 完整响应」；当存在静默思考 Token 但首包为正文首包、非流式/假流式/抗截断完整响应、或代理/上游整包缓冲在尾段极短瞬间冲刷时，分母自动按「发往上游 → 请求结束」计算含思考综合速率，彻底修复将数百秒思考 Token 除以零点几秒正文尾段算出数万 `tok/s` 的问题；断连缓存回放命中不再产出虚假速率；前端详情与表格新增速率口径悬浮提示与 `(含思考均速)` 标签；未改动 `waa-signer`，Docker 容器支持直接一键在线热更新） |
 | **2026-12-26** | `v2026.12.26.1` | 稳定版 / 测试版 | **按模型精准思考档位拉取（含 `minimal` / `xhigh` 与绘图模型）+ `gemini-4-carbon` 默认 `high` 思考 + 防误强刷上游防风控加固**（直接复用现有 `ListModels` `item[71]` 能力元数据解码各模型真实支持的思考档位，全程零额外探活请求；修复切换设置/号池/API Key 弹窗时误传 `refresh=true` 强刷上游 `ListModels` 的风控隐患；完整支持 `-minimal` 后缀与 `level=4` 线协议、绘图模型如 `gemini-nano-banana-3`/`2.1`/`3.1-flash-image` 同时展示画幅/画质与思考强度开关、以及 `gemma-4` 仅 `minimal/high` 精准识别；`gemini-4-carbon` 未指定思考档位时默认启用 `high` 且尊重客户端显式覆盖；升级运行期 400 被动降级学习为全档位通用；规则编辑器补齐 `XHIGH`，并新增前后端版本未重启提醒；因未改动 `waa-signer` 源码，`v2026.12.25.2+` Docker 容器支持直接在线热更新） |
 | **2026-12-25** | `v2026.12.25.2` | 稳定版 / 测试版 | **火狐浏览器全链路深度适配 + 重打 `v2.3.6` XPI/ZIP 扩展包 + Docker 智能在线热更新（更新器 v5 + 容器原地守护重启）**（重新打包 `extension-firefox/aistudio-pg-cookie-sync.xpi` 与 `extension/extension.zip` 至 `v2.3.6`；修复火狐弹窗 `browser.*` 原生 Promise 与权限手势兼容；火狐永久安装版支持自动覆盖更新 Profile XPI 并温和重启升级，标准版临时载入新增一键打开 `about:debugging` 调试页并修复 `-new-tab` 启动参数；更新器升级至协议 v5，Docker 容器基于跨平台 `waa-signer` 源码指纹与依赖预检自动放行日常纯代码/前端/扩展热更新，并通过 `docker-entrypoint.sh` 退出码 `42` 守护实现容器不掉线原地热重启，仅在涉及签名器源码变更、跨通道切换或新增依赖时拦阻并给出宿主机重建命令） |
@@ -44,6 +45,15 @@
 ---
 
 ## 详细更新与修复记录
+
+### 2026-12-26 · `v2026.12.26.3`（稳定版 / 测试版）
+- **彻底修复超长思考/超长回复在 ~580s 触发 Google GFE `ENHANCE_YOUR_CALM (11) / too_many_pings` 报 502**（`h2_keepalive.py`、`.env.example`）：
+  - **原因**：此前默认每 `25s` 发送一次 HTTP/2 PING 且静默期无连续次数上限，当 `gemini-4-neon-抗截断`/`假流式` 或超长静默思考请求在无业务帧返回期间持续等待 ~580s~583s（累计 ~23 次连续 PING）时，会精准触发 Google GFE 的 `too_many_pings` 强制下发 `GOAWAY` 断连。
+  - **修复**：
+    1. 将默认 HTTP/2 PING 间隔从 `25.0s` 调整为 `50.0s`（低于常见代理/NAT 60s~120s 空闲超时，同时 10 分钟仅发 ~11 次、15 分钟最多 16 次，远离 GFE 23 次红线；保留 `AISTUDIO_H2_PING_INTERVAL` 环境变量配置）。
+    2. 新增连接级「无业务帧期间最大连续 PING 次数」硬上限（默认 `16` 次，支持 `AISTUDIO_H2_MAX_SILENT_PINGS` 配置为正整数、`0` 关闭或 `unlimited` 不限）；计数挂在连接对象上，收到 `PING ACK` 绝不清零，仅在收到真实业务帧（`ResponseReceived` / `DataReceived` / `StreamEnded` / `StreamReset` 等）时清零；达到上限后停止发应用层 H2 PING，剩余等待交由已启用的 `TCP SO_KEEPALIVE` 维持。
+    3. 同步修正此前 `PING ACK` 每次返回重入时悄悄重置 `read=900s` 总读超时的隐性问题，改为按连接级静默起点准确计算总超时。
+  - *注：本版本未改动 `waa-signer` 源码，`v2026.12.25.2+` Docker 容器支持直接后台一键热更新。*
 
 ### 2026-12-26 · `v2026.12.26.2`（稳定版 / 测试版）
 - **修复调用记录 Token 生成速率（`tok/s`）口径错位导致的数万 `tok/s` 爆表问题**（`activity_log.py`、`api_service_gemini.py`、`ActivityDetailPanel.vue`、`DiagnosticsView.vue`）：
