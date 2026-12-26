@@ -2061,6 +2061,9 @@ async def pool_models_live(
             f"{model_id}-{suffix}"
             for suffix, _, _ in supported_channels_for_model(model_id)
         ]
+        supported_t_levels, default_t_level, t_source = (
+            model_discovery.get_supported_thinking_levels(model_id, model_info=item)
+        )
         rows.append(
             {
                 "id": model_id,
@@ -2071,6 +2074,9 @@ async def pool_models_live(
                 "tier": item.get("tier") or item.get("requiredTier"),
                 "probe": replies.get(model_id) if probe else None,
                 "variants": variants_list,
+                "thinking_levels": supported_t_levels,
+                "default_thinking_level": default_t_level,
+                "thinking_levels_source": t_source,
             }
         )
     account = (
@@ -2324,6 +2330,7 @@ async def pool_model_quotas(
                 "id": mid,
                 "displayName": str(item.get("displayName") or mid),
                 "chat": is_chat,
+                "_raw_item": item,
             }
         )
 
@@ -2435,6 +2442,11 @@ async def pool_model_quotas(
         channel_keys = [suffix for suffix, _, _ in supported_channels_for_model(mid)]
         img_caps = get_image_model_capabilities(mid)
         is_image = bool(img_caps.get("is_image"))
+        raw_model_item = m.get("_raw_item") if isinstance(m.get("_raw_item"), dict) else None
+        supported_t_levels, default_t_level, t_source = (
+            model_discovery.get_supported_thinking_levels(mid, model_info=raw_model_item)
+        )
+        supported_t_set = set(supported_t_levels)
 
         raw_model_dis_vars = disabled_variants_map.get(lower_mid)
         model_dis_vars = {
@@ -2455,7 +2467,11 @@ async def pool_model_quotas(
         )
         variants_enabled = {v: (v not in model_dis_vars) for v in channel_keys}
         thinking_enabled = {
-            v: list(model_thinking.get(v) or [])
+            v: [
+                lv
+                for lv in (model_thinking.get(v) or [])
+                if str(lv).strip().lower() in supported_t_set
+            ]
             if isinstance(model_thinking.get(v), list)
             else []
             for v in channel_keys
@@ -2475,6 +2491,9 @@ async def pool_model_quotas(
                 "is_image": is_image,
                 "supports_anti_truncation": supports_at,
                 "image_capabilities": img_caps if is_image else None,
+                "thinking_levels": supported_t_levels,
+                "default_thinking_level": default_t_level,
+                "thinking_levels_source": t_source,
                 "category": category,
                 "category_label": category_label,
                 "is_4n": "neon" in lower_mid,

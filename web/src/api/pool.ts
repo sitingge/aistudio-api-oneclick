@@ -308,8 +308,9 @@ export const poolApi = {
     })
   },
 
-  liveModels(probe = false): Promise<LiveModelsResponse> {
-    return request<LiveModelsResponse>(`/pool/models/live?probe=${probe ? 'true' : 'false'}`, {
+  liveModels(probe = false, refresh = false): Promise<LiveModelsResponse> {
+    const qs = `probe=${probe ? 'true' : 'false'}&refresh=${refresh ? 'true' : 'false'}`
+    return request<LiveModelsResponse>(`/pool/models/live?${qs}`, {
       method: 'POST',
     })
   },

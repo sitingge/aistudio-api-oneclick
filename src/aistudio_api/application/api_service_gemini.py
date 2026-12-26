@@ -1497,37 +1497,146 @@ async def handle_attempt_exception(
     ) from exc
 
 
-def _downgrade_extra_high_if_unsupported(
-    req: GeminiGenerateContentRequest, exc: Exception
-) -> GeminiGenerateContentRequest | None:
-    """若上游拒绝 XHIGH / EXTRA_HIGH 思考档位，则自动降级到 HIGH 重试一次。"""
+_THINKING_DOWNGRADE_PREFS: dict[str, tuple[str, ...]] = {
+    "xhigh": ("high", "medium", "low"),
+    "minimal": ("low", "medium", "high"),
+    "low": ("minimal", "medium", "high"),
+    "medium": ("high", "low", "minimal"),
+    "high": ("medium", "low", "minimal"),
+}
+
+
+def _extract_requested_thinking_level_name(
+    req: GeminiGenerateContentRequest,
+) -> tuple[str | None, str]:
+    """提取当前请求指定的思考档位小写名及来源 ('thinkingConfig' | 'reasoningEffort' | '')。"""
+    gen_cfg = getattr(req, "generationConfig", None)
+    tc = getattr(gen_cfg, "thinkingConfig", None) if gen_cfg is not None else None
+    if isinstance(tc, dict):
+        raw = str(
+            tc.get("thinkingLevel") or tc.get("thinking_level") or tc.get("level") or ""
+        ).strip().upper()
+        if raw in ("XHIGH", "EXTRA_HIGH", "EXTRA HIGH", "EXTRA-HIGH", "5", "6"):
+            return "xhigh", "thinkingConfig"
+        if raw in ("MINIMAL", "4"):
+            return "minimal", "thinkingConfig"
+        if raw in ("LOW", "1"):
+            return "low", "thinkingConfig"
+        if raw in ("MEDIUM", "2"):
+            return "medium", "thinkingConfig"
+        if raw in ("HIGH", "3"):
+            return "high", "thinkingConfig"
+    eff = str(
+        (getattr(gen_cfg, "reasoningEffort", None) if gen_cfg is not None else None)
+        or getattr(req, "reasoningEffort", None)
+        or ""
+    ).strip().upper()
+    if eff in ("XHIGH", "EXTRA_HIGH", "EXTRA HIGH", "EXTRA-HIGH"):
+        return "xhigh", "reasoningEffort"
+    if eff in ("MINIMAL", "LOW", "MEDIUM", "HIGH"):
+        return eff.lower(), "reasoningEffort"
+    return None, ""
+
+
+def _downgrade_unsupported_thinking_level(
+    req: GeminiGenerateContentRequest,
+    exc: Exception,
+    *,
+    model_id: str | None = None,
+    tried_levels: set[str] | None = None,
+) -> tuple[GeminiGenerateContentRequest, str, str] | None:
+    """若上游 400 拒绝某思考档位，被动记录该档位不支持并自动调整到最近可用档位重试一次（零额外探活）。"""
     if not isinstance(exc, RequestError):
         return None
     msg = str(exc).lower()
-    if ("xhigh" not in msg and "extra_high" not in msg) or (
-        "not supported" not in msg and "unsupported" not in msg
-    ):
+    if "not supported" not in msg and "unsupported" not in msg:
         return None
+
+    active_level, source = _extract_requested_thinking_level_name(req)
+    if not active_level:
+        return None
+
+    level_tokens = (
+        ("xhigh", "extra_high", "extra-high")
+        if active_level == "xhigh"
+        else (active_level,)
+    )
+    if "thinking" not in msg and not any(tok in msg for tok in level_tokens):
+        return None
+    if "thinking" in msg and "level" not in msg and not any(tok in msg for tok in level_tokens):
+        return None
+    if tried_levels is not None and active_level in tried_levels:
+        return None
+    if tried_levels is not None:
+        tried_levels.add(active_level)
+
+    from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
+
+    if model_id:
+        model_discovery.record_unsupported_thinking_level(model_id, active_level)
+        supported, default_lvl, _ = model_discovery.get_supported_thinking_levels(model_id)
+    else:
+        supported, default_lvl = ["low", "medium", "high"], "high"
+
+    fallback_level: str | None = None
+    for cand in _THINKING_DOWNGRADE_PREFS.get(active_level, ("high", "medium", "low")):
+        if cand != active_level and (not supported or cand in supported):
+            if tried_levels is None or cand not in tried_levels:
+                fallback_level = cand
+                break
+    if fallback_level is None and default_lvl and default_lvl != active_level:
+        if tried_levels is None or default_lvl not in tried_levels:
+            fallback_level = default_lvl
+
     gen_cfg = getattr(req, "generationConfig", None)
     if gen_cfg is None:
         return None
-    tc = getattr(gen_cfg, "thinkingConfig", None)
-    if isinstance(tc, dict):
-        lvl = str(
-            tc.get("thinkingLevel") or tc.get("thinking_level") or tc.get("level") or ""
-        ).strip().upper()
-        if lvl in ("XHIGH", "EXTRA_HIGH", "EXTRA HIGH", "EXTRA-HIGH", "5", "6"):
+
+    if source == "thinkingConfig":
+        tc = getattr(gen_cfg, "thinkingConfig", None)
+        if not isinstance(tc, dict):
+            return None
+        if fallback_level:
             next_tc = dict(tc)
-            next_tc["thinkingLevel"] = "HIGH"
+            next_tc["thinkingLevel"] = fallback_level.upper()
             next_tc.pop("thinking_level", None)
             next_tc.pop("level", None)
             next_cfg = gen_cfg.model_copy(update={"thinkingConfig": next_tc})
-            return req.model_copy(update={"generationConfig": next_cfg})
-    eff = str(getattr(gen_cfg, "reasoningEffort", None) or getattr(req, "reasoningEffort", None) or "").strip().upper()
-    if eff in ("XHIGH", "EXTRA_HIGH", "EXTRA HIGH", "EXTRA-HIGH"):
-        next_cfg = gen_cfg.model_copy(update={"reasoningEffort": "HIGH"})
-        return req.model_copy(update={"generationConfig": next_cfg, "reasoningEffort": "HIGH"})
-    return None
+            return (
+                req.model_copy(update={"generationConfig": next_cfg}),
+                active_level,
+                fallback_level,
+            )
+        next_cfg = gen_cfg.model_copy(update={"thinkingConfig": None, "reasoningEffort": None})
+        return (
+            req.model_copy(update={"generationConfig": next_cfg, "reasoningEffort": None}),
+            active_level,
+            "auto",
+        )
+
+    if fallback_level:
+        next_cfg = gen_cfg.model_copy(update={"reasoningEffort": fallback_level.upper()})
+        return (
+            req.model_copy(
+                update={"generationConfig": next_cfg, "reasoningEffort": fallback_level.upper()}
+            ),
+            active_level,
+            fallback_level,
+        )
+    next_cfg = gen_cfg.model_copy(update={"reasoningEffort": None})
+    return (
+        req.model_copy(update={"generationConfig": next_cfg, "reasoningEffort": None}),
+        active_level,
+        "auto",
+    )
+
+
+def _downgrade_extra_high_if_unsupported(
+    req: GeminiGenerateContentRequest, exc: Exception
+) -> GeminiGenerateContentRequest | None:
+    """兼容包装：若上游拒绝 XHIGH / EXTRA_HIGH 思考档位，则自动降级到 HIGH。"""
+    res = _downgrade_unsupported_thinking_level(req, exc)
+    return res[0] if res is not None else None
 
 
 def _drop_max_output_tokens_if_unsupported(
@@ -1583,6 +1692,7 @@ async def _do_generate_content(
     total_attempts = budget_attempts + AUTH_403_MAX_RETRIES + MAX_RETRIES
     ordinary_attempt = 0
     failover_attempts = 0
+    tried_thinking_downgrades: set[str] = set()
 
     for attempt in range(total_attempts):
         if ordinary_attempt >= budget_attempts:
@@ -1779,14 +1889,21 @@ async def _do_generate_content(
             )
         except Exception as exc:
             last_error = exc
-            downgraded = _downgrade_extra_high_if_unsupported(req, exc)
+            downgraded = _downgrade_unsupported_thinking_level(
+                req,
+                exc,
+                model_id=model_path,
+                tried_levels=tried_thinking_downgrades,
+            )
             if downgraded is not None:
+                req, rej_lvl, fb_lvl = downgraded
                 logger.info(
-                    "模型 %s 上游暂不支持 XHIGH 思考档位，已自动降级到 HIGH 重试",
+                    "模型 %s 上游暂不支持 %s 思考档位，已被动记录并自动调整为 %s 重试",
                     model_path,
+                    rej_lvl.upper(),
+                    fb_lvl.upper(),
                 )
-                req = downgraded
-                activity_log.update_current_thinking("high")
+                activity_log.update_current_thinking(fb_lvl)
                 auth_manager.current_prepared = None
                 continue
             stripped_max = _drop_max_output_tokens_if_unsupported(req, exc)
@@ -2493,6 +2610,7 @@ def _build_gemini_streaming_response(
             total_attempts = budget_attempts + AUTH_403_MAX_RETRIES + MAX_RETRIES
             ordinary_attempt = 0
             failover_attempts = 0
+            tried_thinking_downgrades: set[str] = set()
             for stream_attempt in range(total_attempts):
                 if ordinary_attempt >= budget_attempts:
                     break
@@ -2701,14 +2819,21 @@ def _build_gemini_streaming_response(
                     break
                 except Exception as exc:
                     last_stream_error = exc
-                    downgraded = _downgrade_extra_high_if_unsupported(active_req, exc)
+                    downgraded = _downgrade_unsupported_thinking_level(
+                        active_req,
+                        exc,
+                        model_id=model_path,
+                        tried_levels=tried_thinking_downgrades,
+                    )
                     if downgraded is not None and not has_yielded_data:
+                        active_req, rej_lvl, fb_lvl = downgraded
                         logger.info(
-                            "流式请求模型 %s 上游暂不支持 XHIGH 思考档位，已自动降级到 HIGH 重试",
+                            "流式请求模型 %s 上游暂不支持 %s 思考档位，已被动记录并自动调整为 %s 重试",
                             model_path,
+                            rej_lvl.upper(),
+                            fb_lvl.upper(),
                         )
-                        active_req = downgraded
-                        activity_log.update_current_thinking("high")
+                        activity_log.update_current_thinking(fb_lvl)
                         auth_manager.current_prepared = None
                         continue
                     stripped_max = _drop_max_output_tokens_if_unsupported(

@@ -529,10 +529,10 @@ async function clearActivity() {
   }
 }
 
-async function loadLiveModels(probe = false) {
+async function loadLiveModels(probe = false, refresh = false, silent = false) {
   liveLoading.value = true
   try {
-    const res = await poolApi.liveModels(probe)
+    const res = await poolApi.liveModels(probe, refresh)
     liveModels.value = res.models
     liveMeta.value = {
       count: res.count,
@@ -542,10 +542,14 @@ async function loadLiveModels(probe = false) {
       email: res.account?.email,
       tier: res.account?.tier,
     }
-    if (res.warnings?.length) toast.error(res.warnings.join('；'))
-    else toast.success(`已实时拉取 ${res.count} 个模型（${Math.round(res.elapsed_ms)}ms）`)
+    if (!silent) {
+      if (res.warnings?.length) toast.error(res.warnings.join('；'))
+      else toast.success(`已${refresh ? '实时拉取' : '加载缓存'} ${res.count} 个模型（${Math.round(res.elapsed_ms)}ms）`)
+    }
   } catch (err) {
-    toast.error(err instanceof Error ? err.message : '拉取失败')
+    if (!silent) {
+      toast.error(err instanceof Error ? err.message : '拉取失败')
+    }
   } finally {
     liveLoading.value = false
   }
@@ -638,8 +642,8 @@ async function saveEnhancements() {
 
 onMounted(loadAll)
 onMounted(() => {
-  // 首次进入就展示一遍模型清单（走缓存，不阻塞页面）；要最新的点「实时拉取」
-  void loadLiveModels(false)
+  // 首次进入只读本地缓存，不主动打上游 ListModels；要最新的点「实时拉取」
+  void loadLiveModels(false, false, true)
 })
 usePolling(loadAll, 15000)
 usePolling(loadActivity, 5000)
@@ -1651,10 +1655,10 @@ const curlExample = computed(() => {
             <input v-model="liveChatOnly" type="checkbox" class="h-3 w-3" />
             只看对话模型
           </label>
-          <Button variant="outline" size="sm" :loading="liveLoading" @click="loadLiveModels(false)">
+          <Button variant="outline" size="sm" :loading="liveLoading" @click="loadLiveModels(false, true)">
             <RefreshCw class="h-3.5 w-3.5" /><span>实时拉取</span>
           </Button>
-          <Button variant="outline" size="sm" :loading="liveLoading" @click="loadLiveModels(true)">
+          <Button variant="outline" size="sm" :loading="liveLoading" @click="loadLiveModels(true, true)">
             <Zap class="h-3.5 w-3.5" /><span>拉取并探活</span>
           </Button>
         </div>

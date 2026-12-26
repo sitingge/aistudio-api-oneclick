@@ -47,6 +47,7 @@ MODEL_SUFFIX_FLAGS: dict[str, dict[str, bool]] = {
 
 # 手动强制思考强度变体（后缀名, 展示名, 说明, 规范值）
 THINKING_VARIANT_LEVELS: tuple[tuple[str, str, str, str], ...] = (
+    ("minimal", "minimal", "强制思考强度 MINIMAL（极简思考）", "MINIMAL"),
     ("low", "low", "强制思考强度 LOW", "LOW"),
     ("medium", "medium", "强制思考强度 MEDIUM", "MEDIUM"),
     ("high", "high", "强制思考强度 HIGH", "HIGH"),
@@ -62,6 +63,7 @@ MODEL_THINKING_SUFFIXES: dict[str, str] = {
     "-high": "HIGH",
     "-medium": "MEDIUM",
     "-low": "LOW",
+    "-minimal": "MINIMAL",
 }
 
 # 模型分类（在后台控制面板「模型额度总览」按此分组展示并支持按分类整体开关拉取）
@@ -926,6 +928,8 @@ def build_model_variants(
                 if per_var_img:
                     enabled_image_variants[key] = per_var_img
 
+    from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
+
     variants: list[dict[str, object]] = []
     for model in models:
         base_id = _clean(model.get("id") or model.get("name"))
@@ -943,6 +947,10 @@ def build_model_variants(
         model_enabled_img = enabled_image_variants.get(lower_base, {})
         is_image = is_image_model_name(base_id)
         channels = supported_channels_for_model(base_id)
+        supported_thinking_list, _, _ = model_discovery.get_supported_thinking_levels(
+            base_id, model_info=model
+        )
+        supported_thinking_set = set(supported_thinking_list)
         display = str(model.get("displayName") or base_id)
         if include_base:
             variants.append(dict(model))
@@ -973,12 +981,14 @@ def build_model_variants(
                     )
                     img_item["variant"] = f"{suffix}-{img_spec}"
                     variants.append(img_item)
-                continue
 
             enabled_for_var = model_enabled_thinking.get(suffix, set())
-            if enabled_for_var:
+            if enabled_for_var and supported_thinking_set:
                 for t_suffix, t_label, t_desc, _ in THINKING_VARIANT_LEVELS:
-                    if t_suffix not in enabled_for_var:
+                    if (
+                        t_suffix not in enabled_for_var
+                        or t_suffix not in supported_thinking_set
+                    ):
                         continue
                     t_item = dict(model)
                     t_full_id = f"{base_id}-{suffix}-{t_suffix}"

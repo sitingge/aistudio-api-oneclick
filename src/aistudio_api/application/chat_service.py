@@ -703,13 +703,32 @@ _REASONING_EFFORT_TO_LEVEL: dict[str, ThinkingLevel] = {
 }
 
 
+def _gemini4_forbids_minimal(model: str | None) -> bool:
+    if not is_gemini4_model(model):
+        return False
+    lowered = str(model or "").strip().removeprefix("models/").lower()
+    if "live" in lowered:
+        return False
+    try:
+        from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
+
+        info = model_discovery.get_cached_model_info(lowered)
+        if isinstance(info, dict):
+            sup = info.get("supportedThinkingLevels")
+            if isinstance(sup, list) and "minimal" in sup:
+                return False
+    except Exception:
+        pass
+    return True
+
+
 def _parse_thinking_level(
     raw_level: object, *, model: str | None = None
 ) -> ThinkingLevel | None:
     if raw_level is None:
         return None
     if isinstance(raw_level, ThinkingLevel):
-        if raw_level is ThinkingLevel.MINIMAL and is_gemini4_model(model):
+        if raw_level is ThinkingLevel.MINIMAL and _gemini4_forbids_minimal(model):
             raise ValueError(
                 "minimal thinkingLevel is not supported by gemini-4 models"
             )
@@ -723,7 +742,7 @@ def _parse_thinking_level(
             return None
         # 兼容历史配置中残留的 5（旧版 EXTRA_HIGH）自动升为 6（上游实际 XHIGH）
         level = ThinkingLevel.XHIGH if raw_level == 5 else ThinkingLevel(raw_level)
-        if level is ThinkingLevel.MINIMAL and is_gemini4_model(model):
+        if level is ThinkingLevel.MINIMAL and _gemini4_forbids_minimal(model):
             raise ValueError(
                 "minimal thinkingLevel is not supported by gemini-4 models"
             )
@@ -741,7 +760,7 @@ def _parse_thinking_level(
                 f"Thinking cannot be disabled ({raw_level!r}) on gemini-4 models"
             )
         return None
-    if label == "MINIMAL" and is_gemini4_model(model):
+    if label == "MINIMAL" and _gemini4_forbids_minimal(model):
         raise ValueError("minimal thinkingLevel is not supported by gemini-4 models")
     if label in _REASONING_EFFORT_TO_LEVEL:
         return _REASONING_EFFORT_TO_LEVEL[label]

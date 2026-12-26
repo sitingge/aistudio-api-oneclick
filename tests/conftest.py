@@ -162,6 +162,9 @@ def isolate_test_config(monkeypatch, _shared_test_env):
     monkeypatch.setenv("AISTUDIO_STATS_FILE", str(stats_file))
     monkeypatch.setenv("AISTUDIO_ROTATOR_STATE_FILE", str(rotator_file))
     yield
+    from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
+
+    model_discovery.clear_rejected_thinking_levels()
     if stats_file.exists():
         stats_file.unlink()
     if rotator_file.exists():

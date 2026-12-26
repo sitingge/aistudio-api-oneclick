@@ -47,6 +47,167 @@ MODEL_CAPABILITY_NAMES: dict[int, str] = {
     91: "output_continuation",
 }
 
+# ListModels item[71] (thinkingConfigMetadata) 思考档位枚举映射：
+# 注意：ListModels 枚举与 GenerateContent wire 枚举不同！
+# 在 ListModels 中 5=xhigh（gemini-4-neon / gemini-4-hydrogen / gemini-helium），
+# 6=off/none（仅出现在 gemini-live-1 / gemini-4-live 的 [6, 4, 1, 2, 3] 首位，绝不能误判成 xhigh）。
+LIST_MODELS_THINKING_LEVEL_NAMES: dict[int, str] = {
+    4: "minimal",
+    1: "low",
+    2: "medium",
+    3: "high",
+    5: "xhigh",
+}
+
+THINKING_LEVEL_CANONICAL_ORDER: tuple[str, ...] = (
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+)
+
+_THINKING_LEVEL_NAME_ALIASES: dict[str, str] = {
+    "minimal": "minimal",
+    "low": "low",
+    "medium": "medium",
+    "high": "high",
+    "xhigh": "xhigh",
+    "extra_high": "xhigh",
+    "extra-high": "xhigh",
+    "extra high": "xhigh",
+    "extrahigh": "xhigh",
+}
+
+
+def decode_list_models_thinking_level(raw: object) -> str | None:
+    """将 ListModels item[71] 中的单个思考档位编码（或名称）规范化为小写档位名。"""
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, int):
+        return LIST_MODELS_THINKING_LEVEL_NAMES.get(raw)
+    if isinstance(raw, float) and raw.is_integer():
+        return LIST_MODELS_THINKING_LEVEL_NAMES.get(int(raw))
+    if isinstance(raw, str):
+        norm = raw.strip().lower().replace("_", "-").replace(" ", "-")
+        return _THINKING_LEVEL_NAME_ALIASES.get(norm)
+    return None
+
+
+def decode_list_models_thinking_levels(raw: object) -> list[str]:
+    """将 ListModels item[71][6] 的思考档位数组解码并按 minimal→xhigh 标准顺序去重。
+
+    兼容位置感知的 6 判定：
+    - Live 模型返回 [6, 4, 1, 2, 3] 时，6 位于 4(minimal)/1(low) 之前，表示关闭思考(off)，忽略；
+    - 若未来上游某对话模型把 ListModels 的 xhigh 也迁为 6（出现在 3(high) 之后且不含 5），自动识别为 xhigh。
+    """
+    if not isinstance(raw, (list, tuple, set)):
+        return []
+    ordered = list(raw) if isinstance(raw, (list, tuple)) else []
+    found: set[str] = set()
+    for item in raw:
+        decoded = decode_list_models_thinking_level(item)
+        if decoded:
+            found.add(decoded)
+    if ordered and "xhigh" not in found:
+        int_seq: list[int] = [
+            int(x)
+            for x in ordered
+            if not isinstance(x, bool)
+            and (isinstance(x, int) or (isinstance(x, float) and x.is_integer()))
+        ]
+        if 6 in int_seq and 3 in int_seq and int_seq.index(6) > int_seq.index(3):
+            found.add("xhigh")
+    return [lvl for lvl in THINKING_LEVEL_CANONICAL_ORDER if lvl in found]
+
+
+def infer_thinking_levels_for_model(model_id: str) -> tuple[list[str], str | None]:
+    """离线兜底：当上游 ListModels 元数据尚未拉取到时，按模型家族推断支持的思考档位与默认档位。"""
+    lowered = (model_id or "").strip().removeprefix("models/").lower()
+    if not lowered:
+        return [], None
+
+    # 明确不支持思考档位切换的模型家族
+    if any(
+        tok in lowered
+        for tok in (
+            "tts",
+            "veo",
+            "lyria",
+            "transcribe",
+            "decision",
+            "embedding",
+            "deep-research",
+            "antigravity",
+            "learnlm",
+            "omni",
+            "2.5-flash-image",
+            "3-pro-image",
+            "imagen",
+        )
+    ):
+        return [], None
+    if "live" in lowered and "extended-thinking" not in lowered and "3.1-flash-live" not in lowered and "live-duplex" not in lowered and lowered not in ("gemini-live-1", "gemini-4-live"):
+        return [], None
+
+    # 已知支持思考档位的生图模型
+    if "nano-banana-3" in lowered or "nano-banana-2.1" in lowered:
+        return ["minimal", "medium", "high"], "medium"
+    if "3.1-flash-image" in lowered or "3.1-flash-lite-image" in lowered:
+        return ["minimal", "high"], "minimal"
+
+    # Gemini 4 / Helium 系列
+    if "helium" in lowered:
+        return ["minimal", "low", "medium", "high", "xhigh"], "high"
+    if "gemini-4-neon" in lowered or "gemini-4-hydrogen" in lowered:
+        return ["low", "medium", "high", "xhigh"], "high"
+    if "gemini-4-carbon" in lowered:
+        return ["low", "medium", "high"], "high"
+    if "gemini-4-argon" in lowered or "gemini-4" in lowered:
+        return ["low", "medium", "high"], "medium"
+
+    # Gemma 4 系列（上游仅支持 minimal 与 high）
+    if "gemma-4" in lowered:
+        return ["minimal", "high"], "high"
+    if "gemma" in lowered:
+        return [], None
+
+    # Gemini 3.x 系列
+    if any(
+        tok in lowered
+        for tok in (
+            "gemini-3.6-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
+            "gemini-3-flash",
+            "gemini-flash-lite-latest",
+            "gemini-robotics-er-2",
+        )
+    ):
+        default_lvl = "minimal" if "lite" in lowered else ("high" if "3-flash" in lowered or "robotics" in lowered else "medium")
+        return ["minimal", "low", "medium", "high"], default_lvl
+    if "gemini-3-pro" in lowered and "3.1" not in lowered:
+        return ["low", "high"], "high"
+    if any(
+        tok in lowered
+        for tok in (
+            "gemini-3.8-flash",
+            "gemini-3.7-flash",
+            "gemini-3.5-flash",
+            "gemini-3.1-pro",
+            "gemini-pro-latest",
+            "gemini-flash-latest",
+            "gemini-2.5-",
+        )
+    ):
+        default_lvl = "high" if "pro" in lowered else "medium"
+        return ["low", "medium", "high"], default_lvl
+
+    # 其他通用对话模型兜底
+    if any(tok in lowered for tok in ("gemini", "flash", "pro")):
+        return ["low", "medium", "high"], None
+    return [], None
+
 
 def _extract_int_list(raw: object) -> list[int]:
     if not isinstance(raw, list):
@@ -89,6 +250,10 @@ _FALLBACK_MODELS = [
         "description": "Gemini 4 Hydrogen flagship model",
         "inputTokenLimit": 1048576,
         "outputTokenLimit": 65536,
+        "defaultThinkingLevel": 3,
+        "thinkingLevels": [1, 2, 3, 5],
+        "defaultThinkingLevelName": "high",
+        "supportedThinkingLevels": ["low", "medium", "high", "xhigh"],
     },
     {
         "id": "gemini-4-argon",
@@ -98,6 +263,10 @@ _FALLBACK_MODELS = [
         "outputTokenLimit": 65536,
         "paid": True,
         "accessModes": [3],
+        "defaultThinkingLevel": 2,
+        "thinkingLevels": [1, 2, 3],
+        "defaultThinkingLevelName": "medium",
+        "supportedThinkingLevels": ["low", "medium", "high"],
     },
     {
         "id": "gemini-4-neon",
@@ -107,6 +276,23 @@ _FALLBACK_MODELS = [
         "outputTokenLimit": 65536,
         "paid": True,
         "accessModes": [3],
+        "defaultThinkingLevel": 3,
+        "thinkingLevels": [1, 2, 3, 5],
+        "defaultThinkingLevelName": "high",
+        "supportedThinkingLevels": ["low", "medium", "high", "xhigh"],
+    },
+    {
+        "id": "gemini-4-carbon",
+        "displayName": "Gemini 4 Carbon",
+        "description": "Gemini 4 Carbon Ultra flagship model",
+        "inputTokenLimit": 1048576,
+        "outputTokenLimit": 65536,
+        "paid": True,
+        "accessModes": [4],
+        "defaultThinkingLevel": 3,
+        "thinkingLevels": [1, 2, 3],
+        "defaultThinkingLevelName": "high",
+        "supportedThinkingLevels": ["low", "medium", "high"],
     },
     {
         "id": "gemini-3.8-flash",
@@ -114,6 +300,10 @@ _FALLBACK_MODELS = [
         "description": "Latest Gemini 3.8 Flash model",
         "inputTokenLimit": 1048576,
         "outputTokenLimit": 65536,
+        "defaultThinkingLevel": 2,
+        "thinkingLevels": [1, 2, 3],
+        "defaultThinkingLevelName": "medium",
+        "supportedThinkingLevels": ["low", "medium", "high"],
     },
     {
         "id": "gemini-3.7-flash",
@@ -121,6 +311,10 @@ _FALLBACK_MODELS = [
         "description": "Gemini 3.7 Flash default text model",
         "inputTokenLimit": 1048576,
         "outputTokenLimit": 65536,
+        "defaultThinkingLevel": 2,
+        "thinkingLevels": [1, 2, 3],
+        "defaultThinkingLevelName": "medium",
+        "supportedThinkingLevels": ["low", "medium", "high"],
     },
     {
         "id": "gemini-3.5-flash-lite",
@@ -128,6 +322,10 @@ _FALLBACK_MODELS = [
         "description": "Ultra fast and lightweight model",
         "inputTokenLimit": 1048576,
         "outputTokenLimit": 65536,
+        "defaultThinkingLevel": 4,
+        "thinkingLevels": [4, 1, 2, 3],
+        "defaultThinkingLevelName": "minimal",
+        "supportedThinkingLevels": ["minimal", "low", "medium", "high"],
     },
     {
         "id": "gemini-3.1-pro-preview",
@@ -135,6 +333,10 @@ _FALLBACK_MODELS = [
         "description": "Pro capabilities with complex reasoning",
         "inputTokenLimit": 1048576,
         "outputTokenLimit": 65536,
+        "defaultThinkingLevel": 3,
+        "thinkingLevels": [1, 2, 3],
+        "defaultThinkingLevelName": "high",
+        "supportedThinkingLevels": ["low", "medium", "high"],
     },
     {
         "id": "gemini-3.6-flash",
@@ -142,6 +344,10 @@ _FALLBACK_MODELS = [
         "description": "High throughput flash model",
         "inputTokenLimit": 1048576,
         "outputTokenLimit": 65536,
+        "defaultThinkingLevel": 2,
+        "thinkingLevels": [4, 1, 2, 3],
+        "defaultThinkingLevelName": "medium",
+        "supportedThinkingLevels": ["minimal", "low", "medium", "high"],
     },
     {
         "id": "gemini-3.5-flash",
@@ -149,6 +355,10 @@ _FALLBACK_MODELS = [
         "description": "Balanced high-performance flash model",
         "inputTokenLimit": 1048576,
         "outputTokenLimit": 65536,
+        "defaultThinkingLevel": 2,
+        "thinkingLevels": [1, 2, 3],
+        "defaultThinkingLevelName": "medium",
+        "supportedThinkingLevels": ["low", "medium", "high"],
     },
     {
         "id": "gemini-3.1-flash-image",
@@ -156,6 +366,10 @@ _FALLBACK_MODELS = [
         "description": "Image generation and multimodal editing",
         "inputTokenLimit": 65536,
         "outputTokenLimit": 32768,
+        "defaultThinkingLevel": 4,
+        "thinkingLevels": [4, 3],
+        "defaultThinkingLevelName": "minimal",
+        "supportedThinkingLevels": ["minimal", "high"],
     },
     {
         "id": "gemini-3-pro-image",
@@ -163,6 +377,7 @@ _FALLBACK_MODELS = [
         "description": "High-fidelity multimodal generation",
         "inputTokenLimit": 65536,
         "outputTokenLimit": 32768,
+        "supportedThinkingLevels": [],
     },
     {
         "id": "gemma-4-31b-it",
@@ -170,6 +385,10 @@ _FALLBACK_MODELS = [
         "description": "Open weights flagship text model",
         "inputTokenLimit": 262144,
         "outputTokenLimit": 8192,
+        "defaultThinkingLevel": 3,
+        "thinkingLevels": [4, 3],
+        "defaultThinkingLevelName": "high",
+        "supportedThinkingLevels": ["minimal", "high"],
     },
     {
         "id": "gemma-4-26b-a4b-it",
@@ -177,6 +396,10 @@ _FALLBACK_MODELS = [
         "description": "Open weights instruction tuned model",
         "inputTokenLimit": 262144,
         "outputTokenLimit": 8192,
+        "defaultThinkingLevel": 3,
+        "thinkingLevels": [4, 3],
+        "defaultThinkingLevelName": "high",
+        "supportedThinkingLevels": ["minimal", "high"],
     },
     {
         "id": "veo-3.1-generate-preview",
@@ -184,6 +407,7 @@ _FALLBACK_MODELS = [
         "description": "Video generation preview model",
         "inputTokenLimit": 1024,
         "outputTokenLimit": 8192,
+        "supportedThinkingLevels": [],
     },
     {
         "id": "gemini-pro-latest",
@@ -191,6 +415,10 @@ _FALLBACK_MODELS = [
         "description": "Latest stable Gemini Pro alias",
         "inputTokenLimit": 1048576,
         "outputTokenLimit": 65536,
+        "defaultThinkingLevel": 3,
+        "thinkingLevels": [1, 2, 3],
+        "defaultThinkingLevelName": "high",
+        "supportedThinkingLevels": ["low", "medium", "high"],
     },
     {
         "id": "gemini-flash-latest",
@@ -198,6 +426,10 @@ _FALLBACK_MODELS = [
         "description": "Latest stable Gemini Flash alias",
         "inputTokenLimit": 1048576,
         "outputTokenLimit": 65536,
+        "defaultThinkingLevel": 2,
+        "thinkingLevels": [1, 2, 3],
+        "defaultThinkingLevelName": "medium",
+        "supportedThinkingLevels": ["low", "medium", "high"],
     },
     {
         "id": "gemini-flash-lite-latest",
@@ -205,6 +437,10 @@ _FALLBACK_MODELS = [
         "description": "Latest stable Gemini Flash Lite alias",
         "inputTokenLimit": 1048576,
         "outputTokenLimit": 65536,
+        "defaultThinkingLevel": 4,
+        "thinkingLevels": [4, 1, 2, 3],
+        "defaultThinkingLevelName": "minimal",
+        "supportedThinkingLevels": ["minimal", "low", "medium", "high"],
     },
     {
         "id": "gemini-3.8-flash-tts",
@@ -212,6 +448,7 @@ _FALLBACK_MODELS = [
         "description": "Text to speech audio generation model",
         "inputTokenLimit": 8192,
         "outputTokenLimit": 16384,
+        "supportedThinkingLevels": [],
     },
     {
         "id": "gemini-2.5-flash-preview-tts",
@@ -219,6 +456,7 @@ _FALLBACK_MODELS = [
         "description": "Gemini 2.5 TTS voice synthesis model",
         "inputTokenLimit": 8192,
         "outputTokenLimit": 16384,
+        "supportedThinkingLevels": [],
     },
     {
         "id": "gemini-omni-1.1-flash",
@@ -226,6 +464,7 @@ _FALLBACK_MODELS = [
         "description": "Omni multimodal text and video generation model",
         "inputTokenLimit": 131072,
         "outputTokenLimit": 65536,
+        "supportedThinkingLevels": [],
     },
     {
         "id": "gemini-decision-1",
@@ -235,6 +474,7 @@ _FALLBACK_MODELS = [
         "inputTokenLimit": 262144,
         "outputTokenLimit": 1,
         "supportedGenerationMethods": ["createDecision"],
+        "supportedThinkingLevels": [],
     },
 ]
 
@@ -256,6 +496,9 @@ class ModelDiscoveryService:
         self._bg_refresh_task: asyncio.Task[None] | None = None
         self._bg_refresh_min_interval: float = 60.0
         self._last_bg_refresh_at: float = 0.0
+        # 零额外探活的被动学习缓存：仅在真实业务请求收到上游 400 拒绝某思考档位时记录（TTL 6 小时）
+        self._rejected_thinking_levels: dict[str, dict[str, float]] = {}
+        self._rejected_thinking_ttl: float = 6 * 3600.0
 
     @property
     def is_fallback(self) -> bool:
@@ -336,16 +579,36 @@ class ModelDiscoveryService:
                     "capabilities",
                     "capabilityCodes",
                     "thinkingLevels",
+                    "supportedThinkingLevels",
                     "voices",
                     "accessModes",
                 ):
                     if not existing.get(field_key) and item.get(field_key):
                         existing[field_key] = item[field_key]
                 if (
+                    isinstance(existing.get("supportedThinkingLevels"), list)
+                    and isinstance(item.get("supportedThinkingLevels"), list)
+                    and item["supportedThinkingLevels"]
+                ):
+                    merged_lvls = decode_list_models_thinking_levels(
+                        [*existing["supportedThinkingLevels"], *item["supportedThinkingLevels"]]
+                    )
+                    if merged_lvls:
+                        existing["supportedThinkingLevels"] = merged_lvls
+                if (
                     existing.get("defaultThinkingLevel") is None
                     and item.get("defaultThinkingLevel") is not None
                 ):
                     existing["defaultThinkingLevel"] = item["defaultThinkingLevel"]
+                if (
+                    not existing.get("defaultThinkingLevelName")
+                    and item.get("defaultThinkingLevelName")
+                ):
+                    existing["defaultThinkingLevelName"] = item["defaultThinkingLevelName"]
+                if not existing.get("thinkingLevelMetadataKnown") and item.get(
+                    "thinkingLevelMetadataKnown"
+                ):
+                    existing["thinkingLevelMetadataKnown"] = True
         return merged
 
     def _collect_discovery_credentials_by_tier(
@@ -928,6 +1191,114 @@ class ModelDiscoveryService:
                 return model_info
         return None
 
+    def record_unsupported_thinking_level(self, model_id: str, level: str) -> None:
+        """被动记录上游 400 明确拒绝的 (模型, 思考档位)，全程零额外请求、零探测。"""
+        clean = (model_id or "").strip().removeprefix("models/").lower()
+        norm_lvl = decode_list_models_thinking_level(level)
+        if not clean or not norm_lvl:
+            return
+        bucket = self._rejected_thinking_levels.setdefault(clean, {})
+        bucket[norm_lvl] = time.time()
+
+    def get_rejected_thinking_levels(self, model_id: str) -> set[str]:
+        """返回当前仍在有效冷却期内的上游已拒绝思考档位集合。"""
+        clean = (model_id or "").strip().removeprefix("models/").lower()
+        if not clean:
+            return set()
+        bucket = self._rejected_thinking_levels.get(clean)
+        if not bucket:
+            return set()
+        now = time.time()
+        expired = [k for k, ts in bucket.items() if (now - ts) > self._rejected_thinking_ttl]
+        for k in expired:
+            bucket.pop(k, None)
+        if not bucket:
+            self._rejected_thinking_levels.pop(clean, None)
+            return set()
+        return set(bucket.keys())
+
+    def clear_rejected_thinking_levels(self, model_id: str | None = None) -> None:
+        """清除被动记录的不支持思考档位缓存（用于测试隔离或手动重置）。"""
+        if model_id is None:
+            self._rejected_thinking_levels.clear()
+            return
+        clean = (model_id or "").strip().removeprefix("models/").lower()
+        if clean:
+            self._rejected_thinking_levels.pop(clean, None)
+
+    def get_supported_thinking_levels(
+        self,
+        model_id: str,
+        model_info: Mapping[str, object] | None = None,
+    ) -> tuple[list[str], str | None, str]:
+        """解析模型真实支持的思考档位列表（纯内存，零额外网络请求）。
+
+        返回 ``(supported_levels, default_level, source)``：
+        - 优先读取上游 ListModels ``item[71]`` 已拉回的 ``supportedThinkingLevels`` / ``thinkingLevels``；
+        - 若模型元数据来自上游且明确无思考档位能力（``thinkingLevelMetadataKnown=True`` 且不含 capability 52），
+          直接返回空列表，不展示虚假开关；
+        - 若处于离线兜底或单测简写字典（缺少 ``item[71]`` 字段），按模型家族安全推断；
+        - 最后剔除运行期被动观察到被上游 400 拒绝的思考档位。
+        """
+        clean = (model_id or "").strip().removeprefix("models/")
+        info = model_info if isinstance(model_info, Mapping) else self.get_cached_model_info(clean)
+
+        levels: list[str] = []
+        default_lvl: str | None = None
+        source = "inferred"
+
+        if isinstance(info, Mapping):
+            raw_supported = info.get("supportedThinkingLevels")
+            raw_ints = info.get("thinkingLevels")
+            raw_def_name = info.get("defaultThinkingLevelName")
+            raw_def_int = info.get("defaultThinkingLevel")
+            meta_known = bool(info.get("thinkingLevelMetadataKnown"))
+            cap_codes = _extract_int_list(info.get("capabilityCodes"))
+
+            if isinstance(raw_supported, (list, tuple)):
+                levels = decode_list_models_thinking_levels(raw_supported)
+                default_lvl = (
+                    decode_list_models_thinking_level(raw_def_name)
+                    or decode_list_models_thinking_level(raw_def_int)
+                )
+                source = "upstream" if meta_known else "fallback"
+            elif isinstance(raw_ints, (list, tuple)) and raw_ints:
+                levels = decode_list_models_thinking_levels(raw_ints)
+                default_lvl = (
+                    decode_list_models_thinking_level(raw_def_name)
+                    or decode_list_models_thinking_level(raw_def_int)
+                )
+                source = "upstream" if meta_known else "fallback"
+            elif meta_known:
+                if 35 in cap_codes and 52 not in cap_codes:
+                    # 旧版 thinking_budget 模型（如 Gemini 2.5）仍接受 low/medium/high
+                    levels = ["low", "medium", "high"]
+                else:
+                    levels = []
+                default_lvl = (
+                    decode_list_models_thinking_level(raw_def_name)
+                    or decode_list_models_thinking_level(raw_def_int)
+                )
+                source = "upstream"
+            else:
+                levels, default_lvl = infer_thinking_levels_for_model(clean)
+                source = "inferred"
+        else:
+            levels, default_lvl = infer_thinking_levels_for_model(clean)
+            source = "inferred"
+
+        rejected = self.get_rejected_thinking_levels(clean)
+        if rejected and levels:
+            levels = [lvl for lvl in levels if lvl not in rejected]
+        if (
+            clean.lower() in ("gemini-4-carbon", "gemini-4-carbon-google")
+            and "high" in levels
+        ):
+            default_lvl = "high"
+        if default_lvl and default_lvl not in levels:
+            default_lvl = levels[-1] if levels else None
+        return levels, default_lvl, source
+
     def resolve_quota_family(self, model_id: str) -> str:
         """解析模型所属的上游共享配额桶标识；未知时返回规范化模型名。"""
         clean = model_id.strip().removeprefix("models/").lower()
@@ -1327,6 +1698,18 @@ class ModelDiscoveryService:
                     default_thinking_level = t_cfg[5]
                 if len(t_cfg) > 6:
                     thinking_levels = _extract_int_list(t_cfg[6])
+            supported_thinking_levels = decode_list_models_thinking_levels(thinking_levels)
+            if not supported_thinking_levels and 35 in capability_codes and 52 not in capability_codes:
+                supported_thinking_levels = ["low", "medium", "high"]
+            default_thinking_level_name = decode_list_models_thinking_level(
+                default_thinking_level
+            )
+            if (
+                default_thinking_level_name
+                and supported_thinking_levels
+                and default_thinking_level_name not in supported_thinking_levels
+            ):
+                default_thinking_level_name = None
             paid = bool(len(item) > 77 and item[77] == 2)
             access_modes = _extract_int_list(item[82]) if len(item) > 82 else []
 
@@ -1438,7 +1821,10 @@ class ModelDiscoveryService:
                     "capabilities": capabilities,
                     "capabilityCodes": capability_codes,
                     "defaultThinkingLevel": default_thinking_level,
+                    "defaultThinkingLevelName": default_thinking_level_name,
                     "thinkingLevels": thinking_levels,
+                    "supportedThinkingLevels": supported_thinking_levels,
+                    "thinkingLevelMetadataKnown": True,
                     "paid": paid,
                     "accessModes": access_modes,
                     "is_image_model": is_image,

@@ -41,10 +41,11 @@ export const IMAGE_MODE_OPTIONS = [
 ]
 
 export const THINKING_LEVEL_OPTIONS = [
-  { value: 'MINIMAL', label: '最小思考 (MINIMAL)', description: '生图或短回复推荐' },
+  { value: 'MINIMAL', label: '最小思考 (MINIMAL)', description: '极简思考，仅支持模型可用（如 helium / 3.6-flash / lite / gemma-4）' },
   { value: 'LOW', label: '轻度思考 (LOW)', description: '兼顾速度与简单推理' },
   { value: 'MEDIUM', label: '中度思考 (MEDIUM)', description: '平衡模式' },
   { value: 'HIGH', label: '深度思考 (HIGH)', description: '复杂推理模型推荐' },
+  { value: 'XHIGH', label: '超高思考 (XHIGH)', description: '极限深度推理（gemini-4-neon / hydrogen / helium）' },
   { value: null, label: '遵循模型默认 (Null)', description: '遵循模型默认' },
 ]
 
@@ -173,6 +174,7 @@ export const CONFIG_SCHEMA: Record<string, FieldDefinition> = {
       { value: 'LOW', label: '轻度思考 (LOW)', description: '兼顾速度与简单推理' },
       { value: 'MEDIUM', label: '中度思考 (MEDIUM)', description: '平衡模式' },
       { value: 'HIGH', label: '深度思考 (HIGH)', description: '复杂逻辑/算法推导' },
+      { value: 'XHIGH', label: '超高思考 (XHIGH)', description: '超高深度思考（gemini-4-neon / hydrogen / helium）' },
     ],
     tags: ['思考模型', '推理速度'],
   },

@@ -54,7 +54,7 @@ function updateGenerationConfig<K extends keyof NonNullable<ModelProfileItem['ge
   updateField('generation_config_defaults', nextGen)
 }
 
-function updateThinkingConfig(level: 'MINIMAL' | 'LOW' | 'MEDIUM' | 'HIGH' | null) {
+function updateThinkingConfig(level: 'MINIMAL' | 'LOW' | 'MEDIUM' | 'HIGH' | 'XHIGH' | null) {
   const currentGen = props.profile.generation_config_defaults || {}
   const currentThinking = currentGen.thinking_config || { mode: 1 }
   if (level === null) {

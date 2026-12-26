@@ -390,6 +390,9 @@ export interface LiveModel {
   tier: string | null
   probe: string | null
   variants: string[]
+  thinking_levels?: string[]
+  default_thinking_level?: string | null
+  thinking_levels_source?: string
 }
 
 export interface LiveModelsResponse {
@@ -527,6 +530,9 @@ export interface ModelQuotaCard {
   is_image?: boolean
   supports_anti_truncation?: boolean
   image_capabilities?: ImageModelCapabilities | null
+  thinking_levels?: string[]
+  default_thinking_level?: string | null
+  thinking_levels_source?: string
   category?: string
   category_label?: string
   is_4n?: boolean

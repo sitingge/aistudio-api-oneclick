@@ -132,20 +132,24 @@ async function toggleDirectProxy() {
   }
 }
 
-async function loadLiveModels(probe = false) {
+async function loadLiveModels(probe = false, refresh = false, silent = false) {
   liveLoading.value = true
   try {
-    const res = await poolApi.liveModels(probe)
+    const res = await poolApi.liveModels(probe, refresh)
     liveModels.value = res.models
     liveWarnings.value = res.warnings || []
     liveSource.value = res.source || ''
-    if (res.source === 'fallback') {
-      toast.info(`上游实时拉取失败，请检查 Cookie 登录态或代理连接（当前展示 ${res.count} 个本地默认项）`)
-    } else {
-      toast.success(`已拉取 ${res.count} 个模型（${Math.round(res.elapsed_ms)}ms）`)
+    if (!silent) {
+      if (res.source === 'fallback') {
+        toast.info(`上游实时拉取失败，请检查 Cookie 登录态或代理连接（当前展示 ${res.count} 个本地默认项）`)
+      } else {
+        toast.success(`已${refresh ? '刷新' : '加载'} ${res.count} 个模型（${Math.round(res.elapsed_ms)}ms）`)
+      }
     }
   } catch (err) {
-    toast.error(err instanceof Error ? err.message : '拉取失败')
+    if (!silent) {
+      toast.error(err instanceof Error ? err.message : '拉取失败')
+    }
   } finally {
     liveLoading.value = false
   }
@@ -154,7 +158,8 @@ async function loadLiveModels(probe = false) {
 onMounted(() => {
   void loadConfig()
   void loadEnhancements()
-  void loadLiveModels(false)
+  // 首次进入只读本地 600s 缓存，不主动打上游 ListModels，避免切换页面频繁请求触发风控
+  void loadLiveModels(false, false, true)
 })
 </script>
 
@@ -344,13 +349,20 @@ onMounted(() => {
               <input v-model="liveChatOnly" type="checkbox" class="h-3.5 w-3.5 accent-brand-600">
               <span>只看对话模型</span>
             </label>
-            <Button variant="outline" size="sm" :loading="liveLoading" @click="loadLiveModels(false)">
+            <Button variant="outline" size="sm" :loading="liveLoading" @click="loadLiveModels(false, true)">
               <RefreshCw class="w-3.5 h-3.5" /><span>刷新列表</span>
             </Button>
-            <Button variant="primary" size="sm" :loading="liveLoading" @click="loadLiveModels(true)">
+            <Button variant="primary" size="sm" :loading="liveLoading" @click="loadLiveModels(true, true)">
               <span>逐个探活</span>
             </Button>
           </div>
+        </div>
+
+        <div
+          v-if="liveModels.length > 0 && liveModels.every((m) => m.thinking_levels === undefined)"
+          class="rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900"
+        >
+          检测到后台 Python 服务尚未重启，当前接口尚未返回 <code>thinking_levels</code>，请重启服务后刷新页面即可看到各模型真实思考档位。
         </div>
 
         <div
@@ -366,6 +378,7 @@ onMounted(() => {
               <tr>
                 <th class="px-3 py-2 font-medium whitespace-nowrap">模型 ID</th>
                 <th class="px-3 py-2 font-medium whitespace-nowrap">名称</th>
+                <th class="px-3 py-2 font-medium whitespace-nowrap">思考档位</th>
                 <th class="px-3 py-2 font-medium whitespace-nowrap">上下文</th>
                 <th class="px-3 py-2 font-medium whitespace-nowrap">探活</th>
               </tr>
@@ -378,6 +391,22 @@ onMounted(() => {
               >
                 <td class="px-3 py-2 font-semibold text-slate-800">{{ m.id }}</td>
                 <td class="px-3 py-2 font-sans text-slate-600">{{ m.displayName }}</td>
+                <td class="px-3 py-2">
+                  <div v-if="m.thinking_levels && m.thinking_levels.length" class="flex flex-wrap gap-1">
+                    <span
+                      v-for="lvl in m.thinking_levels"
+                      :key="lvl"
+                      class="rounded px-1.5 py-0.5 text-[10px]"
+                      :class="m.default_thinking_level === lvl
+                        ? 'bg-brand-100 text-brand-700 font-semibold'
+                        : 'bg-slate-100 text-slate-600'"
+                      :title="m.default_thinking_level === lvl ? '上游默认思考档位' : undefined"
+                    >
+                      {{ lvl }}
+                    </span>
+                  </div>
+                  <span v-else class="text-slate-400">-</span>
+                </td>
                 <td class="px-3 py-2 text-slate-500">{{ m.input_limit?.toLocaleString() || '-' }} / {{ m.output_limit?.toLocaleString() || '-' }}</td>
                 <td class="px-3 py-2">
                   <span v-if="m.probe === 'ok'" class="text-emerald-600 font-semibold">可用</span>

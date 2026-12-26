@@ -64,12 +64,32 @@ const VARIANT_CHANNELS = [
   { key: '抗截断', label: '抗截断' },
 ] as const
 
-const THINKING_OPTIONS = [
+const ALL_THINKING_OPTIONS = [
+  { key: 'minimal', label: 'minimal' },
   { key: 'low', label: 'low' },
   { key: 'medium', label: 'medium' },
   { key: 'high', label: 'high' },
   { key: 'xhigh', label: 'xhigh' },
 ] as const
+
+const DEFAULT_FALLBACK_THINKING_OPTIONS = ALL_THINKING_OPTIONS.filter((opt) =>
+  ['low', 'medium', 'high', 'xhigh'].includes(opt.key),
+)
+
+const backendNeedsRestartForThinking = computed(
+  () =>
+    modelCards.value.length > 0 &&
+    modelCards.value.every((m) => m.thinking_levels === undefined),
+)
+
+function thinkingOptionsForCard(card: ModelQuotaCard) {
+  if (Array.isArray(card.thinking_levels)) {
+    const allowed = new Set(card.thinking_levels.map((x) => String(x).trim().toLowerCase()))
+    return ALL_THINKING_OPTIONS.filter((opt) => allowed.has(opt.key))
+  }
+  if (card.is_image) return []
+  return card.chat ? DEFAULT_FALLBACK_THINKING_OPTIONS : []
+}
 
 const detailModel = ref<ModelQuotaCard | null>(null)
 const resetModalOpen = ref(false)
@@ -190,9 +210,18 @@ function isThinkingPullEnabled(card: ModelQuotaCard, variant: string, level: str
 }
 
 function countEnabledThinkingForModel(card: ModelQuotaCard): number {
+  const supported = new Set(thinkingOptionsForCard(card).map((o) => o.key))
+  if (supported.size === 0) return 0
   const lower = card.id.toLowerCase()
   const perVar = modelCatalog.value.enabled_thinking_variants[lower] || {}
-  return Object.values(perVar).reduce((acc, arr) => acc + (Array.isArray(arr) ? arr.length : 0), 0)
+  return Object.values(perVar).reduce((acc, arr) => {
+    if (!Array.isArray(arr)) return acc
+    const validCount = arr.filter((lv) => {
+      const norm = String(lv).trim().toLowerCase()
+      return supported.has((norm === 'extra-high' ? 'xhigh' : norm) as 'minimal' | 'low' | 'medium' | 'high' | 'xhigh')
+    }).length
+    return acc + validCount
+  }, 0)
 }
 
 function channelsForCard(card: ModelQuotaCard) {
@@ -413,6 +442,7 @@ async function toggleVariantPull(card: ModelQuotaCard, variant: string) {
 }
 
 async function toggleThinkingPull(card: ModelQuotaCard, variant: string, level: string) {
+  const allowedLevels = new Set<string>(thinkingOptionsForCard(card).map((o) => o.key))
   const key = card.id.toLowerCase()
   const nextRoot: Record<string, Record<string, string[]>> = {
     ...modelCatalog.value.enabled_thinking_variants,
@@ -424,6 +454,10 @@ async function toggleThinkingPull(card: ModelQuotaCard, variant: string, level: 
       ? current.has('xhigh') || current.has('extra-high')
       : current.has(level)
   const enabling = !hasLevel
+  if (enabling && !allowedLevels.has(level)) {
+    toast.warning(`「${card.id}」上游不支持 ${level} 思考档位`)
+    return
+  }
   if (enabling) {
     if (!isCategoryEnabled(card.category)) {
       toast.warning(
@@ -692,6 +726,19 @@ usePolling(loadData, 15000)
       </div>
     </div>
 
+    <!-- 后端尚未重启导致新旧前后端不匹配提醒 -->
+    <div
+      v-if="backendNeedsRestartForThinking"
+      class="rounded-2xl border border-amber-300 bg-amber-50 dark:border-amber-500/40 dark:bg-amber-950/40 px-4 py-3 text-xs text-amber-900 dark:text-amber-100"
+    >
+      <div class="flex items-start gap-2.5">
+        <AlertTriangle class="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+        <div class="leading-relaxed">
+          <b>检测到后台服务尚未重启：</b>网页前端已是新版，但当前运行中的 Python 后端进程仍是旧版本，尚未下发每个模型的精确思考档位（<code>minimal / low / medium / high / xhigh</code>）。请<b>重启一次服务</b>后刷新本页，各模型就会自动显示上游真实支持的思考档位。
+        </div>
+      </div>
+    </div>
+
     <!-- 提示用户可开关客户端模型拉取 -->
     <div class="rounded-2xl border border-indigo-200 bg-indigo-50 dark:border-indigo-500/40 dark:bg-slate-800/95 px-4 py-3 text-xs text-slate-800 dark:text-slate-100">
       <div class="flex items-start gap-2.5">
@@ -699,7 +746,7 @@ usePolling(loadData, 15000)
         <div class="space-y-1 leading-relaxed">
           <div>
             <b class="text-slate-900 dark:text-white">客户端拉取开关说明：</b>
-            你可以按<b>分类</b>、<b>单个模型</b>、或点开卡片底部的<b>流式 / 假流式（非流）/ 抗截断</b>独立控制客户端自动拉取是否显示；其中 <b>low / medium / high / xhigh</b> 强制思考强度变体默认关闭。
+            你可以按<b>分类</b>、<b>单个模型</b>、或点开卡片底部的<b>流式 / 假流式（非流）/ 抗截断</b>独立控制客户端自动拉取是否显示；系统会直接按上游 <code>ListModels</code> 返回的能力，仅为每个模型展示它真实支持的思考强度档位（如 <b>minimal / low / medium / high / xhigh</b>，默认关闭，不额外发探活请求）。
           </div>
           <div class="text-slate-600 dark:text-slate-300">
             关闭后<b>只是客户端拉取模型列表里看不到</b>，在客户端手写模型名或变体名（如 <code class="rounded border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-1.5 py-0.5 font-mono text-[11px] text-slate-900 dark:text-indigo-300">gemini-3.8-flash-流式-low</code>、<code class="rounded border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-1.5 py-0.5 font-mono text-[11px] text-slate-900 dark:text-indigo-300">gemini-3.8-flash-非流式-high</code>）<b>依旧可以正常调用</b>。
@@ -944,7 +991,7 @@ usePolling(loadData, 15000)
           </div>
         </div>
 
-        <!-- 底部变体快捷复制 & 展开控制（流式/假流式/抗截断 + low/medium/high/xhigh） -->
+        <!-- 底部变体快捷复制 & 展开控制（流式/假流式/抗截断 + 按模型真实支持的思考档位） -->
         <div class="pt-2 border-t border-slate-100 space-y-2">
           <div class="flex items-center justify-between gap-1.5">
             <div class="flex flex-wrap items-center gap-1">
@@ -968,7 +1015,7 @@ usePolling(loadData, 15000)
                 class="inline-flex items-center gap-0.5 text-[11px] font-medium text-slate-600 hover:text-brand-700 cursor-pointer"
                 @click="toggleCardExpand(card.id)"
               >
-                <span>{{ card.is_image ? '画幅/画质' : (card.supports_anti_truncation === false ? '通道开关' : '思考/开关') }}</span>
+                <span>{{ card.is_image ? (thinkingOptionsForCard(card).length > 0 ? '画幅/思考' : '画幅/画质') : (thinkingOptionsForCard(card).length > 0 ? '思考/开关' : '通道开关') }}</span>
                 <span
                   v-if="card.is_image && (getImageDefaultOf(card).aspect_ratio !== 'auto' || getImageDefaultOf(card).image_size !== 'auto' || countEnabledImageVariants(card) > 0)"
                   class="rounded-full bg-brand-100 text-brand-700 px-1.5 text-[9px] font-mono"
@@ -976,7 +1023,7 @@ usePolling(loadData, 15000)
                   {{ getImageDefaultOf(card).aspect_ratio === 'auto' ? 'auto' : getImageDefaultOf(card).aspect_ratio }}{{ getImageDefaultOf(card).image_size !== 'auto' ? '·' + formatImageSizeLabel(getImageDefaultOf(card).image_size) : '' }}{{ countEnabledImageVariants(card) > 0 ? ` +${countEnabledImageVariants(card)}` : '' }}
                 </span>
                 <span
-                  v-else-if="!card.is_image && countEnabledThinkingForModel(card) > 0"
+                  v-if="countEnabledThinkingForModel(card) > 0"
                   class="rounded-full bg-brand-100 text-brand-700 px-1 text-[9px] font-mono"
                 >
                   +{{ countEnabledThinkingForModel(card) }}
@@ -1169,13 +1216,20 @@ usePolling(loadData, 15000)
                 </div>
               </div>
 
-              <!-- 文本模型：思考强度拉取开关 -->
+              <!-- 所有支持思考档位的模型（含对话、生图、Gemma 4、Live/Robotics）：仅渲染上游实际支持的思考强度拉取开关 -->
               <div
-                v-else-if="card.chat"
-                class="grid grid-cols-2 gap-1.5 pt-1 border-t border-slate-100 dark:border-slate-700/80"
+                v-if="thinkingOptionsForCard(card).length > 0"
+                class="space-y-1.5 pt-1.5 border-t border-slate-100 dark:border-slate-700/80"
               >
                 <div
-                  v-for="lvl in THINKING_OPTIONS"
+                  v-if="card.is_image"
+                  class="text-[10px] font-medium text-slate-500 dark:text-slate-400"
+                >
+                  思考强度变体（仅展示该绘图模型上游实际支持的档位）
+                </div>
+                <div class="grid grid-cols-2 gap-1.5">
+                <div
+                  v-for="lvl in thinkingOptionsForCard(card)"
                   :key="lvl.key"
                   class="flex items-center justify-between gap-1 rounded-md border px-2 py-1 transition-colors"
                   :class="isThinkingPullEnabled(card, ch.key, lvl.key)
@@ -1203,6 +1257,12 @@ usePolling(loadData, 15000)
                     <span class="font-mono text-[10px] truncate" :class="isThinkingPullEnabled(card, ch.key, lvl.key) ? 'font-bold' : ''">
                       {{ lvl.label }}
                     </span>
+                    <span
+                      v-if="card.default_thinking_level === lvl.key"
+                      class="rounded bg-slate-200/80 dark:bg-slate-700 px-1 text-[9px] text-slate-500 dark:text-slate-300 shrink-0"
+                    >
+                      默认
+                    </span>
                   </button>
                   <button
                     type="button"
@@ -1212,6 +1272,7 @@ usePolling(loadData, 15000)
                   >
                     <Copy class="w-2.5 h-2.5" />
                   </button>
+                </div>
                 </div>
               </div>
             </div>

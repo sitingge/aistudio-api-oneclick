@@ -288,6 +288,7 @@ async def test_model_catalog_switches_hide_pull_only_while_direct_calls_work(
         app.dependency_overrides.clear()
 
 
+
 @pytest.mark.asyncio
 async def test_image_models_capabilities_defaults_suffix_overrides_and_pull_switches(
     monkeypatch: pytest.MonkeyPatch,
@@ -437,3 +438,395 @@ async def test_image_models_capabilities_defaults_suffix_overrides_and_pull_swit
             }
         )
         app.dependency_overrides.clear()
+
+
+def test_list_models_parses_thinking_levels_and_excludes_live_off_code() -> None:
+    """ListModels item[71] 精准解码 minimal(4)/low(1)/medium(2)/high(3)/xhigh(5)，绝不把 Live 的 6(off) 误判为 xhigh。"""
+    from aistudio_api.infrastructure.gateway.model_discovery import (
+        ModelDiscoveryService,
+    )
+
+    def _row(mid: str, caps: list[int], default_lvl: int | None, levels: list[int]) -> list[object]:
+        r: list[object] = [None] * 85
+        r[0] = f"models/{mid}"
+        r[3] = mid
+        r[7] = ["generateContent"]
+        r[64] = caps
+        if default_lvl is not None or levels:
+            t_cfg: list[object] = [None] * 7
+            t_cfg[5] = default_lvl
+            t_cfg[6] = levels
+            r[71] = t_cfg
+        return r
+
+    raw_rows = [
+        _row("gemini-4-neon", [1, 25, 52], 3, [1, 2, 3, 5]),
+        _row("gemini-helium", [1, 25, 52], 3, [4, 1, 2, 3, 5]),
+        _row("gemini-4-carbon", [1, 25, 52], 2, [1, 2, 3]),
+        _row("gemini-3.6-flash", [1, 25, 52], 2, [4, 1, 2, 3]),
+        _row("gemini-3.8-flash", [1, 25, 52], 2, [1, 2, 3]),
+        _row("gemma-4-31b-it", [1, 25, 52], 3, [4, 3]),
+        _row("gemini-live-1", [25, 26, 52], 4, [6, 4, 1, 2, 3]),
+        _row("gemini-omni-1.2-flash", [1, 20, 25], None, []),
+        _row("gemini-3.8-flash-tts", [37], None, []),
+    ]
+
+    svc = ModelDiscoveryService()
+    parsed = svc._parse_raw_models([raw_rows])
+    by_id = {m["id"]: m for m in parsed}
+
+    assert by_id["gemini-4-neon"]["supportedThinkingLevels"] == ["low", "medium", "high", "xhigh"]
+    assert by_id["gemini-4-neon"]["defaultThinkingLevelName"] == "high"
+    assert by_id["gemini-helium"]["supportedThinkingLevels"] == ["minimal", "low", "medium", "high", "xhigh"]
+    assert by_id["gemini-4-carbon"]["supportedThinkingLevels"] == ["low", "medium", "high"]
+    assert "xhigh" not in by_id["gemini-4-carbon"]["supportedThinkingLevels"]
+    assert by_id["gemini-3.6-flash"]["supportedThinkingLevels"] == ["minimal", "low", "medium", "high"]
+    assert by_id["gemini-3.8-flash"]["supportedThinkingLevels"] == ["low", "medium", "high"]
+    assert by_id["gemma-4-31b-it"]["supportedThinkingLevels"] == ["minimal", "high"]
+    # Live 模型的 6 是关闭/off，绝不能映射成 xhigh
+    assert by_id["gemini-live-1"]["supportedThinkingLevels"] == ["minimal", "low", "medium", "high"]
+    assert "xhigh" not in by_id["gemini-live-1"]["supportedThinkingLevels"]
+    # 明确无 capability 52 的模型不暴露任何思考档位
+    assert by_id["gemini-omni-1.2-flash"]["supportedThinkingLevels"] == []
+    assert by_id["gemini-3.8-flash-tts"]["supportedThinkingLevels"] == []
+
+
+def test_minimal_suffix_parses_and_encodes_wire_level_4() -> None:
+    """-minimal 后缀可正确解析并在支持模型上编码为 wire level 4，同时 Gemini 4 仍禁止 minimal。"""
+    f_min = resolve_flags(model_id="gemini-3.6-flash-流式-minimal")
+    assert f_min.model_hint == "gemini-3.6-flash"
+    assert f_min.force_stream is True
+    assert f_min.forced_thinking_level == "MINIMAL"
+
+    req = openai_request_to_gemini(
+        {
+            "model": "gemini-3.6-flash-流式-minimal",
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+        "gemini-3.6-flash",
+    )
+    overridden = apply_flags_to_request(req, f_min)
+    norm = normalize_gemini_request(overridden, "gemini-3.6-flash")
+    assert norm.generation_config_overrides is not None
+    assert norm.generation_config_overrides["thinking_config"] == [1, None, None, 4]
+
+    # gemini-helium 支持 minimal
+    norm_he = normalize_gemini_request(overridden, "gemini-helium")
+    assert norm_he.generation_config_overrides is not None
+    assert norm_he.generation_config_overrides["thinking_config"] == [1, None, None, 4]
+
+    # gemini-4-neon 不支持 minimal
+    with pytest.raises(ValueError, match="minimal"):
+        normalize_gemini_request(overridden, "gemini-4-neon")
+
+
+@pytest.mark.asyncio
+async def test_per_model_thinking_pull_filters_unsupported_and_zero_extra_upstream_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """按上游 ListModels 元数据精准过滤思考档位拉取，且刷新模型额度/缓存接口零额外上游请求。"""
+    from aistudio_api.infrastructure.gateway.model_defaults import (
+        update_configured_model_catalog,
+    )
+
+    monkeypatch.setattr(settings, "api_keys", frozenset())
+    monkeypatch.setattr(settings, "web_password", None)
+
+    fake_models = [
+        {
+            "id": "gemini-4-neon",
+            "displayName": "Gemini 4 Neon",
+            "capabilityCodes": [1, 25, 52],
+            "defaultThinkingLevel": 3,
+            "defaultThinkingLevelName": "high",
+            "thinkingLevels": [1, 2, 3, 5],
+            "supportedThinkingLevels": ["low", "medium", "high", "xhigh"],
+            "thinkingLevelMetadataKnown": True,
+        },
+        {
+            "id": "gemini-3.6-flash",
+            "displayName": "Gemini 3.6 Flash",
+            "capabilityCodes": [1, 25, 52],
+            "defaultThinkingLevel": 2,
+            "defaultThinkingLevelName": "medium",
+            "thinkingLevels": [4, 1, 2, 3],
+            "supportedThinkingLevels": ["minimal", "low", "medium", "high"],
+            "thinkingLevelMetadataKnown": True,
+        },
+        {
+            "id": "gemini-4-carbon",
+            "displayName": "Gemini 4 Carbon",
+            "capabilityCodes": [1, 25, 52],
+            "defaultThinkingLevel": 2,
+            "defaultThinkingLevelName": "medium",
+            "thinkingLevels": [1, 2, 3],
+            "supportedThinkingLevels": ["low", "medium", "high"],
+            "thinkingLevelMetadataKnown": True,
+        },
+        {
+            "id": "gemma-4-31b-it",
+            "displayName": "Gemma 4 31B IT",
+            "capabilityCodes": [1, 25, 52],
+            "defaultThinkingLevel": 3,
+            "defaultThinkingLevelName": "high",
+            "thinkingLevels": [4, 3],
+            "supportedThinkingLevels": ["minimal", "high"],
+            "thinkingLevelMetadataKnown": True,
+        },
+        {
+            "id": "gemini-omni-1.2-flash",
+            "displayName": "Gemini Omni 1.2 Flash",
+            "capabilityCodes": [1, 20, 25],
+            "defaultThinkingLevel": None,
+            "defaultThinkingLevelName": None,
+            "thinkingLevels": [],
+            "supportedThinkingLevels": [],
+            "thinkingLevelMetadataKnown": True,
+        },
+    ]
+    monkeypatch.setattr(model_discovery, "_cached_models", fake_models)
+    monkeypatch.setattr(model_discovery, "_last_fetched_at", 1e12)
+    monkeypatch.setattr(model_discovery, "_is_fallback", False)
+
+    fetch_spy = AsyncMock(side_effect=AssertionError("不应触发任何额外上游 ListModels 请求"))
+    monkeypatch.setattr(model_discovery, "_fetch_via_http", fetch_spy)
+
+    try:
+        async with _build_client() as client:
+            # 1. 写入包含合法与非法档位的配置：minimal 应保留，不支持的 xhigh/minimal/low 应在拉取时自动过滤
+            put_res = await client.put(
+                "/pool/model-catalog",
+                json={
+                    "enabled_thinking_variants": {
+                        "gemini-4-neon": {"流式": ["minimal", "xhigh"]},
+                        "gemini-3.6-flash": {"流式": ["minimal", "xhigh"]},
+                        "gemini-4-carbon": {"流式": ["high", "xhigh"]},
+                        "gemma-4-31b-it": {"流式": ["minimal", "low", "high"]},
+                        "gemini-omni-1.2-flash": {"流式": ["low", "high"]},
+                    }
+                },
+            )
+            assert put_res.status_code == 200
+            saved = put_res.json()["model_catalog"]["enabled_thinking_variants"]
+            assert "minimal" in saved["gemini-3.6-flash"]["流式"]
+
+            v1_ids = [x["id"] for x in (await client.get("/v1/models")).json()["data"]]
+            # 支持的档位暴露
+            assert "gemini-4-neon-流式-xhigh" in v1_ids
+            assert "gemini-3.6-flash-流式-minimal" in v1_ids
+            assert "gemini-4-carbon-流式-high" in v1_ids
+            assert "gemma-4-31b-it-流式-minimal" in v1_ids
+            assert "gemma-4-31b-it-流式-high" in v1_ids
+            # 不支持的档位绝不暴露
+            assert "gemini-4-neon-流式-minimal" not in v1_ids
+            assert "gemini-3.6-flash-流式-xhigh" not in v1_ids
+            assert "gemini-4-carbon-流式-xhigh" not in v1_ids
+            assert "gemma-4-31b-it-流式-low" not in v1_ids
+            assert "gemini-omni-1.2-flash-流式-low" not in v1_ids
+
+            # 2. /pool/model-quotas 与 /pool/models/live?refresh=false 均返回精确思考档位且零上游请求
+            quotas = (await client.get("/pool/model-quotas?chat_only=false")).json()
+            q_by_id = {m["id"]: m for m in quotas["models"]}
+            assert q_by_id["gemini-4-neon"]["thinking_levels"] == ["low", "medium", "high", "xhigh"]
+            assert q_by_id["gemini-4-neon"]["default_thinking_level"] == "high"
+            assert q_by_id["gemini-3.6-flash"]["thinking_levels"] == ["minimal", "low", "medium", "high"]
+            assert q_by_id["gemini-4-carbon"]["thinking_levels"] == ["low", "medium", "high"]
+            assert q_by_id["gemma-4-31b-it"]["thinking_levels"] == ["minimal", "high"]
+            assert q_by_id["gemini-omni-1.2-flash"]["thinking_levels"] == []
+
+            live_cached = (await client.post("/pool/models/live?probe=false&refresh=false")).json()
+            assert live_cached["source"] == "cache"
+            l_by_id = {m["id"]: m for m in live_cached["models"]}
+            assert l_by_id["gemini-3.6-flash"]["thinking_levels"] == ["minimal", "low", "medium", "high"]
+            assert fetch_spy.call_count == 0
+
+            # 3. 运行期被动观察到上游 400 拒绝某档位后，/v1/models 自动剔除该档位（仍零探活请求）
+            model_discovery.record_unsupported_thinking_level("gemini-4-neon", "xhigh")
+            v1_after_reject = [x["id"] for x in (await client.get("/v1/models")).json()["data"]]
+            assert "gemini-4-neon-流式-xhigh" not in v1_after_reject
+            assert fetch_spy.call_count == 0
+    finally:
+        model_discovery.clear_rejected_thinking_levels()
+        update_configured_model_catalog(
+            {
+                "disabled_categories": [],
+                "disabled_models": [],
+                "disabled_variants": {},
+                "enabled_thinking_variants": {},
+                "image_defaults": {},
+                "enabled_image_variants": {},
+            }
+        )
+
+
+@pytest.mark.asyncio
+async def test_minimal_rejected_by_upstream_passively_learns_and_adjusts_to_low(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """非 Gemini 4 模型若上游 400 拒绝 MINIMAL，被动记录不支持并自动调整到 LOW 重试成功。"""
+    mock_client = _mock_ready_client(monkeypatch)
+    seen_levels: list[object] = []
+
+    async def fake_prepare(*, model, contents, generation_config_overrides=None, **kwargs):
+        seen_levels.append((generation_config_overrides or {}).get("thinking_config"))
+        return PreparedRequest(
+            url="https://example.test/rpc",
+            headers={},
+            body="[]",
+            ctx=SessionContext(cookies={"SID": "synthetic_sid"}),
+        )
+
+    calls = 0
+
+    async def fake_generate(*, model, prepared):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RequestError(
+                400,
+                "HTTP 400: Thinking level MINIMAL is not supported for this model.",
+            )
+        return ModelOutput(candidates=[Candidate(text="recovered")])
+
+    mock_client.prepare_request = fake_prepare
+    mock_client.generate_content = fake_generate
+
+    flags = resolve_flags(model_id="gemini-3.8-flash-流式-minimal")
+    req = openai_request_to_gemini(
+        {
+            "model": "gemini-3.8-flash-流式-minimal",
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+        "gemini-3.8-flash",
+    )
+    resp = await gemini.generate_complete("gemini-3.8-flash", req, mock_client, flags)
+    assert resp.candidates[0].content.parts[0].text == "recovered"
+    assert seen_levels == [[1, None, None, 4], [1, None, None, 1]]
+    assert "minimal" in model_discovery.get_rejected_thinking_levels("gemini-3.8-flash")
+
+
+def test_image_models_and_position_aware_six_thinking_levels() -> None:
+    """绘图模型支持上游声明的思考档位变体，且 ListModels 中 6 的位置语义（前导 off vs 末尾 xhigh）精准区分。"""
+    from aistudio_api.infrastructure.gateway.model_discovery import (
+        decode_list_models_thinking_levels,
+    )
+
+    assert decode_list_models_thinking_levels([6, 4, 1, 2, 3]) == [
+        "minimal",
+        "low",
+        "medium",
+        "high",
+    ]
+    assert decode_list_models_thinking_levels([1, 2, 3, 6]) == [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+    ]
+
+    models = [
+        {
+            "id": "gemini-nano-banana-3",
+            "displayName": "Nano Banana 3",
+            "supportedThinkingLevels": ["minimal", "medium", "high"],
+            "defaultThinkingLevelName": "medium",
+            "thinkingLevelMetadataKnown": True,
+        },
+        {
+            "id": "gemini-3.1-flash-image",
+            "displayName": "Nano Banana 2",
+            "supportedThinkingLevels": ["minimal", "high"],
+            "defaultThinkingLevelName": "minimal",
+            "thinkingLevelMetadataKnown": True,
+        },
+        {
+            "id": "gemini-3-pro-image",
+            "displayName": "Nano Banana Pro",
+            "supportedThinkingLevels": [],
+            "thinkingLevelMetadataKnown": True,
+        },
+    ]
+    variants = build_model_variants(
+        models,
+        prefix_models=False,
+        chat_only=False,
+        catalog_policy={
+            "enabled_image_variants": {"gemini-nano-banana-3": {"流式": ["16:9-2K"]}},
+            "enabled_thinking_variants": {
+                "gemini-nano-banana-3": {"流式": ["minimal", "low", "medium", "high", "xhigh"]},
+                "gemini-3.1-flash-image": {"流式": ["minimal", "medium", "high"]},
+                "gemini-3-pro-image": {"流式": ["minimal", "high"]},
+            },
+        },
+    )
+    ids = [str(v["id"]) for v in variants]
+    assert "gemini-nano-banana-3-流式-16:9-2k" in ids
+    assert "gemini-nano-banana-3-流式-minimal" in ids
+    assert "gemini-nano-banana-3-流式-medium" in ids
+    assert "gemini-nano-banana-3-流式-high" in ids
+    assert "gemini-nano-banana-3-流式-low" not in ids
+    assert "gemini-nano-banana-3-流式-xhigh" not in ids
+    assert "gemini-3.1-flash-image-流式-minimal" in ids
+    assert "gemini-3.1-flash-image-流式-high" in ids
+    assert "gemini-3.1-flash-image-流式-medium" not in ids
+    assert "gemini-3-pro-image-流式-minimal" not in ids
+    assert "gemini-3-pro-image-流式-high" not in ids
+
+    flags_combo = resolve_flags(model_id="gemini-nano-banana-3-流式-16:9-2k-high")
+    assert flags_combo.model_hint == "gemini-nano-banana-3"
+    assert flags_combo.forced_thinking_level == "HIGH"
+    assert flags_combo.image_aspect_ratio == "16:9"
+    assert flags_combo.image_size == "2K"
+    req_img = openai_request_to_gemini(
+        {
+            "model": "gemini-nano-banana-3-流式-16:9-2k-high",
+            "messages": [{"role": "user", "content": "draw a cat"}],
+        },
+        "gemini-nano-banana-3",
+    )
+    overridden_img = apply_flags_to_request(req_img, flags_combo, model_id="gemini-nano-banana-3")
+    norm_img = normalize_gemini_request(overridden_img, "gemini-nano-banana-3")
+    assert norm_img.generation_config_overrides is not None
+    assert norm_img.generation_config_overrides["thinking_config"] == [1, None, None, 3]
+
+
+def test_gemini_4_carbon_defaults_to_high_thinking_and_respects_client_override() -> None:
+    """gemini-4-carbon（4c）不传思考档位时默认启用 HIGH，客户端显式指定 low/medium 时按客户端生效。"""
+    req_auto = openai_request_to_gemini(
+        {
+            "model": "gemini-4-carbon-流式",
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+        "gemini-4-carbon",
+    )
+    norm_auto = normalize_gemini_request(req_auto, "gemini-4-carbon")
+    assert norm_auto.generation_config_overrides is not None
+    assert norm_auto.generation_config_overrides["thinking_config"] == [1, None, None, 3]
+
+    req_low = openai_request_to_gemini(
+        {
+            "model": "gemini-4-carbon-流式",
+            "reasoning_effort": "low",
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+        "gemini-4-carbon",
+    )
+    norm_low = normalize_gemini_request(req_low, "gemini-4-carbon")
+    assert norm_low.generation_config_overrides is not None
+    assert norm_low.generation_config_overrides["thinking_config"] == [1, None, None, 1]
+
+    levels, def_lvl, _ = model_discovery.get_supported_thinking_levels(
+        "gemini-4-carbon",
+        model_info={
+            "id": "gemini-4-carbon",
+            "defaultThinkingLevel": 2,
+            "defaultThinkingLevelName": "medium",
+            "supportedThinkingLevels": ["low", "medium", "high"],
+            "thinkingLevelMetadataKnown": True,
+        },
+    )
+    assert levels == ["low", "medium", "high"]
+    assert def_lvl == "high"
+
+
+
