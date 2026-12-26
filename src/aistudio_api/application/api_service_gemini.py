@@ -1826,7 +1826,7 @@ async def _do_generate_content(
             output = await client.generate_content(
                 model=normalized.model, prepared=prepared
             )
-            activity_log.mark_first_token(detail="上游返回完整响应")
+            activity_log.mark_first_token(detail="上游返回完整响应", kind="complete")
             auth_manager.current_prepared = None
 
             final_fr = to_gemini_finish_reason(
@@ -2792,6 +2792,11 @@ def _build_gemini_streaming_response(
                                                 "思考首包"
                                                 if event_type == "thinking"
                                                 else "正文首包"
+                                            ),
+                                            kind=(
+                                                "thinking"
+                                                if event_type == "thinking"
+                                                else "body"
                                             ),
                                         )
                                         logger.info(

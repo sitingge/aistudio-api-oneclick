@@ -400,6 +400,16 @@ function displayDurationMs(entry: ActivityEntry): number | null {
   return entry.duration_ms ?? entry.elapsed_ms ?? null
 }
 
+function speedTooltipOf(entry: ActivityEntry): string {
+  if (entry.tokens_per_sec_basis === 'upstream_with_thinking') {
+    return '综合生成速率（含思考）：按「发往上游 → 请求结束」计算'
+  }
+  if (entry.tokens_per_sec_basis === 'upstream') {
+    return '综合生成速率：按「发往上游 → 请求结束」计算'
+  }
+  return '流式出字速率：按「首包到达 → 请求结束」计算'
+}
+
 function toggleActivityOpen(id: string) {
   activityOpen.value = activityOpen.value === id ? null : id
 }
@@ -1207,7 +1217,7 @@ usePolling(() => {
                     <div :class="item.status === 'active' ? 'text-sky-600 font-semibold' : 'text-slate-700 font-medium'">
                       {{ fmtMs(displayDurationMs(item)) }}
                     </div>
-                    <div v-if="item.tokens_per_sec" class="text-[10px] text-emerald-600">
+                    <div v-if="item.tokens_per_sec" class="text-[10px] text-emerald-600" :title="speedTooltipOf(item)">
                       {{ item.tokens_per_sec }} tok/s
                     </div>
                   </td>

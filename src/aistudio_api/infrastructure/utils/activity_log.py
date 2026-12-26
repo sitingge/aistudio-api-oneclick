@@ -592,6 +592,7 @@ def begin(
         "upstream_started_time": None,
         "first_token_at": None,
         "first_token_time": None,
+        "first_token_kind": None,
         "finished_at": None,
         "finished_time": None,
         "finished_full_time": None,
@@ -605,6 +606,7 @@ def begin(
         "duration_ms": None,
         "elapsed_ms": 0.0,
         "tokens_per_sec": None,
+        "tokens_per_sec_basis": None,
         "error": None,
         "events": [],
     }
@@ -756,10 +758,25 @@ def mark_upstream_start(
         )
 
 
+def _infer_first_token_kind(kind: str | None, detail: str | None, *, is_stream: bool) -> str:
+    norm = (kind or "").strip().lower()
+    if norm in ("thinking", "body", "complete"):
+        return norm
+    text = (detail or "").strip()
+    if "思考" in text:
+        return "thinking"
+    if "完整响应" in text or not is_stream:
+        return "complete"
+    if "正文" in text or "首包" in text:
+        return "body"
+    return "body" if is_stream else "complete"
+
+
 def mark_first_token(
     entry_id: str | None = None,
     *,
     detail: str | None = None,
+    kind: str | None = None,
 ) -> None:
     """记录首次收到上游响应（流式首包或非流式返回）的时刻（幂等，只记首次）。"""
     eid = entry_id or _current_entry_id.get()
@@ -772,6 +789,9 @@ def mark_first_token(
             return
         entry["first_token_at"] = now
         entry["first_token_time"] = _fmt_hms_ms(now)
+        entry["first_token_kind"] = _infer_first_token_kind(
+            kind, detail, is_stream=bool(entry.get("stream"))
+        )
         base_ts = float(entry.get("received_at") or entry.get("ts") or now)
         ttft_ms = round(max(0.0, (now - base_ts) * 1000.0), 1)
         entry["ttft_ms"] = ttft_ms
@@ -885,17 +905,60 @@ def finish(
             or (entry["prompt_tokens"] or 0) + (entry["completion_tokens"] or 0)
         )
 
-        # 生成速度：优先按「首包到结束」计算流式出字速率，否则按总耗时估算
+        # 生成速度：确保分子（总下行 Token，含思考 + 正文）与分母时间窗口口径一致：
+        # 1) 断连缓存回放命中无真实上游生成，不统计虚假速率；
+        # 2) 非流式 / 假流式 / 完整响应，或「存在静默思考 Token 但首包不是思考首包」时，
+        #    思考阶段实际发生在首包到达之前（upstream_wait_ms 内），分母必须用「发往上游 → 请求结束」
+        #    （不含本地签名/准备耗时，但覆盖全部思考与出字），避免把 200 秒思考塞进 0.3 秒正文尾段算成几万 tok/s；
+        # 3) 真流式若遇代理/上游整包缓冲在最后极短瞬间冲刷（等待耗时远大于出字尾段且瞬时值 > 600 tok/s），
+        #    同样回退到上游总生成耗时计算综合速率。
         out_tokens = int(entry["completion_tokens"] or 0)
-        if out_tokens > 0:
-            gen_ms = entry.get("generation_ms")
-            denom_ms = (
-                float(gen_ms)
-                if (gen_ms is not None and float(gen_ms) >= 50.0)
+        reasoning_tok = int(entry.get("reasoning_tokens") or 0)
+        if out_tokens > 0 and not entry.get("cache_replay_hit"):
+            up_start_ts = entry.get("upstream_started_at")
+            upstream_total_ms = (
+                round(max(0.0, (now - float(up_start_ts)) * 1000.0), 1)
+                if up_start_ts is not None
                 else duration_ms
             )
+            if upstream_total_ms <= 0.0:
+                upstream_total_ms = duration_ms
+            gen_ms_raw = entry.get("generation_ms")
+            gen_ms = float(gen_ms_raw) if gen_ms_raw is not None else 0.0
+            wait_ms_raw = entry.get("upstream_wait_ms")
+            wait_ms = (
+                float(wait_ms_raw)
+                if wait_ms_raw is not None
+                else max(0.0, upstream_total_ms - gen_ms)
+            )
+            first_kind = str(entry.get("first_token_kind") or "").lower()
+            is_complete_like = (
+                not bool(entry.get("stream"))
+                or first_kind == "complete"
+                or str(entry.get("mode") or "") in ("同步", "假流式", "抗截断", "sync")
+            )
+            has_silent_thinking = reasoning_tok > 0 and first_kind != "thinking"
+            is_buffered_burst = (
+                gen_ms >= 50.0
+                and upstream_total_ms > gen_ms
+                and wait_ms >= gen_ms * 4.0
+                and (out_tokens / (gen_ms / 1000.0)) > 600.0
+            )
+            use_upstream_total = (
+                is_complete_like
+                or has_silent_thinking
+                or is_buffered_burst
+                or gen_ms < 50.0
+            )
+            if use_upstream_total:
+                denom_ms = upstream_total_ms
+                basis = "upstream_with_thinking" if reasoning_tok > 0 else "upstream"
+            else:
+                denom_ms = gen_ms
+                basis = "generation"
             if denom_ms >= 50.0:
                 entry["tokens_per_sec"] = round(out_tokens / (denom_ms / 1000.0), 1)
+                entry["tokens_per_sec_basis"] = basis
 
         if error:
             entry["error"] = (_safe_utf8_str(error) or "")[:500]
