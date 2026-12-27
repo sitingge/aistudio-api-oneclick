@@ -955,19 +955,6 @@ def resolve_model_defaults(
     if override is not None:
         resolved = resolved.overridden(override)
 
-    # gemini-4-carbon（4c）未显式指定思考档位时默认启用 HIGH（客户端显式传参或用户规则覆盖仍优先）
-    if (
-        normalized in ("gemini-4-carbon", "gemini-4-carbon-google")
-        and "thinking_config" not in resolved.generation_config_defaults
-    ):
-        from dataclasses import replace
-
-        merged_gen = dict(resolved.generation_config_defaults)
-        merged_gen["thinking_config"] = AistudioThinkingConfig(
-            level=ThinkingLevel.HIGH, mode=1
-        ).to_wire()
-        resolved = replace(resolved, generation_config_defaults=merged_gen)
-
     if resolved.is_image_model:
         allowed = {"google_search", "image_search", "google_search_and_image_search"}
         filtered = tuple(t for t in resolved.default_tools if t in allowed)

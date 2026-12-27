@@ -167,6 +167,269 @@ EMPTY_FALLBACK_TEXT = (
 
 _EMPTY_RECOVERY_ROUNDS = 2
 _SSE_KEEPALIVE_INTERVAL_SECONDS = 1.0
+_NONSTREAM_KEEPALIVE_INTERVAL_SECONDS = 10.0
+
+
+async def _execute_openai_nonstream_response(
+    *,
+    request: Request,
+    model_id: str,
+    requested_model: str,
+    message_count: int,
+    producer: Callable[[], Awaitable[Any]],
+    build_body: Callable[[Any], Awaitable[dict[str, Any]]],
+    replay_cfg: dict[str, Any],
+    replay_channel: str,
+    gemini_req: GeminiGenerateContentRequest,
+    replay_extra: dict[str, Any],
+    on_miss: Callable[[], None],
+    error_source: str = "openai_keepalive",
+) -> Response:
+    """执行 OpenAI 非流式生成；超过 10s 未完成时激活 HTTP 换行保活流，避免客户端/反代提前超时。"""
+    from aistudio_api.application.api_service_gemini import (
+        _RequestStreamingResponse,
+        _close_generation_task,
+    )
+    from aistudio_api.application.cache_replay import (
+        build_replay_key,
+        complete_replay_hub,
+        is_client_disconnected,
+        record_replay_hit_activity,
+    )
+    from aistudio_api.infrastructure.utils.attempt_context import (
+        sync_attempt_account_from_task,
+    )
+    from aistudio_api.infrastructure.utils.error_log import record_error
+
+    keepalive_interval = max(0.01, float(_NONSTREAM_KEEPALIVE_INTERVAL_SECONDS))
+
+    if replay_cfg["enabled"]:
+        try:
+            replay_key = build_replay_key(
+                channel=replay_channel,
+                model_id=model_id,
+                gemini_req=gemini_req,
+                extra=replay_extra,
+                request=request,
+            )
+            replay_entry, replay_hit = complete_replay_hub.attach_or_start(
+                key=replay_key,
+                model_id=model_id,
+                producer=producer,
+                ttl_seconds=int(replay_cfg["ttl_seconds"]),
+                max_entries=int(replay_cfg["max_entries"]),
+                on_miss=on_miss,
+            )
+        except HTTPException as exc:
+            resp_err = _error_from_exc(exc, request)
+            if exc.headers:
+                for hk, hv in exc.headers.items():
+                    resp_err.headers[hk] = hv
+            return resp_err
+        except Exception as exc:
+            return _error_from_exc(exc, request)
+
+        replay_header_val = "hit" if replay_hit else "miss"
+        replay_headers = {"X-Cache-Replay": replay_header_val}
+        wait_task = asyncio.create_task(
+            complete_replay_hub.await_for_client(
+                replay_entry, request=request, auto_mark_delivered=False
+            )
+        )
+        try:
+            resp = await asyncio.wait_for(
+                asyncio.shield(wait_task), timeout=keepalive_interval
+            )
+            if await is_client_disconnected(request):
+                raise asyncio.CancelledError("client disconnected before replay return")
+            body = await build_body(resp)
+            if await is_client_disconnected(request):
+                raise asyncio.CancelledError("client disconnected before replay return")
+            complete_replay_hub.mark_delivered(replay_entry)
+            if replay_hit:
+                record_replay_hit_activity(
+                    model=model_id,
+                    mode="非流式",
+                    stream=False,
+                    protocol="openai",
+                    message_count=message_count,
+                    usage_meta=replay_entry.usage_meta,
+                )
+            return JSONResponse(content=body, headers=replay_headers)
+        except asyncio.CancelledError:
+            await _close_generation_task(wait_task)  # type: ignore[arg-type]
+            with CancelScope(shield=True):
+                disconnected = await is_client_disconnected(request)
+            if disconnected:
+                return Response(status_code=499)
+            raise
+        except TimeoutError:
+            logger.info(
+                "Cache Replay OpenAI 非流式等待超过 %.0fs，激活 HTTP 换行保活流: path=%s, model=%s",
+                keepalive_interval,
+                request.url.path,
+                requested_model,
+            )
+
+            async def _replay_keepalive_stream() -> AsyncGenerator[bytes, None]:
+                try:
+                    yield b"\n"
+                    while not wait_task.done():
+                        try:
+                            await asyncio.wait_for(
+                                asyncio.shield(wait_task), timeout=keepalive_interval
+                            )
+                            break
+                        except TimeoutError:
+                            if await is_client_disconnected(request):
+                                return
+                            yield b"\n"
+                    resp = await wait_task
+                    if await is_client_disconnected(request):
+                        return
+                    body = await build_body(resp)
+                    if await is_client_disconnected(request):
+                        return
+                    yield json.dumps(body, ensure_ascii=False).encode("utf-8")
+                    complete_replay_hub.mark_delivered(replay_entry)
+                    if replay_hit:
+                        record_replay_hit_activity(
+                            model=model_id,
+                            mode="非流式",
+                            stream=False,
+                            protocol="openai",
+                            message_count=message_count,
+                            usage_meta=replay_entry.usage_meta,
+                        )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    sync_attempt_account_from_task(replay_entry.bg_task)
+                    status, err_body = openai_error_payload(exc)
+                    err_obj = (
+                        err_body.get("error") if isinstance(err_body, dict) else {}
+                    )
+                    err_dict = err_obj if isinstance(err_obj, dict) else {}
+                    err_rec = record_error(
+                        path=request.url.path,
+                        method=request.method,
+                        status=status,
+                        message=str(err_dict.get("message") or exc),
+                        code=str(err_dict.get("type") or "api_error"),
+                        model=requested_model,
+                        detail=getattr(exc, "detail", None),
+                        exc=exc,
+                        upstream_body=str(exc),
+                        source=f"{error_source}_replay",
+                    )
+                    if isinstance(err_body, dict) and isinstance(
+                        err_body.get("error"), dict
+                    ):
+                        err_body["error"]["error_id"] = err_rec["id"]
+                    yield json.dumps(err_body, ensure_ascii=False).encode("utf-8")
+                finally:
+                    await _close_generation_task(wait_task)  # type: ignore[arg-type]
+
+            keepalive_resp = _RequestStreamingResponse(
+                _replay_keepalive_stream(),
+                media_type="application/json",
+                generation_task=wait_task,  # type: ignore[arg-type]
+            )
+            keepalive_resp.headers["X-Cache-Replay"] = replay_header_val
+            return keepalive_resp
+        except HTTPException as exc:
+            sync_attempt_account_from_task(replay_entry.bg_task)
+            resp_err = _error_from_exc(exc, request)
+            if exc.headers:
+                for hk, hv in exc.headers.items():
+                    resp_err.headers[hk] = hv
+            return resp_err
+        except Exception as exc:
+            sync_attempt_account_from_task(replay_entry.bg_task)
+            return _error_from_exc(exc, request)
+
+    async def _produce_body() -> dict[str, Any]:
+        resp = await producer()
+        return await build_body(resp)
+
+    work_task: asyncio.Task[dict[str, Any]] = asyncio.create_task(_produce_body())
+    try:
+        body = await asyncio.wait_for(
+            asyncio.shield(work_task), timeout=keepalive_interval
+        )
+        return JSONResponse(content=body)
+    except asyncio.CancelledError:
+        await _close_generation_task(work_task)  # type: ignore[arg-type]
+        with CancelScope(shield=True):
+            disconnected = await is_client_disconnected(request)
+        if disconnected:
+            return Response(status_code=499)
+        raise
+    except TimeoutError:
+        logger.info(
+            "OpenAI 非流式请求耗时超过 %.0fs，激活 HTTP 换行保活流: path=%s, model=%s",
+            keepalive_interval,
+            request.url.path,
+            requested_model,
+        )
+
+        async def _nonstream_keepalive_stream() -> AsyncGenerator[bytes, None]:
+            try:
+                yield b"\n"
+                while not work_task.done():
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.shield(work_task), timeout=keepalive_interval
+                        )
+                        break
+                    except TimeoutError:
+                        if await is_client_disconnected(request):
+                            return
+                        yield b"\n"
+                body = await work_task
+                yield json.dumps(body, ensure_ascii=False).encode("utf-8")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                sync_attempt_account_from_task(work_task)
+                status, err_body = openai_error_payload(exc)
+                err_obj = err_body.get("error") if isinstance(err_body, dict) else {}
+                err_dict = err_obj if isinstance(err_obj, dict) else {}
+                err_rec = record_error(
+                    path=request.url.path,
+                    method=request.method,
+                    status=status,
+                    message=str(err_dict.get("message") or exc),
+                    code=str(err_dict.get("type") or "api_error"),
+                    model=requested_model,
+                    detail=getattr(exc, "detail", None),
+                    exc=exc,
+                    upstream_body=str(exc),
+                    source=error_source,
+                )
+                if isinstance(err_body, dict) and isinstance(
+                    err_body.get("error"), dict
+                ):
+                    err_body["error"]["error_id"] = err_rec["id"]
+                yield json.dumps(err_body, ensure_ascii=False).encode("utf-8")
+            finally:
+                await _close_generation_task(work_task)  # type: ignore[arg-type]
+
+        return _RequestStreamingResponse(
+            _nonstream_keepalive_stream(),
+            media_type="application/json",
+            generation_task=work_task,  # type: ignore[arg-type]
+        )
+    except HTTPException as exc:
+        sync_attempt_account_from_task(work_task)
+        resp_err = _error_from_exc(exc, request)
+        if exc.headers:
+            for hk, hv in exc.headers.items():
+                resp_err.headers[hk] = hv
+        return resp_err
+    except Exception as exc:
+        sync_attempt_account_from_task(work_task)
+        return _error_from_exc(exc, request)
 
 
 def _format_stream_failure_notice(
@@ -1008,9 +1271,7 @@ async def chat_completions(
 
     from aistudio_api.application.cache_replay import (
         build_replay_key,
-        complete_replay_hub,
         flags_replay_extra,
-        record_replay_hit_activity,
         stream_replay_hub,
     )
 
@@ -1072,107 +1333,73 @@ async def chat_completions(
             extra_headers=replay_headers,
         )
 
-    complete_replay_headers: dict[str, str] | None = None
-    try:
-        if replay_cfg["enabled"]:
-            replay_key = build_replay_key(
-                channel="openai_complete",
-                model_id=model_id,
-                gemini_req=gemini_req,
-                extra=flags_replay_extra(flags),
-                request=request,
-            )
-            replay_entry, replay_hit = complete_replay_hub.attach_or_start(
-                key=replay_key,
-                model_id=model_id,
-                producer=lambda: generate_complete(model_id, gemini_req, client, flags),
-                ttl_seconds=int(replay_cfg["ttl_seconds"]),
-                max_entries=int(replay_cfg["max_entries"]),
-                on_miss=_consume_key_on_miss,
-            )
-            resp = await complete_replay_hub.await_for_client(
-                replay_entry, request=request
-            )
-            if replay_hit:
-                record_replay_hit_activity(
-                    model=model_id,
-                    mode="非流式",
-                    stream=False,
-                    protocol="openai",
-                    message_count=len(gemini_req.contents),
-                    usage_meta=replay_entry.usage_meta,
-                )
-            complete_replay_headers = {
-                "X-Cache-Replay": "hit" if replay_hit else "miss"
-            }
-        else:
-            resp = await generate_complete(model_id, gemini_req, client, flags)
+    async def _build_chat_body(resp: Any) -> dict[str, Any]:
         content = gemini_response_to_openai(resp, requested_model=requested_model)
-    except asyncio.CancelledError:
-        from aistudio_api.application.cache_replay import is_client_disconnected
+        choice = content["choices"][0]
+        message = choice["message"]
+        text = message.get("content")
+        tool_calls = message.get("tool_calls")
+        reasoning_text = message.get("reasoning_content")
+        if (
+            not (isinstance(text, (str, list)) and bool(text))
+            and not tool_calls
+            and not (isinstance(reasoning_text, str) and bool(reasoning_text))
+        ):
+            recovered = await _recover_empty()
+            if recovered:
+                has_rec_tools = bool(recovered.get("tool_calls"))
+                content = {
+                    **content,
+                    "choices": [
+                        {
+                            **choice,
+                            "message": {
+                                "role": "assistant",
+                                "content": recovered["text"]
+                                if recovered["text"]
+                                else None,
+                                **(
+                                    {"tool_calls": recovered["tool_calls"]}
+                                    if has_rec_tools
+                                    else {}
+                                ),
+                            },
+                            "finish_reason": "tool_calls" if has_rec_tools else "stop",
+                        }
+                    ],
+                    "usage": recovered.get("usage") or content.get("usage"),
+                }
+            else:
+                logger.warning("上游非流式空响应，返回兜底提示: model=%s", requested_model)
+                content = {
+                    **content,
+                    "choices": [
+                        {
+                            **choice,
+                            "message": {
+                                "role": "assistant",
+                                "content": EMPTY_FALLBACK_TEXT,
+                            },
+                            "finish_reason": "stop",
+                        }
+                    ],
+                }
+        return content
 
-        if await is_client_disconnected(request):
-            return Response(status_code=499)
-        raise
-    except HTTPException as exc:
-        resp_err = _error_from_exc(exc, request)
-        if exc.headers:
-            for hk, hv in exc.headers.items():
-                resp_err.headers[hk] = hv
-        return resp_err
-    except Exception as exc:
-        return _error_from_exc(exc, request)
-
-    choice = content["choices"][0]
-    message = choice["message"]
-    text = message.get("content")
-    tool_calls = message.get("tool_calls")
-    reasoning_text = message.get("reasoning_content")
-    if (
-        not (isinstance(text, (str, list)) and bool(text))
-        and not tool_calls
-        and not (isinstance(reasoning_text, str) and bool(reasoning_text))
-    ):
-        recovered = await _recover_empty()
-        if recovered:
-            has_rec_tools = bool(recovered.get("tool_calls"))
-            content = {
-                **content,
-                "choices": [
-                    {
-                        **choice,
-                        "message": {
-                            "role": "assistant",
-                            "content": recovered["text"]
-                            if recovered["text"]
-                            else None,
-                            **(
-                                {"tool_calls": recovered["tool_calls"]}
-                                if has_rec_tools
-                                else {}
-                            ),
-                        },
-                        "finish_reason": "tool_calls" if has_rec_tools else "stop",
-                    }
-                ],
-                "usage": recovered.get("usage") or content.get("usage"),
-            }
-        else:
-            logger.warning("上游非流式空响应，返回兜底提示: model=%s", requested_model)
-            content = {
-                **content,
-                "choices": [
-                    {
-                        **choice,
-                        "message": {
-                            "role": "assistant",
-                            "content": EMPTY_FALLBACK_TEXT,
-                        },
-                        "finish_reason": "stop",
-                    }
-                ],
-            }
-    return JSONResponse(content=content, headers=complete_replay_headers)
+    return await _execute_openai_nonstream_response(
+        request=request,
+        model_id=model_id,
+        requested_model=requested_model,
+        message_count=len(gemini_req.contents),
+        producer=lambda: generate_complete(model_id, gemini_req, client, flags),
+        build_body=_build_chat_body,
+        replay_cfg=replay_cfg,
+        replay_channel="openai_complete",
+        gemini_req=gemini_req,
+        replay_extra=flags_replay_extra(flags),
+        on_miss=_consume_key_on_miss,
+        error_source="openai_chat_keepalive",
+    )
 
 
 def _responses_sse(event_type: str, payload: dict[str, Any]) -> str:
@@ -2091,9 +2318,7 @@ async def openai_responses(
 
     from aistudio_api.application.cache_replay import (
         build_replay_key,
-        complete_replay_hub,
         flags_replay_extra,
-        record_replay_hit_activity,
         stream_replay_hub,
     )
 
@@ -2154,61 +2379,27 @@ async def openai_responses(
             extra_headers=replay_headers,
         )
 
-    complete_replay_headers: dict[str, str] | None = None
-    try:
-        if replay_cfg["enabled"]:
-            replay_key = build_replay_key(
-                channel="openai_responses_complete",
-                model_id=model_id,
-                gemini_req=gemini_req,
-                extra={**flags_replay_extra(flags), "instructions": instructions},
-                request=request,
-            )
-            replay_entry, replay_hit = complete_replay_hub.attach_or_start(
-                key=replay_key,
-                model_id=model_id,
-                producer=lambda: generate_complete(model_id, gemini_req, client, flags),
-                ttl_seconds=int(replay_cfg["ttl_seconds"]),
-                max_entries=int(replay_cfg["max_entries"]),
-                on_miss=_consume_key_on_miss,
-            )
-            resp = await complete_replay_hub.await_for_client(
-                replay_entry, request=request
-            )
-            if replay_hit:
-                record_replay_hit_activity(
-                    model=model_id,
-                    mode="非流式",
-                    stream=False,
-                    protocol="openai",
-                    message_count=len(gemini_req.contents),
-                    usage_meta=replay_entry.usage_meta,
-                )
-            complete_replay_headers = {
-                "X-Cache-Replay": "hit" if replay_hit else "miss"
-            }
-        else:
-            resp = await generate_complete(model_id, gemini_req, client, flags)
-        body = gemini_response_to_openai_responses(
+    async def _build_responses_body(resp: Any) -> dict[str, Any]:
+        return gemini_response_to_openai_responses(
             resp,
             requested_model=requested_model,
             instructions=instructions,
         )
-    except asyncio.CancelledError:
-        from aistudio_api.application.cache_replay import is_client_disconnected
 
-        if await is_client_disconnected(request):
-            return Response(status_code=499)
-        raise
-    except HTTPException as exc:
-        resp_err = _error_from_exc(exc, request)
-        if exc.headers:
-            for hk, hv in exc.headers.items():
-                resp_err.headers[hk] = hv
-        return resp_err
-    except Exception as exc:
-        return _error_from_exc(exc, request)
-    return JSONResponse(content=body, headers=complete_replay_headers)
+    return await _execute_openai_nonstream_response(
+        request=request,
+        model_id=model_id,
+        requested_model=requested_model,
+        message_count=len(gemini_req.contents),
+        producer=lambda: generate_complete(model_id, gemini_req, client, flags),
+        build_body=_build_responses_body,
+        replay_cfg=replay_cfg,
+        replay_channel="openai_responses_complete",
+        gemini_req=gemini_req,
+        replay_extra={**flags_replay_extra(flags), "instructions": instructions},
+        on_miss=_consume_key_on_miss,
+        error_source="openai_responses_keepalive",
+    )
 
 
 @router.post("/v1/completions")
@@ -2284,9 +2475,7 @@ async def legacy_completions(
         )
         from aistudio_api.application.cache_replay import (
             build_replay_key,
-            complete_replay_hub,
             flags_replay_extra,
-            record_replay_hit_activity,
             stream_replay_hub,
         )
         from aistudio_api.application.enhancements import apply_flags_to_request
@@ -2346,41 +2535,49 @@ async def legacy_completions(
                     record_error_log=False,
                 )
         else:
-            if replay_cfg["enabled"]:
-                replay_key = build_replay_key(
-                    channel="openai_completions_complete",
-                    model_id=model_id,
-                    gemini_req=gemini_req,
-                    extra=flags_replay_extra(flags),
-                    request=request,
+            async def _build_legacy_body(resp: Any) -> dict[str, Any]:
+                chat = gemini_response_to_openai(
+                    resp, requested_model=requested_model
                 )
-                replay_entry, replay_hit = complete_replay_hub.attach_or_start(
-                    key=replay_key,
-                    model_id=model_id,
-                    producer=lambda: generate_complete(
-                        model_id, gemini_req, client, flags
-                    ),
-                    ttl_seconds=int(replay_cfg["ttl_seconds"]),
-                    max_entries=int(replay_cfg["max_entries"]),
-                    on_miss=_consume_key_on_miss,
+                choice = chat["choices"][0]
+                message = choice["message"]
+                text = (
+                    message.get("content")
+                    if isinstance(message.get("content"), str)
+                    else ""
                 )
-                resp = await complete_replay_hub.await_for_client(
-                    replay_entry, request=request
-                )
-                if replay_hit:
-                    record_replay_hit_activity(
-                        model=model_id,
-                        mode="非流式",
-                        stream=False,
-                        protocol="openai",
-                        message_count=len(gemini_req.contents),
-                        usage_meta=replay_entry.usage_meta,
-                    )
-                legacy_replay_headers = {
-                    "X-Cache-Replay": "hit" if replay_hit else "miss"
+                return {
+                    "id": chat["id"].replace("chatcmpl", "cmpl"),
+                    "object": "text_completion",
+                    "created": chat["created"],
+                    "model": requested_model,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "text": text or "",
+                            "finish_reason": choice["finish_reason"],
+                            "logprobs": None,
+                        }
+                    ],
+                    "usage": chat.get("usage"),
                 }
-            else:
-                resp = await generate_complete(model_id, gemini_req, client, flags)
+
+            return await _execute_openai_nonstream_response(
+                request=request,
+                model_id=model_id,
+                requested_model=requested_model,
+                message_count=len(gemini_req.contents),
+                producer=lambda: generate_complete(
+                    model_id, gemini_req, client, flags
+                ),
+                build_body=_build_legacy_body,
+                replay_cfg=replay_cfg,
+                replay_channel="openai_completions_complete",
+                gemini_req=gemini_req,
+                replay_extra=flags_replay_extra(flags),
+                on_miss=_consume_key_on_miss,
+                error_source="openai_completions_keepalive",
+            )
     except asyncio.CancelledError:
         from aistudio_api.application.cache_replay import is_client_disconnected
 
@@ -2553,28 +2750,7 @@ async def legacy_completions(
             headers=legacy_stream_headers,
         )
 
-    chat = gemini_response_to_openai(resp, requested_model=requested_model)
-    choice = chat["choices"][0]
-    message = choice["message"]
-    text = message.get("content") if isinstance(message.get("content"), str) else ""
-    return JSONResponse(
-        content={
-            "id": chat["id"].replace("chatcmpl", "cmpl"),
-            "object": "text_completion",
-            "created": chat["created"],
-            "model": requested_model,
-            "choices": [
-                {
-                    "index": 0,
-                    "text": text or "",
-                    "finish_reason": choice["finish_reason"],
-                    "logprobs": None,
-                }
-            ],
-            "usage": chat.get("usage"),
-        },
-        headers=legacy_replay_headers,
-    )
+    return _error_response(500, "非流式补全路由状态异常", request=request)
 
 
 @router.post("/v1/images/generations")

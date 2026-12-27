@@ -790,8 +790,8 @@ def test_image_models_and_position_aware_six_thinking_levels() -> None:
     assert norm_img.generation_config_overrides["thinking_config"] == [1, None, None, 3]
 
 
-def test_gemini_4_carbon_defaults_to_high_thinking_and_respects_client_override() -> None:
-    """gemini-4-carbon（4c）不传思考档位时默认启用 HIGH，客户端显式指定 low/medium 时按客户端生效。"""
+def test_gemini_4_carbon_auto_uses_upstream_default_and_respects_explicit_override() -> None:
+    """gemini-4-carbon（4c）不传思考档位时保持上游默认（不强制注入 HIGH），显式传 low/high 或后缀时按指定生效。"""
     req_auto = openai_request_to_gemini(
         {
             "model": "gemini-4-carbon-流式",
@@ -800,8 +800,8 @@ def test_gemini_4_carbon_defaults_to_high_thinking_and_respects_client_override(
         "gemini-4-carbon",
     )
     norm_auto = normalize_gemini_request(req_auto, "gemini-4-carbon")
-    assert norm_auto.generation_config_overrides is not None
-    assert norm_auto.generation_config_overrides["thinking_config"] == [1, None, None, 3]
+    overrides_auto = norm_auto.generation_config_overrides or {}
+    assert "thinking_config" not in overrides_auto
 
     req_low = openai_request_to_gemini(
         {
@@ -815,6 +815,22 @@ def test_gemini_4_carbon_defaults_to_high_thinking_and_respects_client_override(
     assert norm_low.generation_config_overrides is not None
     assert norm_low.generation_config_overrides["thinking_config"] == [1, None, None, 1]
 
+    flags_high = resolve_flags(model_id="gemini-4-carbon-high")
+    req_high = apply_flags_to_request(
+        openai_request_to_gemini(
+            {
+                "model": "gemini-4-carbon-high",
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+            "gemini-4-carbon",
+        ),
+        flags_high,
+        model_id="gemini-4-carbon",
+    )
+    norm_high = normalize_gemini_request(req_high, "gemini-4-carbon")
+    assert norm_high.generation_config_overrides is not None
+    assert norm_high.generation_config_overrides["thinking_config"] == [1, None, None, 3]
+
     levels, def_lvl, _ = model_discovery.get_supported_thinking_levels(
         "gemini-4-carbon",
         model_info={
@@ -826,7 +842,7 @@ def test_gemini_4_carbon_defaults_to_high_thinking_and_respects_client_override(
         },
     )
     assert levels == ["low", "medium", "high"]
-    assert def_lvl == "high"
+    assert def_lvl == "medium"
 
 
 

@@ -161,9 +161,7 @@ def infer_thinking_levels_for_model(model_id: str) -> tuple[list[str], str | Non
         return ["minimal", "low", "medium", "high", "xhigh"], "high"
     if "gemini-4-neon" in lowered or "gemini-4-hydrogen" in lowered:
         return ["low", "medium", "high", "xhigh"], "high"
-    if "gemini-4-carbon" in lowered:
-        return ["low", "medium", "high"], "high"
-    if "gemini-4-argon" in lowered or "gemini-4" in lowered:
+    if "gemini-4-carbon" in lowered or "gemini-4-argon" in lowered or "gemini-4" in lowered:
         return ["low", "medium", "high"], "medium"
 
     # Gemma 4 系列（上游仅支持 minimal 与 high）
@@ -289,9 +287,9 @@ _FALLBACK_MODELS = [
         "outputTokenLimit": 65536,
         "paid": True,
         "accessModes": [4],
-        "defaultThinkingLevel": 3,
+        "defaultThinkingLevel": 2,
         "thinkingLevels": [1, 2, 3],
-        "defaultThinkingLevelName": "high",
+        "defaultThinkingLevelName": "medium",
         "supportedThinkingLevels": ["low", "medium", "high"],
     },
     {
@@ -1290,11 +1288,6 @@ class ModelDiscoveryService:
         rejected = self.get_rejected_thinking_levels(clean)
         if rejected and levels:
             levels = [lvl for lvl in levels if lvl not in rejected]
-        if (
-            clean.lower() in ("gemini-4-carbon", "gemini-4-carbon-google")
-            and "high" in levels
-        ):
-            default_lvl = "high"
         if default_lvl and default_lvl not in levels:
             default_lvl = levels[-1] if levels else None
         return levels, default_lvl, source

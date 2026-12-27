@@ -79,8 +79,11 @@ async def generate_content(
         import asyncio
         import json
 
+        from anyio import CancelScope
+
         from aistudio_api.application.api_service_gemini import (
             _RequestStreamingResponse,
+            _close_generation_task,
             classify_gemini_error_payload,
         )
 
@@ -133,10 +136,10 @@ async def generate_content(
             response.headers["X-Cache-Replay"] = replay_header_val
             return result
         except asyncio.CancelledError:
-            if not wait_task.done():
-                wait_task.cancel()
-            await asyncio.gather(wait_task, return_exceptions=True)
-            if await is_client_disconnected(request):
+            await _close_generation_task(wait_task)  # type: ignore[arg-type]
+            with CancelScope(shield=True):
+                disconnected = await is_client_disconnected(request)
+            if disconnected:
                 return Response(status_code=499)
             raise
         except TimeoutError:
@@ -177,10 +180,14 @@ async def generate_content(
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
+                    from aistudio_api.infrastructure.utils.attempt_context import (
+                        sync_attempt_account_from_task,
+                    )
                     from aistudio_api.infrastructure.utils.error_log import (
                         record_error,
                     )
 
+                    sync_attempt_account_from_task(replay_entry.bg_task)
                     code, msg, status_str = classify_gemini_error_payload(exc)
                     err_rec = record_error(
                         path=request.url.path,
@@ -203,13 +210,12 @@ async def generate_content(
                     }
                     yield json.dumps(err_payload, ensure_ascii=False).encode("utf-8")
                 finally:
-                    if not wait_task.done():
-                        wait_task.cancel()
-                    await asyncio.gather(wait_task, return_exceptions=True)
+                    await _close_generation_task(wait_task)  # type: ignore[arg-type]
 
             keepalive_resp = _RequestStreamingResponse(
                 _replay_keepalive_stream(),
                 media_type="application/json",
+                generation_task=wait_task,  # type: ignore[arg-type]
             )
             keepalive_resp.headers["X-Cache-Replay"] = replay_header_val
             return keepalive_resp

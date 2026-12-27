@@ -18,8 +18,9 @@
   <a href="./CHANGELOG.md">完整更新与修复日志 (CHANGELOG)</a>
 </p>
 
-> **最近更新（2026-12-26 · `v2026.12.26.3`）** · [查看完整更新与修复日志 (CHANGELOG.md)](./CHANGELOG.md)
+> **最近更新（2026-12-27 · `v2026.12.27.1`）** · [查看完整更新与修复日志 (CHANGELOG.md)](./CHANGELOG.md)
 >
+> - **回退 `gemini-4-carbon`（4c）`auto` 默认思考强度 + 补齐 OpenAI 全非流式 10s 保活心跳与 Gemini 假流式 5s 心跳（`v2026.12.27.1`）**：移除 `v2026.12.26.1` 对 `4c` 硬编码注入的 `HIGH + mode=1`（`auto` 回归 `gc[16]=None`，上游照常按默认深度思考但不外露 Google 原生思维链，彻底恢复 RP 预设思维链并避免强制 `HIGH` 静默超时；显式传参、思考后缀变体与用户规则仍优先）；为 OpenAI `/v1/chat/completions`、`/v1/responses`、`/v1/completions` 非流式补齐超过 10s 自动激活的每 10s HTTP 换行保活流（兼容断连取消与 Cache Replay 续收回放）；Gemini 原生假流式 SSE 心跳由 15s 收紧至 5s（未改动 `waa-signer`，Docker 容器支持直接一键热更新）。
 > - **修复超长回复/超长静默思考在 ~580s 触发 Google GFE `too_many_pings` 断连（`v2026.12.26.3`）**：将 `h2_keepalive.py` 默认 HTTP/2 PING 间隔从 `25s` 调优为 `50s`，新增连接级「无业务帧最大连续 PING 次数」硬上限（默认 `16` 次，支持 `AISTUDIO_H2_MAX_SILENT_PINGS` 配置，达到上限后交由 `TCP SO_KEEPALIVE` 维持，仅收到真实响应头/数据帧后清零），并同步修复 `PING ACK` 隐性重置 `read=900s` 总超时问题（未改动 `waa-signer`，Docker 容器支持直接一键热更新）。
 > - **修复调用记录 Token 生成速率（`tok/s`）在静默思考/假流式场景下虚高爆表（`v2026.12.26.2`）**：新增 `first_token_kind` 区分思考首包、正文首包与完整响应，在静默思考、非流式/假流式及上游整包缓冲冲刷场景下将分母对齐为「发往上游 → 请求结束」计算含思考综合速率（断连缓存回放不再产生虚假速率），并在前端补充口径悬浮提示与 `(含思考均速)` 标签。
 > - **按模型精准思考档位拉取（含 `minimal` / `xhigh` 与绘图模型）+ `gemini-4-carbon` 默认 `high` 思考 + 防误强刷上游（`v2026.12.26.1`）**：直接复用现有 600 秒缓存的 `ListModels` 元数据精准展示每个模型（含对话、Nano Banana / 3.1 Flash Image 绘图、Gemma 4、Live 等）真实支持的思考档位与默认档位，全程零额外探活；修复切页/开弹窗时误传 `refresh=true` 强刷上游的隐患；完整支持 `-minimal` 变体与全档位运行期 400 被动降级学习；`gemini-4-carbon`（4c）未传思考档位时默认使用 `high`（客户端显式传参仍优先）；高级设置规则编辑器补齐 `XHIGH` 且未重启后端时自动提醒（未改签名器源码，`v2026.12.25.2+` Docker 容器支持直接在线热更新）。

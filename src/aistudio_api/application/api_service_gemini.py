@@ -2247,6 +2247,9 @@ def format_sse_error(exc: Exception) -> str:
     )
 
 
+_GEMINI_FAKE_STREAM_KEEPALIVE_SECONDS = 5.0
+
+
 def _build_gemini_fake_stream(
     *,
     client: AIStudioClient,
@@ -2325,8 +2328,13 @@ def _build_gemini_fake_stream(
                 )
                 + "\n\n"
             )
+            keepalive_interval = max(
+                0.01, float(_GEMINI_FAKE_STREAM_KEEPALIVE_SECONDS)
+            )
             while not gen_task.done():
-                done, _ = await asyncio.wait({gen_task}, timeout=15.0)
+                done, _ = await asyncio.wait(
+                    {gen_task}, timeout=keepalive_interval
+                )
                 if not done:
                     yield keepalive_chunk
             resp = await gen_task
