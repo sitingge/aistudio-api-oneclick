@@ -64,6 +64,9 @@ async function loadEnhancements() {
     if (!data.cache_replay) {
       data.cache_replay = { enabled: false, ttl_seconds: 600, max_entries: 20 }
     }
+    if (!data.hide_native_thinking) {
+      data.hide_native_thinking = { enabled: false }
+    }
     enh.value = data
     cacheReplayStats.value = res.cache_replay_stats ?? null
   } catch {
@@ -87,6 +90,7 @@ async function saveEnhancements() {
     const cacheReplay = enh.value.cache_replay ?? { enabled: false, ttl_seconds: 600, max_entries: 20 }
     const clampedTtl = Math.max(30, Math.min(3600, Math.trunc(Number(cacheReplay.ttl_seconds) || 600)))
     const clampedMaxEntries = Math.max(1, Math.min(100, Math.trunc(Number(cacheReplay.max_entries) || 20)))
+    const hideNativeThinking = enh.value.hide_native_thinking ?? { enabled: false }
     const res = await poolApi.updateEnhancements({
       anti_truncation: { ...enh.value.anti_truncation },
       fake_stream: { ...enh.value.fake_stream },
@@ -99,17 +103,28 @@ async function saveEnhancements() {
         ttl_seconds: clampedTtl,
         max_entries: clampedMaxEntries,
       },
+      hide_native_thinking: {
+        enabled: Boolean(hideNativeThinking.enabled),
+      },
     })
     const saved = res.enhancements
+    const backendMissingHideThinking = saved.hide_native_thinking === undefined
     if (!saved.auto_retry) {
       saved.auto_retry = { enabled: false, max_retries: 0 }
     }
     if (!saved.cache_replay) {
       saved.cache_replay = { enabled: false, ttl_seconds: 600, max_entries: 20 }
     }
+    if (!saved.hide_native_thinking) {
+      saved.hide_native_thinking = { enabled: false }
+    }
     enh.value = saved
     cacheReplayStats.value = res.cache_replay_stats ?? cacheReplayStats.value
-    toast.success('网关增强配置已保存并热重载')
+    if (backendMissingHideThinking && hideNativeThinking.enabled) {
+      toast.error('当前运行中的后端进程尚未重启，未能保存「隐藏原生思维链」开关；请先重启网关服务后再保存')
+    } else {
+      toast.success('网关增强配置已保存并热重载')
+    }
   } catch (err) {
     toast.error(err instanceof Error ? err.message : '保存失败')
   } finally {
@@ -214,7 +229,7 @@ onMounted(() => {
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-2">
             <Wand2 class="w-4 h-4 text-brand-600" />
-            <h3 class="text-sm font-semibold text-slate-900">输出增强与容错策略（抗截断 / 假流式 / 自动重试 / 断连缓存回放）</h3>
+            <h3 class="text-sm font-semibold text-slate-900">输出增强与容错策略（抗截断 / 假流式 / 自动重试 / 断连缓存回放 / 隐藏原生思维链）</h3>
           </div>
           <Button variant="primary" size="sm" :loading="savingEnh" @click="saveEnhancements">
             <Save class="w-3.5 h-3.5" /><span>保存增强配置</span>
@@ -322,6 +337,16 @@ onMounted(() => {
                 <span>条</span>
               </label>
             </div>
+          </div>
+
+          <div v-if="enh.hide_native_thinking" class="md:col-span-2 rounded-xl border border-slate-200 bg-slate-50/60 p-3.5 space-y-1.5">
+            <label class="flex items-center justify-between font-semibold text-slate-800 cursor-pointer">
+              <span>隐藏原生思维链（关闭 mode=1，默认关闭）</span>
+              <input v-model="enh.hide_native_thinking.enabled" type="checkbox" class="h-4 w-4 accent-brand-600">
+            </label>
+            <p class="text-[11px] text-slate-500 leading-relaxed">
+              开启后，发往 Google 上游的思考配置会关掉 <code class="font-mono text-slate-700">mode=1</code>（原生思考摘要展示开关），仅保留你指定的思考档位（<code class="font-mono text-slate-700">low/medium/high/xhigh</code>）或思考预算：<b>不影响模型内部深度思考与智力</b>，只是让 Google 不再返回原生英文思维链，避免抢占酒馆等客户端的 RP 预设思维链。关闭时保持原样（选思考后缀或传思考参数时正常吐原生思维链）；保存后即时生效，无需重启。
+            </p>
           </div>
         </div>
       </div>

@@ -107,17 +107,24 @@ def replay_scope_from_request(request: Request | None) -> str:
 
 def flags_replay_extra(flags: Any) -> dict[str, Any]:
     """提取所有会影响生成结果的增强后缀开关，防止不同思考档位/画幅/抗截断撞成同一缓存键。"""
-    if flags is None:
-        return {}
-    return {
-        "anti_truncation": bool(
-            getattr(flags, "anti_truncation", False)
-            and getattr(flags, "explicit_anti_truncation", False)
-        ),
-        "forced_thinking_level": getattr(flags, "forced_thinking_level", None),
-        "image_aspect_ratio": getattr(flags, "image_aspect_ratio", None),
-        "image_size": getattr(flags, "image_size", None),
-    }
+    from aistudio_api.infrastructure.gateway.model_defaults import (
+        get_configured_hide_native_thinking,
+    )
+
+    extra: dict[str, Any] = {}
+    if flags is not None:
+        extra = {
+            "anti_truncation": bool(
+                getattr(flags, "anti_truncation", False)
+                and getattr(flags, "explicit_anti_truncation", False)
+            ),
+            "forced_thinking_level": getattr(flags, "forced_thinking_level", None),
+            "image_aspect_ratio": getattr(flags, "image_aspect_ratio", None),
+            "image_size": getattr(flags, "image_size", None),
+        }
+    if get_configured_hide_native_thinking():
+        extra["hide_native_thinking"] = True
+    return extra
 
 
 def build_replay_key(

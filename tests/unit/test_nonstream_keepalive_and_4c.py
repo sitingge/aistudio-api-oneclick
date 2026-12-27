@@ -499,3 +499,122 @@ async def test_gemini_replay_keepalive_slow_error_syncs_account(
     assert errs[0]["account_email"] == "replay-err@example.com"
     assert errs[0]["account_id"] == "acc-replay-01"
     clear_attempt_account()
+
+
+@pytest.mark.asyncio
+async def test_hide_native_thinking_toggle_api_and_wire_encoding(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """后台「隐藏原生思维链（关闭 mode=1）」开关默认关闭，开启后仅把 gc[16][0] 的 mode=1 关掉且保留思考档位与预算。"""
+    from aistudio_api.api.dependencies import require_web_auth
+    from aistudio_api.application.cache_replay import flags_replay_extra
+    from aistudio_api.infrastructure.gateway.model_defaults import (
+        get_configured_hide_native_thinking,
+        invalidate_config_cache,
+        validate_config_sections,
+    )
+
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text("enhancements:\n  auto_retry:\n    enabled: false\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        "aistudio_api.infrastructure.gateway.model_defaults._resolve_config_path",
+        lambda _p=None: cfg_file,
+    )
+    monkeypatch.setattr(
+        "aistudio_api.api.routes_system._resolve_config_path",
+        lambda _p=None: cfg_file,
+    )
+    invalidate_config_cache()
+
+    # 1) 默认关闭 + 校验规则
+    assert get_configured_hide_native_thinking() is False
+    with pytest.raises(ValueError, match="hide_native_thinking"):
+        validate_config_sections({"enhancements": {"hide_native_thinking": {"enabled": "yes"}}})
+    validate_config_sections({"enhancements": {"hide_native_thinking": {"enabled": True}}})
+
+    app.dependency_overrides[require_web_auth] = lambda: None
+
+    # 2) 默认状态下 -high 发送 [1, None, None, 3]，[1] 保持 [1]，[1, 4096] 保持 [1, 4096]
+    flags_high = resolve_flags(model_id="gemini-4-neon-high")
+    req_high = apply_flags_to_request(
+        openai_request_to_gemini(
+            {"model": "gemini-4-neon-high", "messages": [{"role": "user", "content": "hi"}]},
+            "gemini-4-neon",
+        ),
+        flags_high,
+        model_id="gemini-4-neon",
+    )
+    norm_high = normalize_gemini_request(req_high, "gemini-4-neon")
+    wire_off = json.loads(
+        encode_request_body(
+            model=norm_high.model,
+            contents=norm_high.contents,
+            generation_config_overrides=norm_high.generation_config_overrides,
+        )
+    )
+    assert wire_off[3][GenerationConfigIndex.THINKING_CONFIG] == [1, None, None, 3]
+    extra_off = flags_replay_extra(flags_high)
+    assert "hide_native_thinking" not in extra_off
+
+    # 3) 通过后台接口 PUT /pool/enhancements 打开开关
+    async with _http_client() as client:
+        r_get = await client.get("/pool/enhancements")
+        assert r_get.status_code == 200
+        assert r_get.json()["enhancements"]["hide_native_thinking"] == {"enabled": False}
+
+        r_put = await client.put(
+            "/pool/enhancements",
+            json={"hide_native_thinking": {"enabled": True}},
+        )
+        assert r_put.status_code == 200
+        assert r_put.json()["enhancements"]["hide_native_thinking"] == {"enabled": True}
+
+    assert get_configured_hide_native_thinking() is True
+
+    # 4) 开启后：-high 变为 [0, None, None, 3]（保留 HIGH 档位，关掉 mode=1）
+    wire_on = json.loads(
+        encode_request_body(
+            model=norm_high.model,
+            contents=norm_high.contents,
+            generation_config_overrides=norm_high.generation_config_overrides,
+        )
+    )
+    assert wire_on[3][GenerationConfigIndex.THINKING_CONFIG] == [0, None, None, 3]
+    assert flags_replay_extra(flags_high).get("hide_native_thinking") is True
+
+    # 5) 预算 [1, 4096] 变为 [0, 4096]；仅 [1] 清空为 None；auto 保持 None
+    wire_budget = json.loads(
+        encode_request_body(
+            model="models/gemini-4-neon",
+            prompt="hi",
+            generation_config_overrides={"thinking_config": [1, 4096]},
+        )
+    )
+    assert wire_budget[3][GenerationConfigIndex.THINKING_CONFIG] == [0, 4096]
+
+    wire_only_mode = json.loads(
+        encode_request_body(
+            model="models/gemini-4-neon",
+            prompt="hi",
+            generation_config_overrides={"thinking_config": [1]},
+        )
+    )
+    gc_only = wire_only_mode[3]
+    slot_only = (
+        gc_only[GenerationConfigIndex.THINKING_CONFIG]
+        if len(gc_only) > GenerationConfigIndex.THINKING_CONFIG
+        else None
+    )
+    assert slot_only is None
+
+    # 6) 再次关闭开关恢复原状
+    async with _http_client() as client:
+        r_off = await client.put(
+            "/pool/enhancements",
+            json={"hide_native_thinking": {"enabled": False}},
+        )
+        assert r_off.status_code == 200
+        assert r_off.json()["enhancements"]["hide_native_thinking"] == {"enabled": False}
+    assert get_configured_hide_native_thinking() is False
+    invalidate_config_cache()

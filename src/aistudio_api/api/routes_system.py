@@ -2619,6 +2619,7 @@ class EnhancementsUpdateRequest(BaseModel):
     fake_stream: dict[str, object] | None = None
     auto_retry: dict[str, object] | None = None
     cache_replay: dict[str, object] | None = None
+    hide_native_thinking: dict[str, object] | None = None
 
 
 class ExperimentalRoutingUpdateRequest(BaseModel):
@@ -2731,6 +2732,11 @@ async def update_pool_enhancements(
             cr_dict = dict(cr) if isinstance(cr, dict) else {}
             cr_dict.update(req.cache_replay)
             enh["cache_replay"] = cr_dict
+        if req.hide_native_thinking is not None:
+            hnt = enh.get("hide_native_thinking")
+            hnt_dict = dict(hnt) if isinstance(hnt, dict) else {}
+            hnt_dict.update(req.hide_native_thinking)
+            enh["hide_native_thinking"] = hnt_dict
         parsed["enhancements"] = enh
         try:
             validate_config_sections(parsed)
@@ -2745,10 +2751,11 @@ async def update_pool_enhancements(
     fs_cfg = enh.get("fake_stream")
     ar_cfg = enh.get("auto_retry")
     cr_cfg = enh.get("cache_replay")
+    hnt_cfg = enh.get("hide_native_thinking")
     if isinstance(cr_cfg, dict) and not cr_cfg.get("enabled", False):
         clear_all_replay_caches()
     logger.info(
-        "已更新增强配置: anti_truncation=%s, fake_stream=%s, auto_retry=%s(%s), cache_replay=%s(ttl=%ss,max=%s)",
+        "已更新增强配置: anti_truncation=%s, fake_stream=%s, auto_retry=%s(%s), cache_replay=%s(ttl=%ss,max=%s), hide_native_thinking=%s",
         at_cfg.get("enabled") if isinstance(at_cfg, dict) else "?",
         fs_cfg.get("enabled") if isinstance(fs_cfg, dict) else "?",
         ar_cfg.get("enabled") if isinstance(ar_cfg, dict) else "?",
@@ -2756,6 +2763,7 @@ async def update_pool_enhancements(
         cr_cfg.get("enabled") if isinstance(cr_cfg, dict) else "?",
         cr_cfg.get("ttl_seconds") if isinstance(cr_cfg, dict) else "?",
         cr_cfg.get("max_entries") if isinstance(cr_cfg, dict) else "?",
+        hnt_cfg.get("enabled") if isinstance(hnt_cfg, dict) else "?",
     )
     return {
         "ok": True,

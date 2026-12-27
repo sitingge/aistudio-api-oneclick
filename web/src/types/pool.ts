@@ -101,6 +101,10 @@ export interface CacheReplayConfig {
   max_entries: number
 }
 
+export interface HideNativeThinkingConfig {
+  enabled: boolean
+}
+
 export interface CacheReplayStats {
   active: number
   ready: number
@@ -111,6 +115,7 @@ export interface EnhancementsConfig {
   fake_stream: FakeStreamConfig
   auto_retry?: AutoRetryConfig
   cache_replay?: CacheReplayConfig
+  hide_native_thinking?: HideNativeThinkingConfig
 }
 
 export interface ModelAliasesConfig {

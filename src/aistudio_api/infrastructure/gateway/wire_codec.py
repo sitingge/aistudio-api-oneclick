@@ -8,7 +8,10 @@ from collections.abc import Sequence
 
 from aistudio_api.config import DEFAULT_TEXT_MODEL, settings
 
-from .model_defaults import resolve_model_defaults
+from .model_defaults import (
+    get_configured_hide_native_thinking,
+    resolve_model_defaults,
+)
 from .wire_parser import (
     WIRE_PART_FILE_DATA_INDEX,
     parse_response_part,
@@ -46,6 +49,26 @@ def _dump_wire_json(payload: object) -> str:
     否则系统提示词或工具结果里出现一个就会让整个请求报 500。"""
     text = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
     return text if text.isascii() else _LONE_SURROGATE_RE.sub("\ufffd", text)
+
+
+def _apply_hide_native_thinking_to_gc(gc_vals: list[object]) -> list[object]:
+    """若后台开启「隐藏原生思维链（关闭 mode=1）」，把 gc[16] 槽位 0 的 mode=1 置为 0（保留档位/预算；无档位/预算则清空）。"""
+    idx_tc = GenerationConfigIndex.THINKING_CONFIG
+    if len(gc_vals) <= idx_tc:
+        return gc_vals
+    tc = gc_vals[idx_tc]
+    if not isinstance(tc, list) or not tc or tc[0] != 1:
+        return gc_vals
+    updated_gc = list(gc_vals)
+    if any(v is not None for v in tc[1:]):
+        updated_tc = list(tc)
+        updated_tc[0] = 0
+        updated_gc[idx_tc] = updated_tc
+    else:
+        updated_gc[idx_tc] = None
+        while updated_gc and updated_gc[-1] is None:
+            updated_gc.pop()
+    return updated_gc
 
 
 def _supports_long_output_capability(model: str | None) -> bool:
@@ -248,6 +271,10 @@ class AistudioWireCodec:
         body[self.CONTENTS_INDEX] = [content.to_wire() for content in request.contents]
         body[self.SAFETY_INDEX] = request.safety_settings
         body[self.GENERATION_CONFIG_INDEX] = request.generation_config.values
+        if isinstance(body[self.GENERATION_CONFIG_INDEX], list) and get_configured_hide_native_thinking():
+            body[self.GENERATION_CONFIG_INDEX] = _apply_hide_native_thinking_to_gc(
+                body[self.GENERATION_CONFIG_INDEX]
+            )
         if not _supports_long_output_capability(model) and isinstance(
             body[self.GENERATION_CONFIG_INDEX], list
         ):
