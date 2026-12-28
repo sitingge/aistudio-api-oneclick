@@ -18,8 +18,9 @@
   <a href="./CHANGELOG.md">完整更新与修复日志 (CHANGELOG)</a>
 </p>
 
-> **最近更新（2026-12-27 · `v2026.12.27.2`）** · [查看完整更新与修复日志 (CHANGELOG.md)](./CHANGELOG.md)
+> **最近更新（2026-12-28 · `v2026.12.28.1`）** · [查看完整更新与修复日志 (CHANGELOG.md)](./CHANGELOG.md)
 >
+> - **修复 Docker 部署 `docker compose up -d` 报 `base name (${PYTHON_IMAGE}) should not be blank` 构建失败（`v2026.12.28.1`）**：将 `Dockerfile` 中 `ARG PYTHON_IMAGE=python:3.11-slim-bookworm` 移至首个 `FROM` 之前的全局作用域（此前位于 Stage 1 内部导致 Stage 2 `FROM ${PYTHON_IMAGE}` 读到空值），并补充防回归单测；未改动 `waa-signer`，已运行的 `v2026.12.25.2+` 容器支持直接一键热更新。
 > - **Web 后台新增「隐藏原生思维链（关闭 `mode=1`，默认关闭）」开关（`v2026.12.27.2`）**：在「系统设置 → 网关增强与模型探测」新增一键开关（默认关闭，不改变其他任何规则）；开启后仅关掉发往 Google 上游思考配置里的 `mode=1` 展示开关、保留所选思考档位（`low`/`medium`/`high`/`xhigh`）与预算本身——**不影响模型内部深度思考与智力**，仅隐藏 Google 原生英文思考摘要以免抢占酒馆 RP 预设思维链；支持热生效、纳入 Cache Replay 缓存指纹并带未重启后端防呆提醒（未改动 `waa-signer`，Docker 容器支持直接一键热更新）。
 > - **回退 `gemini-4-carbon`（4c）`auto` 默认思考强度 + 补齐 OpenAI 全非流式 10s 保活心跳与 Gemini 假流式 5s 心跳（`v2026.12.27.1`）**：移除 `v2026.12.26.1` 对 `4c` 硬编码注入的 `HIGH + mode=1`（`auto` 回归 `gc[16]=None`，上游照常按默认深度思考但不外露 Google 原生思维链，彻底恢复 RP 预设思维链并避免强制 `HIGH` 静默超时；显式传参、思考后缀变体与用户规则仍优先）；为 OpenAI `/v1/chat/completions`、`/v1/responses`、`/v1/completions` 非流式补齐超过 10s 自动激活的每 10s HTTP 换行保活流（兼容断连取消与 Cache Replay 续收回放）；Gemini 原生假流式 SSE 心跳由 15s 收紧至 5s（未改动 `waa-signer`，Docker 容器支持直接一键热更新）。
 > - **修复超长回复/超长静默思考在 ~580s 触发 Google GFE `too_many_pings` 断连（`v2026.12.26.3`）**：将 `h2_keepalive.py` 默认 HTTP/2 PING 间隔从 `25s` 调优为 `50s`，新增连接级「无业务帧最大连续 PING 次数」硬上限（默认 `16` 次，支持 `AISTUDIO_H2_MAX_SILENT_PINGS` 配置，达到上限后交由 `TCP SO_KEEPALIVE` 维持，仅收到真实响应头/数据帧后清零），并同步修复 `PING ACK` 隐性重置 `read=900s` 总超时问题（未改动 `waa-signer`，Docker 容器支持直接一键热更新）。

@@ -9,6 +9,7 @@
 
 | 日期 | 版本标签 / 提交 | 适用通道 | 重点更新与修复摘要 |
 |---|---|---|---|
+| **2026-12-28** | `v2026.12.28.1` | 稳定版 / 测试版 | **修复 Docker 多阶段构建报 `UndefinedArgInFrom / base name (${PYTHON_IMAGE}) should not be blank` 构建失败**（将 `Dockerfile` 中 `ARG PYTHON_IMAGE=python:3.11-slim-bookworm` 从第二阶段 `FROM` 上方移至首个 `FROM` 之前的全局作用域，彻底解决 `docker compose up -d` 在 BuildKit 下因 Stage 1 局部作用域导致 `${PYTHON_IMAGE}` 为空的问题，并新增 Dockerfile 全局 `ARG` 作用域防回归单测；未改动 `waa-signer`，已运行的 `v2026.12.25.2+` Docker 容器支持直接一键在线热更新） |
 | **2026-12-27** | `v2026.12.27.2` | 稳定版 / 测试版 | **Web 后台新增「隐藏原生思维链（关闭 `mode=1`，默认关闭）」开关**（位于「系统设置 → 网关增强与模型探测 → 输出增强与容错策略」，附完整大白话说明；默认关闭不影响任何现有行为；开启后在 `wire_codec.py` 编码发包时仅将 `gc[16]` 槽位 0 的 `mode=1` 关掉并保留思考档位/预算，无档位预算时清空，**不影响模型内部深度思考与智力**，仅隐藏 Google 原生英文思维链输出以免抢占酒馆 RP 预设思维链；同步纳入断连缓存回放指纹隔离，并在前端加入旧后端未重启拦截提示；未改动 `waa-signer`，Docker 容器支持直接一键在线热更新） |
 | **2026-12-27** | `v2026.12.27.1` | 稳定版 / 测试版 | **回退 `gemini-4-carbon`（4c）`auto` 模式至上游默认思考强度 + 补齐 OpenAI 全非流式 10s 保活心跳与 Gemini 假流式 5s 心跳**（移除 `v2026.12.26.1` 对 `4c` 硬编码的 `HIGH + mode=1` 注入，`auto` 模式下 `gc[16]` 回归 `None`，上游仍按默认深度思考但不再外露 Google 原生思维链，彻底恢复 RP 预设思维链并避免 7 轮短对话因强制 `HIGH` 静默超过 300s 断连；显式传参、`-high`/`-low` 变体与用户规则覆盖仍照常生效；为 OpenAI `/v1/chat/completions`、`/v1/responses`、`/v1/completions` 非流式补齐超过 10s 自动激活的每 10s HTTP 换行保活流，完整支持断连取消与 Cache Replay 后台续收命中回放及延迟报错归因；Gemini 原生假流式 SSE 心跳由 15s 收紧为 5s，补齐 Gemini 非流式 Cache Replay 延迟报错账号归因；未改动 `waa-signer`，Docker 容器支持直接一键在线热更新） |
 | **2026-12-26** | `v2026.12.26.3` | 稳定版 / 测试版 | **彻底修复超长思考/超长回复在 ~580s 触发 Google GFE `too_many_pings` 断连（502）**（优化 `h2_keepalive.py`：默认 HTTP/2 PING 间隔由 `25s` 调优为 `50s`，仍低于 60s~120s 常见代理/NAT 空闲超时且 10 分钟仅发 ~11 次；新增连接级「静默期最大连续 PING 次数」硬上限默认 `16` 次，支持 `AISTUDIO_H2_MAX_SILENT_PINGS` 配置，达到上限后停止发应用层 PING、剩余等待交由底层 `TCP SO_KEEPALIVE` 维持，仅在收到真实业务帧 `HEADERS`/`DATA`/`END_STREAM` 后清零；同步修复 `PING ACK` 重入时重置 `read=900s` 总超时的隐性问题；未改动 `waa-signer`，Docker 容器支持直接一键在线热更新） |
@@ -47,6 +48,12 @@
 ---
 
 ## 详细更新与修复记录
+
+### 2026-12-28 · `v2026.12.28.1`（稳定版 / 测试版）
+- **修复 Docker 多阶段构建在 BuildKit 下报 `base name (${PYTHON_IMAGE}) should not be blank` 的构建失败**（`Dockerfile`、`tests/unit/test_stability_and_updater.py`）：
+  - **原因**：此前 `ARG PYTHON_IMAGE=python:3.11-slim-bookworm` 位于 Stage 1 `FROM ${GO_IMAGE}` 之后、Stage 2 `FROM ${PYTHON_IMAGE}` 之前；按 Dockerfile 规范，首个 `FROM` 之后声明的 `ARG` 仅在当前构建阶段内有效，导致第二阶段 `FROM ${PYTHON_IMAGE}` 解析为空并直接终止 `docker compose up -d` 构建。
+  - **修复**：将 `ARG PYTHON_IMAGE=python:3.11-slim-bookworm` 上移至整个 `Dockerfile` 顶部、首个 `FROM` 之前的全局作用域（与 `ARG GO_IMAGE` 并列），并新增回归单元测试校验所有 `FROM ${ARG}` 均已在全局声明且具备非空默认值。
+  - *注：本版本未改动 `waa-signer` 源码，已运行的 `v2026.12.25.2+` Docker 容器仍支持后台一键热更新。*
 
 ### 2026-12-27 · `v2026.12.27.2`（稳定版 / 测试版）
 - **Web 后台新增「隐藏原生思维链（关闭 `mode=1`，默认关闭）」独立开关**（`model_defaults.py`、`routes_system.py`、`wire_codec.py`、`cache_replay.py`、`SettingsView.vue`、`pool.ts`）：

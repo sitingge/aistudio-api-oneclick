@@ -1,5 +1,8 @@
-# Stage 1: Build native Go WAA signer daemon (static musl ELF binary)
+# Global build args used in FROM instructions MUST be declared before the first FROM
 ARG GO_IMAGE=golang:1.27-bookworm
+ARG PYTHON_IMAGE=python:3.11-slim-bookworm
+
+# Stage 1: Build native Go WAA signer daemon (static musl ELF binary)
 FROM ${GO_IMAGE} AS signer-builder
 
 ARG ZIG_VERSION=0.17.1
@@ -49,7 +52,6 @@ RUN rm -f bin/waa-signer.exe \
     && ./bin/waa-signer -check
 
 # Stage 2: Runtime Python environment
-ARG PYTHON_IMAGE=python:3.11-slim-bookworm
 FROM ${PYTHON_IMAGE}
 
 ARG PIP_INDEX_URL=""

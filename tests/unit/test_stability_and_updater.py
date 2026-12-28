@@ -562,3 +562,41 @@ def test_h2_keepalive_silent_ping_cap_reset_and_read_timeout(monkeypatch):
             await c5.aclose()
 
     asyncio.run(_run_all())
+
+
+def test_dockerfile_from_args_declared_in_global_scope() -> None:
+    """Dockerfile 中所有 FROM ${ARG} 引用的变量都必须在第一个 FROM 之前全局声明且具备非空默认值。"""
+    import re
+    from pathlib import Path
+
+    dockerfile = Path(__file__).resolve().parents[2] / "Dockerfile"
+    assert dockerfile.is_file(), f"Dockerfile not found at {dockerfile}"
+
+    global_args: dict[str, str] = {}
+    seen_first_from = False
+    from_arg_refs: list[tuple[int, str]] = []
+
+    for lineno, raw_line in enumerate(dockerfile.read_text(encoding="utf-8").splitlines(), 1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        upper = line.upper()
+        if upper.startswith("ARG "):
+            if not seen_first_from:
+                spec = line[4:].strip()
+                name, sep, default = spec.partition("=")
+                global_args[name.strip()] = default.strip() if sep else ""
+        elif upper.startswith("FROM "):
+            seen_first_from = True
+            for m in re.finditer(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?", line):
+                from_arg_refs.append((lineno, m.group(1)))
+
+    assert seen_first_from, "Dockerfile must contain at least one FROM instruction"
+    assert from_arg_refs, "Expected parameterized FROM instructions (GO_IMAGE / PYTHON_IMAGE)"
+    for lineno, var_name in from_arg_refs:
+        assert var_name in global_args, (
+            f"Dockerfile:{lineno} uses ${{{var_name}}} in FROM without declaring ARG {var_name} before the first FROM"
+        )
+        assert global_args[var_name], (
+            f"Dockerfile global ARG {var_name} used in FROM must have a non-empty default value"
+        )
