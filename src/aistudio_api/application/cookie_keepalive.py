@@ -42,20 +42,59 @@ _state: dict[str, Any] = {
     "accounts": {},
 }
 _lock = threading.Lock()
-_keepalive_wake: asyncio.Event | None = None
+_keepalive_wake: tuple[asyncio.AbstractEventLoop, asyncio.Event] | None = None
+_silent_browser_wake: tuple[asyncio.AbstractEventLoop, asyncio.Event] | None = None
+
+
+def _get_loop_event(
+    slot_name: str,
+) -> asyncio.Event:
+    """为指定后台循环获取绑定在当前事件循环上的独立唤醒事件，避免多循环共用或跨循环复用。"""
+    loop = asyncio.get_running_loop()
+    with _lock:
+        current = globals().get(slot_name)
+        if current is not None and current[0] is loop and not loop.is_closed():
+            return current[1]
+        ev = asyncio.Event()
+        globals()[slot_name] = (loop, ev)
+        return ev
 
 
 def _get_keepalive_wake() -> asyncio.Event:
-    global _keepalive_wake
-    if _keepalive_wake is None:
-        _keepalive_wake = asyncio.Event()
-    return _keepalive_wake
+    return _get_loop_event("_keepalive_wake")
+
+
+def _get_silent_browser_wake() -> asyncio.Event:
+    return _get_loop_event("_silent_browser_wake")
+
+
+def _signal_event_entry(
+    entry: tuple[asyncio.AbstractEventLoop, asyncio.Event] | None,
+) -> None:
+    if entry is None:
+        return
+    loop, ev = entry
+    if loop.is_closed():
+        return
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        running = None
+    if running is loop:
+        ev.set()
+    else:
+        try:
+            loop.call_soon_threadsafe(ev.set)
+        except RuntimeError:
+            pass
 
 
 def notify_config_changed() -> None:
-    """前端修改保活间隔或开关后，立即唤醒后台保活循环按新配置重新计时。"""
-    if _keepalive_wake is not None:
-        _keepalive_wake.set()
+    """前端修改保活间隔或开关后，分别唤醒两个后台保活循环按新配置重新计时。"""
+    with _lock:
+        entries = (_keepalive_wake, _silent_browser_wake)
+    for entry in entries:
+        _signal_event_entry(entry)
 
 
 def _now_text() -> str:
@@ -493,35 +532,45 @@ async def silent_browser_keepalive_loop() -> None:
     )
 
     await asyncio.sleep(30.0)
-    wake = _get_keepalive_wake()
+    wake = _get_silent_browser_wake()
+    skip_next_refresh = False
     while True:
+        wake.clear()
         cfg = get_configured_cookie_keepalive()
         raw_mode = cfg.get("browser_mode")
         mode = "off" if raw_mode is False else str(raw_mode or "off").strip().lower()
         interval = _safe_interval_minutes(cfg.get("browser_interval_minutes"), 60.0, 3.0)
         if not cfg.get("enabled", True) or mode == "off":
+            skip_next_refresh = False
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(wake.wait(), timeout=120.0)
             continue
-        try:
-            if extension_bridge.is_connected():
-                res = await extension_bridge.request_refresh(
-                    force_tab=False,
-                    reason="silent_keepalive",
-                    timeout=18.0,
-                )
-                logger.info(
-                    "扩展无感知刷新: ok=%s, updated=%s, needs_login=%s",
-                    res.get("ok"),
-                    res.get("updated_count"),
-                    res.get("needs_login"),
-                )
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.warning("扩展无感知保活异常: %s", exc)
+        if not skip_next_refresh:
+            try:
+                if extension_bridge.is_connected():
+                    res = await extension_bridge.request_refresh(
+                        force_tab=False,
+                        reason="silent_keepalive",
+                        timeout=18.0,
+                    )
+                    logger.info(
+                        "扩展无感知刷新: ok=%s, updated=%s, needs_login=%s",
+                        res.get("ok"),
+                        res.get("updated_count"),
+                        res.get("needs_login"),
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("扩展无感知保活异常: %s", exc)
+        skip_next_refresh = False
+        woken = False
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(wake.wait(), timeout=interval * 60.0)
+            woken = True
+        if woken:
+            # 配置刚变更：按新配置重新进入等待周期，不立即误触发额外一次刷新，也不原地空转
+            skip_next_refresh = True
 
 
 async def bootstrap_browser_cookies_on_startup() -> dict[str, Any]:

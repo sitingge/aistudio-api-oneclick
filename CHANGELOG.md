@@ -9,6 +9,7 @@
 
 | 日期 | 版本标签 / 提交 | 适用通道 | 重点更新与修复摘要 |
 |---|---|---|---|
+| **2026-12-28** | `v2026.12.28.3` | 稳定版 / 测试版 | **11 项稳定性与协议深度修复 + 2 处同源隐患封堵 + Chrome/Edge/Firefox 扩展 v2.3.7 适配**（流式无权模型支持默认自动换号重试；保活双循环独立唤醒事件根治 Python 3.13 保存设置后卡死/空转；Docker 入口脚本等待子进程优雅收尾 + Uvicorn 8s 优雅停机；`start.sh` 保留 `.env` 监听地址/端口；`countTokens` 仅校验不扣 Key 次数；400 参数校验与引号回显防误隔离模型并修齐顶层 JSON 报错解包；>1 MB 大请求审计日志去重；Chrome/Edge 与 Firefox 扩展 v2.3.7 持久化远程鉴权暂停态并每 30 分钟自动试探恢复，补齐火狐原生 `browser.*` API 与 ESR 定时器兼容；`/v1/images/generations` 支持 `size` 宽高比/2K/4K 映射与 `n>1` 明确 400 提示；`/v1/responses` 空回复全通道兜底提示；超时错误统一返回 504 `DEADLINE_EXCEEDED` 且修复前 10s 内超时误入 200 保活流；未改动 `waa-signer`，Docker 容器支持直接一键热更新） |
 | **2026-12-28** | `v2026.12.28.2` | 稳定版 / 测试版 | **扩展模式下修改监听端口新增同步修改扩展端口提醒弹窗**（在「系统设置 → 自定义监听端口与网卡地址」点击「仅保存」或「保存并重启生效」且端口实际变更时，若检测到当前启用了扩展模式或有扩展在线连接，自动弹出醒目提示弹窗告知必须同步修改浏览器扩展的「网关地址」端口以免无法传输 Cookie 及自动保活，附带新扩展地址一键复制与操作说明，点击「确定」后消失；重启模式下先停留等点击「确定」再自动跳转新端口，避免被自动跳转冲掉提示；纯手动导入模式与仅改网卡地址不弹窗；未改动 `waa-signer`，Docker 容器支持直接一键热更新） |
 | **2026-12-28** | `v2026.12.28.1` | 稳定版 / 测试版 | **修复 Docker 多阶段构建报 `UndefinedArgInFrom / base name (${PYTHON_IMAGE}) should not be blank` 构建失败**（将 `Dockerfile` 中 `ARG PYTHON_IMAGE=python:3.11-slim-bookworm` 从第二阶段 `FROM` 上方移至首个 `FROM` 之前的全局作用域，彻底解决 `docker compose up -d` 在 BuildKit 下因 Stage 1 局部作用域导致 `${PYTHON_IMAGE}` 为空的问题，并新增 Dockerfile 全局 `ARG` 作用域防回归单测；未改动 `waa-signer`，已运行的 `v2026.12.25.2+` Docker 容器支持直接一键在线热更新） |
 | **2026-12-27** | `v2026.12.27.2` | 稳定版 / 测试版 | **Web 后台新增「隐藏原生思维链（关闭 `mode=1`，默认关闭）」开关**（位于「系统设置 → 网关增强与模型探测 → 输出增强与容错策略」，附完整大白话说明；默认关闭不影响任何现有行为；开启后在 `wire_codec.py` 编码发包时仅将 `gc[16]` 槽位 0 的 `mode=1` 关掉并保留思考档位/预算，无档位预算时清空，**不影响模型内部深度思考与智力**，仅隐藏 Google 原生英文思维链输出以免抢占酒馆 RP 预设思维链；同步纳入断连缓存回放指纹隔离，并在前端加入旧后端未重启拦截提示；未改动 `waa-signer`，Docker 容器支持直接一键在线热更新） |
@@ -49,6 +50,23 @@
 ---
 
 ## 详细更新与修复记录
+
+### 2026-12-28 · `v2026.12.28.3`（稳定版 / 测试版）
+- **流式无权限模型自动换号 + 保活双循环防卡死 + Docker 优雅停机 + `start.sh` 兼容 `.env`**：
+  - **流式换号补齐**（`api_service_gemini.py`）：在流式绑定阶段与流式输出阶段两处换号判断中补齐 `ModelUnavailableForAccountError`，自动重试关闭时遇到无权模型也能与非流式一样自动换号重试，不再直接报 403。
+  - **保活双循环防卡死/空转**（`cookie_keepalive.py`）：`keepalive_loop` 与 `silent_browser_keepalive_loop` 改用各自独立的事件循环绑定唤醒信号，循环头部各自清除并支持跨线程 `call_soon_threadsafe` 唤醒，彻底根治保存自动保活设置后 Python 3.13 卡死或 3.11 空转占满 CPU 的问题。
+  - **Docker 优雅停机与热重启兼容**（`docker-entrypoint.sh`、`app.py`）：收到 `SIGTERM/SIGINT/QUIT` 后持续 `wait "$CHILD_PID"` 直到网关真正完成收尾退出（保留退出码 `42` 原地热更新），并在 Docker 内为 Uvicorn 配置 `timeout_graceful_shutdown=8`（可用 `AISTUDIO_GRACEFUL_SHUTDOWN_TIMEOUT` 覆盖）。
+  - **`start.sh` 保留 `.env` 监听配置**（`start.sh`）：仅在命令行或环境变量显式传入时透传 `--host` / `--port`（兼容 macOS bash 3.2 `set -u`），未显式传入时交由程序按 `环境变量 > .env > config.yaml > 默认值` 顺序解析。
+- **接口配额、错误分类、大请求审计、生图与 `/v1/responses` 修复**：
+  - **`countTokens` 不扣 Key 次数**（`routes_gemini.py`）：改为 `consume=False`，保留过期与模型白名单检查但不再扣减日/总次数。
+  - **400 参数报错防误判单模型隔离**（`domain/errors.py`）：过滤 `Invalid value at` / `function_declarations` / `Invalid JSON payload` 等字段校验错误并剥离引号内回显的用户文本；同步修复 `parse_upstream_grpc_error` 遗漏顶层 JSON 对象错误解包的问题，确保真正的 400/403/404 权限报错仍能精准识别。
+  - **>1 MB 大请求单条审计日志**（`app.py`、`dependencies.py`）：`_SecurityGateMiddleware` 预检通过后按作用域写入 `request.state` 标记，避免同一请求在访问审计中重复记两条通过（错误 Key 仍直接拦截 401）。
+  - **`/v1/images/generations` 支持 `size` 与 `n` 校验**（`routes_openai.py`）：按模型能力将 `size`（如 `1792x1024`、`2048x2048`、`4096x2304`、`auto`）映射到最接近宽高比，长边 ≥ 2048/4096 自动升级 `2K`/`4K`；`n > 1` 或非法 `n`/`size` 返回清晰 400 提示。
+  - **`/v1/responses` 空回复全通道兜底提示**（`openai_compat.py`、`routes_openai.py`）：非流式、假流式、真流式在安全拦截或空候选时统一补齐兜底提示与完整 SSE 生命周期，不误覆盖正常工具调用或思考内容。
+  - **超时统一返回 504 `DEADLINE_EXCEEDED`**（`api_service_gemini.py`、`routes_gemini.py`、`routes_openai.py`）：`classify_gemini_error_payload` 支持 `TimeoutError` 与 `httpx.TimeoutException` 映射 504；同步修复 Python 3.11+ 下非流式前 10 秒内抛出 `TimeoutError` 被 `asyncio.wait_for` 误接成 200 保活流的问题。
+- **浏览器扩展 v2.3.7（Chrome / Edge / Firefox 同步适配重打）**：
+  - `extension/background.js` 与 `extension-firefox/background.js` 持久化远程鉴权暂停态与暂停时间戳（`remoteAuthPaused` / `remoteAuthPausedAt`），后台回收重启后不再用错误密码反复发请求，每 30 分钟自动试探恢复一次；同步将后台脚本全面迁移至 `extApi`（火狐原生 `browser.*` Promise API + ESR 定时器最小周期回退兼容），重打 `extension.zip` 与 `aistudio-pg-cookie-sync.xpi` 至 `v2.3.7`。
+  - *注：本版本未改动 `waa-signer` 源码，`v2026.12.25.2+` Docker 容器支持直接后台一键热更新。*
 
 ### 2026-12-28 · `v2026.12.28.2`（稳定版 / 测试版）
 - **扩展模式下修改监听端口新增同步提醒弹窗**（`NetworkAccessCard.vue`）：

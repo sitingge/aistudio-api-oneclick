@@ -53,11 +53,32 @@ forward_signal() {
 trap forward_signal TERM INT QUIT
 
 while :; do
+    if [ "$STOP_REQUESTED" = "1" ]; then
+        exit 0
+    fi
     "$@" &
     CHILD_PID=$!
     set +e
-    wait "$CHILD_PID"
-    RC=$?
+    while :; do
+        wait "$CHILD_PID"
+        RC=$?
+        if [ "$STOP_REQUESTED" != "1" ]; then
+            break
+        fi
+        # 收到停止信号后 POSIX wait 会立即被 trap 打断并返回 128+signum；
+        # 必须持续等待子进程真正完成优雅收尾并退出，不能让 PID 1 提前退场导致网关被强杀。
+        if ! kill -0 "$CHILD_PID" 2>/dev/null; then
+            break
+        fi
+    done
+    # 若子进程在两次 wait 之间刚结束，再 wait 一次回收退出码（已回收则忽略 127）
+    if [ "$STOP_REQUESTED" = "1" ] && [ "$RC" -gt 128 ]; then
+        wait "$CHILD_PID" 2>/dev/null
+        WAIT_RC=$?
+        if [ "$WAIT_RC" != "127" ]; then
+            RC=$WAIT_RC
+        fi
+    fi
     set -e
     CHILD_PID=""
 

@@ -846,6 +846,19 @@ def classify_gemini_error_payload(exc: Exception) -> tuple[int, str, str]:
             clean_msg,
             status_map.get(status, "INTERNAL" if status >= 500 else "UNKNOWN"),
         )
+    if isinstance(exc, TimeoutError):
+        return 504, str(exc) or "Upstream model response timed out.", "DEADLINE_EXCEEDED"
+    try:
+        import httpx
+
+        if isinstance(exc, httpx.TimeoutException):
+            return (
+                504,
+                str(exc) or "Upstream model response timed out.",
+                "DEADLINE_EXCEEDED",
+            )
+    except Exception:
+        pass
     if isinstance(exc, TransportError):
         return 502, str(exc), "UNAVAILABLE"
     if isinstance(exc, AistudioError):
@@ -2075,7 +2088,14 @@ async def handle_gemini_generate_content(
         # shield 不能让已断开的客户端留下后台生成任务。
         await _close_generation_task(gen_task)
         raise
-    except TimeoutError:
+    except TimeoutError as exc:
+        if gen_task.done():
+            sync_attempt_account_from_task(gen_task)
+            code, msg, status_str = classify_gemini_error_payload(exc)
+            raise HTTPException(
+                status_code=code,
+                detail={"message": msg, "type": status_str},
+            ) from exc
         logger.info(
             "非流式请求耗时超过 10s，激活 HTTP 换行保活流: model=%s", model_path
         )
@@ -2649,6 +2669,7 @@ def _build_gemini_streaming_response(
                             bind_exc,
                             (
                                 UsageLimitExceeded,
+                                ModelUnavailableForAccountError,
                                 AccountVerificationRequiredError,
                                 AccountRestrictedError,
                                 SessionExpiredError,
@@ -2895,6 +2916,7 @@ def _build_gemini_streaming_response(
                             exc,
                             (
                                 UsageLimitExceeded,
+                                ModelUnavailableForAccountError,
                                 AccountVerificationRequiredError,
                                 AccountRestrictedError,
                                 SessionExpiredError,

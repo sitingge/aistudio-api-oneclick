@@ -32,6 +32,11 @@ from aistudio_api.infrastructure.utils.logger import get_logger
 
 logger = get_logger("openai.compat")
 
+EMPTY_FALLBACK_TEXT = (
+    "（上游这次没有返回内容：常见于模型侧安全拦截或空候选。"
+    "若开启了自动重试，网关已按设定次数重试；若仍为空请直接重发，或改用 -假流式 变体/其他模型。）"
+)
+
 # 明确属于 Google 家族的模型标识片段：命中则原样透传给上游
 GOOGLE_MODEL_HINTS: tuple[str, ...] = (
     "gemini",
@@ -1664,7 +1669,13 @@ def gemini_response_to_openai_responses(
 
     tool_calls = message.get("tool_calls")
     has_tools = isinstance(tool_calls, list) and len(tool_calls) > 0
-    if text_out or not has_tools:
+    has_reasoning = isinstance(reasoning, str) and bool(reasoning)
+    if not text_out and not has_tools and not has_reasoning:
+        logger.warning(
+            "Responses 上游空响应，返回兜底提示: model=%s", requested_model
+        )
+        text_out = EMPTY_FALLBACK_TEXT
+    if text_out or (not has_tools and not has_reasoning):
         output_items.append(
             {
                 "id": f"msg_{uuid.uuid4().hex[:24]}",

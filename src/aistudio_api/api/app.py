@@ -1438,9 +1438,12 @@ class _SecurityGateMiddleware:
             return None
         is_model_api = re.sub(r"/{2,}", "/", request.url.path).startswith(("/v1/", "/v1beta/"))
         try:
-            await run_in_threadpool(
-                require_api_key if is_model_api else require_web_auth, request
-            )
+            if is_model_api:
+                await run_in_threadpool(require_api_key, request)
+                request.state._preauth_api_key_verified = True
+            else:
+                await run_in_threadpool(require_web_auth, request)
+                request.state._preauth_web_auth_verified = True
         except HTTPException as exc:
             response = await http_exception_handler(request, exc)
             if is_model_api:
@@ -1524,15 +1527,26 @@ def main():
         get_log_level(),
     )
     _announce_admin_password(listen_port)
-    config = uvicorn.Config(
-        app,
-        host=listen_host,
-        port=listen_port,
-        log_level=get_log_level().lower(),
-        log_config=None,
-        access_log=False,
-        proxy_headers=False,
-    )
+    graceful_timeout: int | None = None
+    raw_graceful = os.getenv("AISTUDIO_GRACEFUL_SHUTDOWN_TIMEOUT")
+    if raw_graceful is not None and raw_graceful.strip().isdigit():
+        graceful_timeout = max(1, int(raw_graceful.strip()))
+    elif os.getenv("AISTUDIO_DOCKER_SUPERVISED") == "1" or Path("/.dockerenv").exists():
+        # Docker 默认 stop 等待 10 秒后强杀，留 2 秒余量让入口脚本回收与保存收尾状态
+        graceful_timeout = 8
+
+    config_kwargs: dict[str, Any] = {
+        "host": listen_host,
+        "port": listen_port,
+        "log_level": get_log_level().lower(),
+        "log_config": None,
+        "access_log": False,
+        "proxy_headers": False,
+    }
+    if graceful_timeout is not None:
+        config_kwargs["timeout_graceful_shutdown"] = graceful_timeout
+
+    config = uvicorn.Config(app, **config_kwargs)
     server = uvicorn.Server(config)
     runtime_state.uvicorn_server = server
     runtime_state.listen_host = listen_host

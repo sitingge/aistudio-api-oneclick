@@ -206,6 +206,8 @@ def evaluate_admin_access(request: Request) -> dict[str, object]:
 
 def require_web_auth(request: Request) -> None:
     """保护管理控制台与密钥管理路由（IP 黑白名单 + 后台登录密码）。"""
+    if getattr(request.state, "_preauth_web_auth_verified", False):
+        return
     from aistudio_api.application.admin_access import (
         admin_access_store,
         auth_rate_limiter,
@@ -337,6 +339,8 @@ def require_web_auth(request: Request) -> None:
 
 def require_api_key(request: Request) -> None:
     """保护对外 Gemini API 路由 (通过 config.yaml 中的 api_keys 配置)。"""
+    if getattr(request.state, "_preauth_api_key_verified", False):
+        return
     from aistudio_api.application.api_key_policy import (
         is_api_key_expired,
         purge_expired_api_keys,

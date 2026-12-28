@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
+import re
 import time
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable
@@ -33,6 +35,7 @@ from aistudio_api.application.enhancements import (
     split_text_for_stream,
 )
 from aistudio_api.application.openai_compat import (
+    EMPTY_FALLBACK_TEXT,
     build_openai_response_object,
     gemini_response_to_openai,
     gemini_response_to_openai_responses,
@@ -160,11 +163,6 @@ async def _sse_json(
                         yield event
 
 
-EMPTY_FALLBACK_TEXT = (
-    "（上游这次没有返回内容：常见于模型侧安全拦截或空候选。"
-    "若开启了自动重试，网关已按设定次数重试；若仍为空请直接重发，或改用 -假流式 变体/其他模型。）"
-)
-
 _EMPTY_RECOVERY_ROUNDS = 2
 _SSE_KEEPALIVE_INTERVAL_SECONDS = 1.0
 _NONSTREAM_KEEPALIVE_INTERVAL_SECONDS = 10.0
@@ -263,7 +261,10 @@ async def _execute_openai_nonstream_response(
             if disconnected:
                 return Response(status_code=499)
             raise
-        except TimeoutError:
+        except TimeoutError as exc:
+            if wait_task.done():
+                sync_attempt_account_from_task(replay_entry.bg_task)
+                return _error_from_exc(exc, request)
             logger.info(
                 "Cache Replay OpenAI 非流式等待超过 %.0fs，激活 HTTP 换行保活流: path=%s, model=%s",
                 keepalive_interval,
@@ -365,7 +366,10 @@ async def _execute_openai_nonstream_response(
         if disconnected:
             return Response(status_code=499)
         raise
-    except TimeoutError:
+    except TimeoutError as exc:
+        if work_task.done():
+            sync_attempt_account_from_task(work_task)
+            return _error_from_exc(exc, request)
         logger.info(
             "OpenAI 非流式请求耗时超过 %.0fs，激活 HTTP 换行保活流: path=%s, model=%s",
             keepalive_interval,
@@ -1817,6 +1821,82 @@ def _build_responses_stream_response(
             yield _emit("error", {"error": err_payload})
             return
 
+        if not output_items:
+            logger.warning(
+                "Responses 真流式上游空响应，返回兜底提示: model=%s", requested_model
+            )
+            fallback_msg_id = f"msg_{uuid.uuid4().hex[:24]}"
+            fallback_idx = len(output_items)
+            fallback_in_progress = {
+                "id": fallback_msg_id,
+                "type": "message",
+                "status": "in_progress",
+                "role": "assistant",
+                "content": [],
+            }
+            output_items.append(fallback_in_progress)
+            yield _emit(
+                "response.output_item.added",
+                {"output_index": fallback_idx, "item": fallback_in_progress},
+            )
+            yield _emit(
+                "response.content_part.added",
+                {
+                    "item_id": fallback_msg_id,
+                    "output_index": fallback_idx,
+                    "content_index": 0,
+                    "part": {
+                        "type": "output_text",
+                        "text": "",
+                        "annotations": [],
+                    },
+                },
+            )
+            yield _emit(
+                "response.output_text.delta",
+                {
+                    "item_id": fallback_msg_id,
+                    "output_index": fallback_idx,
+                    "content_index": 0,
+                    "delta": EMPTY_FALLBACK_TEXT,
+                },
+            )
+            yield _emit(
+                "response.output_text.done",
+                {
+                    "item_id": fallback_msg_id,
+                    "output_index": fallback_idx,
+                    "content_index": 0,
+                    "text": EMPTY_FALLBACK_TEXT,
+                },
+            )
+            fallback_part = {
+                "type": "output_text",
+                "text": EMPTY_FALLBACK_TEXT,
+                "annotations": [],
+            }
+            yield _emit(
+                "response.content_part.done",
+                {
+                    "item_id": fallback_msg_id,
+                    "output_index": fallback_idx,
+                    "content_index": 0,
+                    "part": fallback_part,
+                },
+            )
+            fallback_done = {
+                "id": fallback_msg_id,
+                "type": "message",
+                "status": "completed",
+                "role": "assistant",
+                "content": [fallback_part],
+            }
+            output_items[fallback_idx] = fallback_done
+            yield _emit(
+                "response.output_item.done",
+                {"output_index": fallback_idx, "item": fallback_done},
+            )
+
         is_truncated = final_finish_reason == "length"
         final_resp = build_openai_response_object(
             response_id=response_id,
@@ -2777,6 +2857,22 @@ async def images_generations(
     prompt = payload.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip():
         return _error_response(400, "prompt 不能为空", request=request)
+
+    raw_n = payload.get("n")
+    if raw_n is not None:
+        if isinstance(raw_n, bool) or not isinstance(raw_n, int) or raw_n < 1:
+            return _error_response(
+                400,
+                "参数 n 必须是正整数（当前仅支持 n=1）",
+                request=request,
+            )
+        if raw_n > 1:
+            return _error_response(
+                400,
+                f"当前图片生成接口一次仅支持生成 1 张图片（收到 n={raw_n}），请将 n 设为 1 或分多次调用",
+                request=request,
+            )
+
     requested_model = str(payload.get("model") or DEFAULT_IMAGE_MODEL)
     activity_log.set_request_context(
         protocol="openai",
@@ -2800,7 +2896,9 @@ async def images_generations(
     model_id = resolve_model_id(base_hint)
 
     from aistudio_api.application.enhancements import (
+        IMAGE_ASPECT_RATIOS_STANDARD,
         apply_flags_to_request,
+        get_image_model_capabilities,
         normalize_image_aspect_ratio,
         normalize_image_size,
     )
@@ -2810,6 +2908,72 @@ async def images_generations(
     raw_size = payload.get("image_size") or payload.get("imageSize")
     norm_ratio = normalize_image_aspect_ratio(raw_ratio)
     norm_size = normalize_image_size(raw_size)
+
+    # OpenAI 标准 size 参数（如 "1024x1024"、"1792x1024"、"2048x2048"、"auto"）：
+    # 映射到模型支持的最接近宽高比，长边 >= 2048 时自动升级画质档位（显式 aspect_ratio / image_size 优先）
+    raw_openai_size = payload.get("size")
+    if raw_openai_size is not None:
+        if not isinstance(raw_openai_size, str) or not raw_openai_size.strip():
+            return _error_response(
+                400,
+                "无效的 size 参数，请使用 WxH 格式（如 1024x1024、1792x1024、2048x2048）或 auto",
+                request=request,
+            )
+        size_text = raw_openai_size.strip()
+        size_lower = size_text.lower()
+        if size_lower not in ("auto", "default"):
+            direct_res = normalize_image_size(size_text)
+            direct_ratio = normalize_image_aspect_ratio(size_text)
+            if direct_res is not None and direct_res != "auto":
+                if norm_size is None:
+                    norm_size = direct_res
+            elif direct_ratio is not None and direct_ratio != "auto":
+                if norm_ratio is None:
+                    norm_ratio = direct_ratio
+            else:
+                m_dim = re.fullmatch(r"(\d+)\s*[x×]\s*(\d+)", size_lower)
+                if not m_dim:
+                    return _error_response(
+                        400,
+                        f"无效的 size 参数: {size_text}，请使用 WxH 格式（如 1024x1024、1792x1024）或 auto",
+                        request=request,
+                    )
+                width, height = int(m_dim.group(1)), int(m_dim.group(2))
+                if width <= 0 or height <= 0:
+                    return _error_response(
+                        400,
+                        f"size 的宽高必须大于 0: {size_text}",
+                        request=request,
+                    )
+                caps = get_image_model_capabilities(model_id)
+                supported_ratios = [
+                    str(r)
+                    for r in (caps.get("aspect_ratios") or IMAGE_ASPECT_RATIOS_STANDARD)
+                    if ":" in str(r)
+                ]
+                if norm_ratio is None and supported_ratios:
+                    target_log = math.log(width / height)
+                    best_ratio = supported_ratios[0]
+                    best_dist = float("inf")
+                    for cand in supported_ratios:
+                        rw_s, rh_s = cand.split(":", 1)
+                        cand_log = math.log(int(rw_s) / int(rh_s))
+                        dist = abs(target_log - cand_log)
+                        if dist < best_dist:
+                            best_dist = dist
+                            best_ratio = cand
+                    norm_ratio = best_ratio
+                if norm_size is None:
+                    supported_res = [str(r) for r in (caps.get("resolutions") or [])]
+                    max_dim = max(width, height)
+                    if max_dim >= 4096:
+                        if "4K" in supported_res:
+                            norm_size = "4K"
+                        elif "2K" in supported_res:
+                            norm_size = "2K"
+                    elif max_dim >= 2048 and "2K" in supported_res:
+                        norm_size = "2K"
+
     if norm_ratio is not None:
         img_cfg["aspectRatio"] = norm_ratio
     if norm_size is not None:

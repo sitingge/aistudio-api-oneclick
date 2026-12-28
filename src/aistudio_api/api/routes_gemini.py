@@ -142,7 +142,20 @@ async def generate_content(
             if disconnected:
                 return Response(status_code=499)
             raise
-        except TimeoutError:
+        except TimeoutError as exc:
+            if wait_task.done():
+                from fastapi import HTTPException
+
+                from aistudio_api.infrastructure.utils.attempt_context import (
+                    sync_attempt_account_from_task,
+                )
+
+                sync_attempt_account_from_task(replay_entry.bg_task)
+                code, msg, status_str = classify_gemini_error_payload(exc)
+                raise HTTPException(
+                    status_code=code,
+                    detail={"message": msg, "type": status_str},
+                ) from exc
             logger.info(
                 "Cache Replay 非流式等待超过 10s，激活 HTTP 换行保活流: model=%s",
                 model_path,
@@ -323,7 +336,7 @@ async def count_tokens(
     resolved_policy_model = await resolve_model_path(
         flags.model_hint or model_path, client
     )
-    enforce_api_key_policy(request, resolved_policy_model, consume=True)
+    enforce_api_key_policy(request, resolved_policy_model, consume=False)
     return await handle_gemini_count_tokens(model_path, req, client)
 
 

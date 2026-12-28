@@ -7,17 +7,23 @@
  * 3. 支持网关下发 config_updated 指令立即重建定时器，以及关闭自动续期时暂停定时推送。
  */
 
+const extApi = typeof browser !== 'undefined' && browser?.runtime ? browser : chrome
+
 const TARGET_PG_URL = 'https://aistudio.google.com/prompts/new_chat'
 const TARGET_PG_REFRESH_URL = 'https://aistudio.google.com/prompts/new_chat?temporary=true'
 const DEFAULT_BASE_URL = 'http://127.0.0.1:8080'
 const ALARM_SYNC = 'aistudio-pg-periodic-sync'
 const ALARM_KEEPALIVE = 'aistudio-pg-bridge-keepalive'
 const DEFAULT_INTERVAL_MINUTES = 30
-const EXTENSION_VERSION = '2.3.6'
+const EXTENSION_VERSION = '2.3.7'
 const PASSIVE_MIN_COOLDOWN_MS = 60_000
+const REMOTE_AUTH_RETRY_INTERVAL_MS = 30 * 60 * 1000
 
 let pollLoopRunning = false
 let remoteAuthPaused = false
+let remoteAuthPausedAt = 0
+let remoteAuthStateLoaded = false
+let remoteAuthLoadPromise = null
 let passiveSyncTimer = null
 let passiveSyncReason = ''
 let lastPassivePushAt = 0
@@ -66,27 +72,88 @@ function buildGatewayHeaders(settings, extra = {}) {
   return headers
 }
 
+async function loadRemoteAuthPauseState() {
+  if (remoteAuthStateLoaded) {
+    return { paused: remoteAuthPaused, pausedAt: remoteAuthPausedAt }
+  }
+  if (!remoteAuthLoadPromise) {
+    remoteAuthLoadPromise = (async () => {
+      try {
+        const stored = await extApi.storage.local.get([
+          'remoteAuthPaused',
+          'remoteAuthPausedAt',
+        ])
+        remoteAuthPaused = Boolean(stored.remoteAuthPaused)
+        const ts = Number(stored.remoteAuthPausedAt || 0)
+        remoteAuthPausedAt = Number.isFinite(ts) && ts > 0 ? ts : 0
+        if (remoteAuthPaused && !remoteAuthPausedAt) {
+          remoteAuthPausedAt = Date.now()
+          await Promise.resolve(extApi.storage.local.set({ remoteAuthPausedAt })).catch(() => {})
+        }
+      } catch {
+        // 忽略读取异常
+      } finally {
+        remoteAuthStateLoaded = true
+      }
+      return { paused: remoteAuthPaused, pausedAt: remoteAuthPausedAt }
+    })()
+  }
+  return remoteAuthLoadPromise
+}
+
+async function shouldSkipDueToRemoteAuthPause(settings, { allowPeriodicRetry = false } = {}) {
+  await loadRemoteAuthPauseState()
+  if (settings.isLocal) {
+    if (remoteAuthPaused) {
+      await setRemoteAuthPaused(false)
+    }
+    return false
+  }
+  if (!settings.remotePassword) {
+    return true
+  }
+  if (!remoteAuthPaused) {
+    return false
+  }
+  if (allowPeriodicRetry) {
+    const now = Date.now()
+    if (now - remoteAuthPausedAt >= REMOTE_AUTH_RETRY_INTERVAL_MS) {
+      // 先刷新时间戳，避免并发入口在同一轮同时触发多次试探请求
+      remoteAuthPausedAt = now
+      await Promise.resolve(extApi.storage.local.set({ remoteAuthPausedAt: now })).catch(() => {})
+      return false
+    }
+  }
+  return true
+}
+
 async function setRemoteAuthPaused(paused, message = '') {
   remoteAuthPaused = Boolean(paused)
+  remoteAuthStateLoaded = true
   if (remoteAuthPaused) {
+    const now = Date.now()
+    remoteAuthPausedAt = now
     pollLoopRunning = false
     const errMsg =
       message ||
-      '向其他设备推送 Cookie 必须填写正确的目标网关管理密码（已暂停同步，修改密码或改回本机地址后自动恢复）'
-    await chrome.storage.local.set({
+      '向其他设备推送 Cookie 必须填写正确的目标网关管理密码（已暂停同步，修改密码、改回本机地址或 30 分钟后自动重试）'
+    await extApi.storage.local.set({
       remoteAuthPaused: true,
+      remoteAuthPausedAt: now,
       remoteAuthError: errMsg,
       lastResult: {
         ok: false,
         loggedIn: true,
-        at: Date.now(),
+        at: now,
         message: errMsg,
       },
     })
     await updateBadge('!', '#dc2626')
   } else {
-    await chrome.storage.local.set({
+    remoteAuthPausedAt = 0
+    await extApi.storage.local.set({
       remoteAuthPaused: false,
+      remoteAuthPausedAt: 0,
       remoteAuthError: '',
     })
   }
@@ -96,7 +163,7 @@ async function triggerExtensionReload(cmd = {}) {
   const target = String(cmd?.target_version || '').trim()
   const force = Boolean(cmd?.force)
   try {
-    const stored = await chrome.storage.local.get(['lastAutoReload'])
+    const stored = await extApi.storage.local.get(['lastAutoReload'])
     const prev = stored.lastAutoReload
     if (
       !force &&
@@ -106,7 +173,7 @@ async function triggerExtensionReload(cmd = {}) {
     ) {
       return
     }
-    await chrome.storage.local.set({
+    await extApi.storage.local.set({
       lastAutoReload: { target, at: Date.now() },
     })
   } catch {
@@ -143,12 +210,12 @@ function defaultBrowserLabel() {
 }
 
 async function ensureIdentity() {
-  const stored = await chrome.storage.local.get(['instanceId', 'browserLabel'])
+  const stored = await extApi.storage.local.get(['instanceId', 'browserLabel'])
   let instanceId = stored.instanceId
   if (!instanceId) {
     const rnd = crypto.randomUUID ? crypto.randomUUID().replace(/-/g, '').slice(0, 12) : `${Date.now().toString(36)}`
     instanceId = `br_${rnd}`
-    await chrome.storage.local.set({ instanceId })
+    await extApi.storage.local.set({ instanceId })
   }
   const browserLabel = stored.browserLabel ? String(stored.browserLabel).trim() : defaultBrowserLabel()
   return {
@@ -159,7 +226,7 @@ async function ensureIdentity() {
 }
 
 async function getSettings() {
-  const stored = await chrome.storage.local.get([
+  const stored = await extApi.storage.local.get([
     'baseUrl',
     'endpoint',
     'remotePassword',
@@ -266,7 +333,7 @@ function hasCoreLoginCookies(items) {
 async function collectGooglePgCookies({ allStores = false } = {}) {
   const storeIds = new Set()
   try {
-    const stores = await chrome.cookies.getAllCookieStores()
+    const stores = await extApi.cookies.getAllCookieStores()
     for (const s of stores || []) {
       if (s && s.id) storeIds.add(String(s.id))
     }
@@ -280,7 +347,7 @@ async function collectGooglePgCookies({ allStores = false } = {}) {
   let preferredStoreIds = [...storeIds]
   const extraPgUrls = new Set([TARGET_PG_URL])
   try {
-    const pgTabs = await chrome.tabs.query({ url: 'https://aistudio.google.com/*' })
+    const pgTabs = await extApi.tabs.query({ url: 'https://aistudio.google.com/*' })
     const tabStores = pgTabs
       .map((t) => (t.cookieStoreId ? String(t.cookieStoreId) : null))
       .filter(Boolean)
@@ -303,7 +370,7 @@ async function collectGooglePgCookies({ allStores = false } = {}) {
     for (const pgUrl of extraPgUrls) {
       try {
         rawLists.push(
-          await chrome.cookies.getAll({
+          await extApi.cookies.getAll({
             url: pgUrl,
             storeId,
             partitionKey: {},
@@ -314,7 +381,7 @@ async function collectGooglePgCookies({ allStores = false } = {}) {
       }
       try {
         rawLists.push(
-          await chrome.cookies.getAll({
+          await extApi.cookies.getAll({
             url: pgUrl,
             storeId,
           }),
@@ -327,7 +394,7 @@ async function collectGooglePgCookies({ allStores = false } = {}) {
     const preliminary = rawLists.flat()
     if (!hasCoreLoginCookies(preliminary)) {
       try {
-        const domainCookies = await chrome.cookies.getAll({ domain: 'google.com', storeId })
+        const domainCookies = await extApi.cookies.getAll({ domain: 'google.com', storeId })
         rawLists.push(
           (domainCookies || []).filter((c) => {
             const d = (c?.domain || '').toLowerCase()
@@ -371,9 +438,9 @@ async function collectGooglePgCookies({ allStores = false } = {}) {
 
 async function updateBadge(text, color) {
   try {
-    await chrome.action.setBadgeText({ text: text || '' })
+    await extApi.action.setBadgeText({ text: text || '' })
     if (text && color) {
-      await chrome.action.setBadgeBackgroundColor({ color })
+      await extApi.action.setBadgeBackgroundColor({ color })
     }
   } catch {
     // 忽略图标更新异常
@@ -430,6 +497,7 @@ function isPassiveSyncReason(reason) {
 }
 
 async function pushCookiesToGateway(reason = 'manual', requestId = null) {
+  await loadRemoteAuthPauseState()
   const passive = isPassiveSyncReason(reason) && !requestId
   const [settings, identity, items] = await Promise.all([
     getSettings(),
@@ -442,7 +510,7 @@ async function pushCookiesToGateway(reason = 'manual', requestId = null) {
       await setRemoteAuthPaused(true, '向其他设备推送 Cookie 必须先填写目标网关的管理密码')
       return { ok: false, skipped: true, remoteAuthPaused: true }
     }
-    if (passive && remoteAuthPaused) {
+    if (passive && (await shouldSkipDueToRemoteAuthPause(settings, { allowPeriodicRetry: false }))) {
       return { ok: false, skipped: true, remoteAuthPaused: true }
     }
   } else if (remoteAuthPaused) {
@@ -472,7 +540,7 @@ async function pushCookiesToGateway(reason = 'manual', requestId = null) {
       message: `当前浏览器尚未登录 Google AI Studio (PG)（已读取 ${items.length} 项，缺 SAPISID/SID）`,
       updatedCount: 0,
     }
-    await chrome.storage.local.set({ lastResult: info })
+    await extApi.storage.local.set({ lastResult: info })
     await updateBadge('!', '#d97706')
     if (requestId) {
       await reportRefreshResult(requestId, false, false, '浏览器未登录 Google AI Studio')
@@ -519,7 +587,7 @@ async function pushCookiesToGateway(reason = 'manual', requestId = null) {
         )
         return { ok: false, status: resp.status, remoteAuthPaused: true, error: errText }
       }
-      await chrome.storage.local.set({
+      await extApi.storage.local.set({
         lastResult: {
           ok: false,
           loggedIn: true,
@@ -532,6 +600,7 @@ async function pushCookiesToGateway(reason = 'manual', requestId = null) {
     }
     if (remoteAuthPaused) {
       await setRemoteAuthPaused(false)
+      startLongPollLoop().catch(() => {})
     }
 
     const data = await resp.json()
@@ -555,7 +624,7 @@ async function pushCookiesToGateway(reason = 'manual', requestId = null) {
           ? '已读取 PG Cookie，但该浏览器账号尚未入池（可点「一键导入全部」加入）'
           : data.message || '同步完成'
 
-    await chrome.storage.local.set({
+    await extApi.storage.local.set({
       lastResult: {
         ok: true,
         loggedIn: true,
@@ -570,7 +639,7 @@ async function pushCookiesToGateway(reason = 'manual', requestId = null) {
     await updateBadge(updatedCount > 0 ? 'OK' : '', updatedCount > 0 ? '#0d9488' : '#64748b')
     return { ok: true, data }
   } catch (err) {
-    await chrome.storage.local.set({
+    await extApi.storage.local.set({
       gatewayReachable: false,
       lastResult: {
         ok: false,
@@ -591,6 +660,7 @@ async function importAllCookiesToGateway({
   namePrefix = 'Google Account',
   group = 'default',
 } = {}) {
+  await loadRemoteAuthPauseState()
   const [settings, identity] = await Promise.all([getSettings(), ensureIdentity()])
   const { baseUrl } = settings
   if (!settings.isLocal && !settings.remotePassword) {
@@ -617,7 +687,7 @@ async function importAllCookiesToGateway({
       message: '当前浏览器尚未登录 Google AI Studio (PG)',
       updatedCount: 0,
     }
-    await chrome.storage.local.set({ lastResult: info })
+    await extApi.storage.local.set({ lastResult: info })
     await updateBadge('!', '#d97706')
     if (requestId) {
       await reportRefreshResult(requestId, false, false, '浏览器未登录 Google AI Studio')
@@ -652,11 +722,12 @@ async function importAllCookiesToGateway({
     }
     if (remoteAuthPaused) {
       await setRemoteAuthPaused(false)
+      startLongPollLoop().catch(() => {})
     }
     const data = await resp.json()
     skippedUnmatchedAnchor = ''
     lastPushedFingerprint = ''
-    await chrome.storage.local.set({
+    await extApi.storage.local.set({
       lastResult: {
         ok: Boolean(data.ok),
         loggedIn: true,
@@ -670,7 +741,7 @@ async function importAllCookiesToGateway({
     await updateBadge('OK', '#0d9488')
     return { ok: true, data }
   } catch (err) {
-    await chrome.storage.local.set({ gatewayReachable: false })
+    await extApi.storage.local.set({ gatewayReachable: false })
     await updateBadge('', '#64748b')
     return { ok: false, offline: true, error: String(err) }
   }
@@ -708,7 +779,7 @@ function waitForTabComplete(tabId, timeoutMs = 20000, { expectReload = false } =
     const finish = (timedOut) => {
       if (settled) return
       settled = true
-      chrome.tabs.onUpdated.removeListener(onUpdated)
+      extApi.tabs.onUpdated.removeListener(onUpdated)
       clearTimeout(timer)
       resolve({ timedOut })
     }
@@ -729,9 +800,9 @@ function waitForTabComplete(tabId, timeoutMs = 20000, { expectReload = false } =
       }
     }
     const timer = setTimeout(() => finish(true), timeoutMs)
-    chrome.tabs.onUpdated.addListener(onUpdated)
+    extApi.tabs.onUpdated.addListener(onUpdated)
     if (!expectReload) {
-      chrome.tabs
+      extApi.tabs
         .get(tabId)
         .then((t) => {
           if (t && t.status === 'complete' && isFinalPgUrl(t.url || '')) {
@@ -786,13 +857,13 @@ async function performSilentPgRefresh({ forceTab = false, reason = 'refresh', re
       // 2. 绝不调用 tabs.update({ active: true }) 或 windows.update({ focused: true })；
       // 3. 若归属浏览器当前未打开任何 PG 标签页，则在归属浏览器已有窗口里后台新建一个 PG 标签页（active: false）并保留，
       //    不秒关标签页（既避免“秒开秒关”触发风控，后续续票也能直接复用该 PG 标签页）。
-      const existingTabs = await chrome.tabs
+      const existingTabs = await extApi.tabs
         .query({ url: 'https://aistudio.google.com/*' })
         .catch(() => [])
       if (existingTabs && existingTabs.length > 0) {
         let focusedWinId = null
-        if (chrome.windows?.getAll) {
-          const wins = await chrome.windows.getAll({ windowTypes: ['normal'] }).catch(() => [])
+        if (extApi.windows?.getAll) {
+          const wins = await extApi.windows.getAll({ windowTypes: ['normal'] }).catch(() => [])
           const focused = (wins || []).find((w) => w && w.focused && typeof w.id === 'number')
           if (focused) focusedWinId = focused.id
         }
@@ -809,7 +880,7 @@ async function performSilentPgRefresh({ forceTab = false, reason = 'refresh', re
           silentTempTabIds.add(watchedTabId)
           // 关键：先挂监听（expectReload=true），再执行 reload，避免读到旧页面 status='complete' 提前返回
           const loadPromise = waitForTabComplete(watchedTabId, 20000, { expectReload: true })
-          await chrome.tabs.reload(watchedTabId)
+          await extApi.tabs.reload(watchedTabId)
           await loadPromise
           await waitForCookieRotation(beforeFingerprint, 8000)
         }
@@ -819,8 +890,8 @@ async function performSilentPgRefresh({ forceTab = false, reason = 'refresh', re
           active: false,
           pinned: false,
         }
-        if (chrome.windows?.getAll) {
-          const wins = await chrome.windows.getAll({ windowTypes: ['normal'] }).catch(() => [])
+        if (extApi.windows?.getAll) {
+          const wins = await extApi.windows.getAll({ windowTypes: ['normal'] }).catch(() => [])
           if (!wins || wins.length === 0) {
             return await pushCookiesToGateway(reason, requestId)
           }
@@ -830,7 +901,7 @@ async function performSilentPgRefresh({ forceTab = false, reason = 'refresh', re
             createOpts.windowId = targetWin.id
           }
         }
-        const created = await chrome.tabs.create(createOpts)
+        const created = await extApi.tabs.create(createOpts)
         const createdTabId = created?.id ?? null
         if (createdTabId !== null) {
           watchedTabId = createdTabId
@@ -854,12 +925,16 @@ async function performSilentPgRefresh({ forceTab = false, reason = 'refresh', re
 }
 
 async function resolveIntervalAndEnsureAlarm(forceReset = false) {
+  await loadRemoteAuthPauseState()
   const settings = await getSettings()
   const { baseUrl } = settings
   let effectiveMinutes = settings.intervalMinutes
   let autoEnabled = settings.autoEnabled
 
-  if (settings.isLocal || settings.remotePassword) {
+  const skipDueToPause = await shouldSkipDueToRemoteAuthPause(settings, {
+    allowPeriodicRetry: false,
+  })
+  if (!skipDueToPause && (settings.isLocal || settings.remotePassword)) {
     try {
       const resp = await fetch(`${baseUrl}/pool/extension/config`, {
         method: 'GET',
@@ -879,7 +954,7 @@ async function resolveIntervalAndEnsureAlarm(forceReset = false) {
         if (mins >= 1 && mins <= 240) {
           effectiveMinutes = mins
         }
-        await chrome.storage.local.set({
+        await extApi.storage.local.set({
           intervalMinutes: effectiveMinutes,
           autoEnabled,
           gatewayReachable: true,
@@ -891,32 +966,39 @@ async function resolveIntervalAndEnsureAlarm(forceReset = false) {
   }
 
   if (!autoEnabled) {
-    await chrome.alarms.clear(ALARM_SYNC)
+    await extApi.alarms.clear(ALARM_SYNC)
   } else {
-    const existing = await chrome.alarms.get(ALARM_SYNC)
+    const existing = await extApi.alarms.get(ALARM_SYNC)
     const changed = !existing || Math.abs((existing.periodInMinutes || 0) - effectiveMinutes) > 0.01
     if (forceReset || changed) {
       // 关键：delayInMinutes 必须等于 effectiveMinutes，不能写 1，否则每次触发后会变成 1 分钟无限续期
-      await chrome.alarms.create(ALARM_SYNC, {
+      await extApi.alarms.create(ALARM_SYNC, {
         periodInMinutes: effectiveMinutes,
         delayInMinutes: effectiveMinutes,
       })
     }
   }
 
-  const keepaliveExisting = await chrome.alarms.get(ALARM_KEEPALIVE)
+  const keepaliveExisting = await extApi.alarms.get(ALARM_KEEPALIVE)
   if (!keepaliveExisting) {
-    await chrome.alarms.create(ALARM_KEEPALIVE, { periodInMinutes: 0.5 })
+    try {
+      await extApi.alarms.create(ALARM_KEEPALIVE, { periodInMinutes: 0.5 })
+    } catch {
+      // 部分 Firefox ESR 版本要求 periodInMinutes >= 1
+      await extApi.alarms.create(ALARM_KEEPALIVE, { periodInMinutes: 1 })
+    }
   }
   return effectiveMinutes
 }
 
-async function startLongPollLoop() {
+async function startLongPollLoop({ allowPeriodicRetry = false } = {}) {
   if (pollLoopRunning) return
+  await loadRemoteAuthPauseState()
   const preSettings = await getSettings()
-  if (!preSettings.isLocal && (!preSettings.remotePassword || remoteAuthPaused)) {
+  if (await shouldSkipDueToRemoteAuthPause(preSettings, { allowPeriodicRetry })) {
     return
   }
+  let retryingPausedAuth = !preSettings.isLocal && remoteAuthPaused
   pollLoopRunning = true
   try {
     while (pollLoopRunning) {
@@ -930,8 +1012,9 @@ async function startLongPollLoop() {
           await setRemoteAuthPaused(true, '向其他设备推送 Cookie 必须先填写目标网关的管理密码')
           break
         }
-        if (remoteAuthPaused) break
+        if (remoteAuthPaused && !retryingPausedAuth) break
       } else if (remoteAuthPaused) {
+        retryingPausedAuth = false
         await setRemoteAuthPaused(false)
       }
       try {
@@ -957,13 +1040,16 @@ async function startLongPollLoop() {
           break
         }
         if (!resp.ok) {
+          if (retryingPausedAuth) break
           await sleep(5000)
           continue
         }
-        if (remoteAuthPaused) {
+        if (remoteAuthPaused || retryingPausedAuth) {
+          retryingPausedAuth = false
           await setRemoteAuthPaused(false)
+          resolveIntervalAndEnsureAlarm(false).catch(() => {})
         }
-        await chrome.storage.local.set({ gatewayReachable: true })
+        await extApi.storage.local.set({ gatewayReachable: true })
         const cmd = await resp.json()
         if (cmd && cmd.reload_extension) {
           await triggerExtensionReload(cmd)
@@ -989,7 +1075,8 @@ async function startLongPollLoop() {
           }
         }
       } catch {
-        await chrome.storage.local.set({ gatewayReachable: false })
+        await extApi.storage.local.set({ gatewayReachable: false })
+        if (retryingPausedAuth) break
         await sleep(5000)
       }
     }
@@ -1009,8 +1096,8 @@ function schedulePassiveSync(reason, delayMs = 15000) {
   }, delayMs)
 }
 
-if (chrome.cookies?.onChanged) {
-  chrome.cookies.onChanged.addListener((changeInfo) => {
+if (extApi.cookies?.onChanged) {
+  extApi.cookies.onChanged.addListener((changeInfo) => {
     const c = changeInfo.cookie
     if (!c || changeInfo.removed) return
     const dom = (c.domain || '').toLowerCase()
@@ -1030,8 +1117,8 @@ if (chrome.cookies?.onChanged) {
   })
 }
 
-if (chrome.tabs?.onUpdated) {
-  chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+if (extApi.tabs?.onUpdated) {
+  extApi.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     if (silentTempTabIds.has(tabId)) return
     if (changeInfo.status !== 'complete') return
     const url = tab?.url || ''
@@ -1041,23 +1128,28 @@ if (chrome.tabs?.onUpdated) {
   })
 }
 
-chrome.runtime.onInstalled.addListener(async () => {
+extApi.runtime.onInstalled.addListener(async () => {
+  await loadRemoteAuthPauseState()
   await ensureIdentity()
   await resolveIntervalAndEnsureAlarm(true)
-  await pushCookiesToGateway('installed')
-  startLongPollLoop()
+  const settings = await getSettings()
+  if (!(await shouldSkipDueToRemoteAuthPause(settings, { allowPeriodicRetry: false }))) {
+    await pushCookiesToGateway('installed')
+  }
+  startLongPollLoop({ allowPeriodicRetry: true })
 })
 
-chrome.runtime.onStartup.addListener(async () => {
+extApi.runtime.onStartup.addListener(async () => {
+  await loadRemoteAuthPauseState()
   await ensureIdentity()
   await resolveIntervalAndEnsureAlarm(true)
   await pushCookiesToGateway('browser-startup')
-  startLongPollLoop()
+  startLongPollLoop({ allowPeriodicRetry: true })
 })
 
-chrome.alarms.onAlarm.addListener(async (alarm) => {
+extApi.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm.name === ALARM_KEEPALIVE) {
-    startLongPollLoop()
+    startLongPollLoop({ allowPeriodicRetry: true })
     return
   }
   if (alarm.name === ALARM_SYNC) {
@@ -1067,7 +1159,7 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
   }
 })
 
-chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+extApi.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   const replyErr = (err) => sendResponse({ ok: false, error: String(err?.message || err || 'unknown error') })
   if (msg?.type === 'push-now') {
     pushCookiesToGateway('popup-manual').then(sendResponse, replyErr)
@@ -1082,28 +1174,39 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true
   }
   if (msg?.type === 'status') {
-    Promise.all([
-      getSettings(),
-      ensureIdentity(),
-      chrome.storage.local.get(['lastResult', 'gatewayReachable', 'remoteAuthPaused', 'remoteAuthError']),
-      collectGooglePgCookies(),
-    ]).then(([settings, identity, state, cookies]) => {
-      const isRemotePaused = !settings.isLocal && Boolean(state.remoteAuthPaused || remoteAuthPaused || !settings.remotePassword)
-      sendResponse({
-        settings,
-        identity,
-        lastResult: state.lastResult || null,
-        gatewayReachable: Boolean(state.gatewayReachable) && !isRemotePaused,
-        remoteAuthPaused: isRemotePaused,
-        remoteAuthError: !settings.isLocal
-          ? (state.remoteAuthError || (!settings.remotePassword ? '向其他设备推送 Cookie 必须先填写目标网关的管理密码' : ''))
-          : '',
-        cookieCount: cookies.length,
-        hasLogin: hasCoreLoginCookies(cookies),
-        browser: identity.browserHint,
-        version: EXTENSION_VERSION,
-      })
-    }, replyErr)
+    loadRemoteAuthPauseState()
+      .then(() =>
+        Promise.all([
+          getSettings(),
+          ensureIdentity(),
+          extApi.storage.local.get([
+            'lastResult',
+            'gatewayReachable',
+            'remoteAuthPaused',
+            'remoteAuthPausedAt',
+            'remoteAuthError',
+          ]),
+          collectGooglePgCookies(),
+        ]),
+      )
+      .then(([settings, identity, state, cookies]) => {
+        const isRemotePaused = !settings.isLocal && Boolean(state.remoteAuthPaused || remoteAuthPaused || !settings.remotePassword)
+        sendResponse({
+          settings,
+          identity,
+          lastResult: state.lastResult || null,
+          gatewayReachable: Boolean(state.gatewayReachable) && !isRemotePaused,
+          remoteAuthPaused: isRemotePaused,
+          remoteAuthPausedAt: Number(state.remoteAuthPausedAt || remoteAuthPausedAt || 0),
+          remoteAuthError: !settings.isLocal
+            ? (state.remoteAuthError || (!settings.remotePassword ? '向其他设备推送 Cookie 必须先填写目标网关的管理密码' : ''))
+            : '',
+          cookieCount: cookies.length,
+          hasLogin: hasCoreLoginCookies(cookies),
+          browser: identity.browserHint,
+          version: EXTENSION_VERSION,
+        })
+      }, replyErr)
     return true
   }
   if (msg?.type === 'save-settings') {
@@ -1117,9 +1220,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return true
     }
     remoteAuthPaused = false
-    chrome.storage.local
-      .set({ baseUrl, remotePassword, browserLabel, remoteAuthPaused: false, remoteAuthError: '' })
-      .then(() => chrome.storage.local.remove(['webPassword', 'authPaused', 'authError']).catch(() => {}))
+    remoteAuthPausedAt = 0
+    remoteAuthStateLoaded = true
+    extApi.storage.local
+      .set({
+        baseUrl,
+        remotePassword,
+        browserLabel,
+        remoteAuthPaused: false,
+        remoteAuthPausedAt: 0,
+        remoteAuthError: '',
+      })
+      .then(() => extApi.storage.local.remove(['webPassword', 'authPaused', 'authError']).catch(() => {}))
       .then(() => resolveIntervalAndEnsureAlarm(true))
       .then(() => {
         startLongPollLoop()
@@ -1131,9 +1243,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   return false
 })
 
-// 清理旧版残留暂停态；本机直连地址立即免密启动，远程地址按需校验远程管理密码
-chrome.storage.local.remove(['authPaused', 'authError']).catch(() => {})
-ensureIdentity()
-  .then(() => resolveIntervalAndEnsureAlarm(false))
-  .catch(() => {})
-startLongPollLoop()
+// 清理旧版残留暂停态；先从 storage 恢复远程鉴权暂停态，再决定是否启动长轮询（避免后台重启后继续用错密码请求）
+;(async () => {
+  await extApi.storage.local.remove(['authPaused', 'authError']).catch(() => {})
+  await loadRemoteAuthPauseState()
+  await ensureIdentity().catch(() => {})
+  await resolveIntervalAndEnsureAlarm(false).catch(() => {})
+  await startLongPollLoop({ allowPeriodicRetry: true })
+})()
