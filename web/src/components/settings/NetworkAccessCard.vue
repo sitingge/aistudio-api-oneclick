@@ -4,13 +4,16 @@ import { poolApi } from '@/api/pool.ts'
 import { systemApi } from '@/api/system.ts'
 import { useClipboard } from '@/composables/useClipboard.ts'
 import { useToastStore } from '@/stores/toast.ts'
-import type { NetworkAccessConfig, NetworkInfoResponse } from '@/types/pool.ts'
+import Modal from '@/components/ui/Modal.vue'
+import type { ExtensionSyncStatus, NetworkAccessConfig, NetworkInfoResponse } from '@/types/pool.ts'
 import type { ServerListenConfig } from '@/types/system.ts'
 import {
+  AlertTriangle,
   Check,
   Copy,
   Globe,
   Network,
+  Puzzle,
   RefreshCw,
   Save,
   Server,
@@ -29,6 +32,23 @@ const editListenHost = ref('0.0.0.0')
 const editListenPort = ref<number>(8080)
 const savingServer = ref(false)
 const restartingServer = ref(false)
+const extStatus = ref<ExtensionSyncStatus | null>(null)
+const extPortModalOpen = ref(false)
+const extPortNotice = ref<{
+  oldPort: number
+  newPort: number
+  restarting: boolean
+  pendingRedirectUrl: string | null
+  pendingReload: boolean
+  restartStartedAt: number
+}>({
+  oldPort: 8080,
+  newPort: 8080,
+  restarting: false,
+  pendingRedirectUrl: null,
+  pendingReload: false,
+  restartStartedAt: 0,
+})
 const activeMode = ref<'lan' | 'public' | 'domain'>('lan')
 const customPublicHost = ref('')
 const customDomain = ref('')
@@ -239,6 +259,55 @@ async function loadServerListenConfig() {
   }
 }
 
+async function loadExtensionStatus(): Promise<ExtensionSyncStatus | null> {
+  try {
+    const status = await poolApi.extensionStatus()
+    extStatus.value = status
+    return status
+  } catch {
+    return extStatus.value
+  }
+}
+
+function isUsingExtensionMode(status: ExtensionSyncStatus | null): boolean {
+  if (!status) return false
+  return Boolean(
+    status.consent === 'accepted' ||
+      status.connected ||
+      (status.connected_count ?? 0) > 0,
+  )
+}
+
+function schedulePostRestartNavigation(targetUrl: string | null, shouldReload: boolean, startedAt: number) {
+  const elapsed = Date.now() - startedAt
+  const delay = Math.max(0, 2800 - elapsed)
+  if (targetUrl) {
+    setTimeout(() => {
+      window.location.href = targetUrl
+    }, delay)
+  } else if (shouldReload) {
+    setTimeout(() => {
+      window.location.reload()
+    }, delay)
+  }
+}
+
+function confirmExtPortModal() {
+  const notice = extPortNotice.value
+  extPortModalOpen.value = false
+  if (notice.restarting && (notice.pendingRedirectUrl || notice.pendingReload)) {
+    const redirectUrl = notice.pendingRedirectUrl
+    const shouldReload = notice.pendingReload
+    const startedAt = notice.restartStartedAt
+    extPortNotice.value = {
+      ...notice,
+      pendingRedirectUrl: null,
+      pendingReload: false,
+    }
+    schedulePostRestartNavigation(redirectUrl, shouldReload, startedAt)
+  }
+}
+
 async function handleSaveServerConfig(restart: boolean) {
   const targetPort = Number(editListenPort.value)
   if (!Number.isInteger(targetPort) || targetPort < 1 || targetPort > 65535) {
@@ -246,35 +315,67 @@ async function handleSaveServerConfig(restart: boolean) {
     return
   }
   const targetHost = editListenHost.value.trim() || '0.0.0.0'
+  const previousActivePort = Number(
+    serverCfg.value?.listen_port || serverCfg.value?.configured_port || port.value || 8080,
+  )
+  const previousConfiguredPort = Number(
+    serverCfg.value?.configured_port || previousActivePort,
+  )
   if (restart) {
     restartingServer.value = true
   } else {
     savingServer.value = true
   }
   try {
+    // 必须在触发重启前先读取一次扩展模式状态，避免重启瞬间接口不可达
+    const currentExtStatus = await loadExtensionStatus()
+    const usingExtension = isUsingExtensionMode(currentExtStatus)
+
     const res = await systemApi.updateServerListenConfig({
       host: targetHost,
       port: targetPort,
       restart,
     })
     serverCfg.value = res
+    const portChanged = targetPort !== previousActivePort || targetPort !== previousConfiguredPort
+
     if (res.restarting) {
+      const restartStartedAt = Date.now()
       toast.success(res.message || `已保存并正在按新端口 ${targetPort} 重启服务...`)
       const currentPort = Number(window.location.port || (window.location.protocol === 'https:' ? 443 : 80))
       const isDirectPortAccess = Boolean(window.location.port) || currentPort === (res.listen_port || 8080)
-      if (isDirectPortAccess && targetPort !== currentPort) {
-        setTimeout(() => {
-          const nextUrl = `${window.location.protocol}//${window.location.hostname}:${targetPort}${window.location.pathname}${window.location.search}`
-          window.location.href = nextUrl
-        }, 2800)
+      const nextUrl =
+        isDirectPortAccess && targetPort !== currentPort
+          ? `${window.location.protocol}//${window.location.hostname}:${targetPort}${window.location.pathname}${window.location.search}`
+          : null
+
+      if (portChanged && usingExtension) {
+        extPortNotice.value = {
+          oldPort: previousActivePort,
+          newPort: targetPort,
+          restarting: true,
+          pendingRedirectUrl: nextUrl,
+          pendingReload: !nextUrl,
+          restartStartedAt,
+        }
+        extPortModalOpen.value = true
       } else {
-        setTimeout(() => {
-          window.location.reload()
-        }, 2800)
+        schedulePostRestartNavigation(nextUrl, !nextUrl, restartStartedAt)
       }
     } else {
       toast.success(res.message || '监听配置已保存，重启网关服务后生效')
       await loadNetwork()
+      if (portChanged && usingExtension) {
+        extPortNotice.value = {
+          oldPort: previousActivePort,
+          newPort: targetPort,
+          restarting: false,
+          pendingRedirectUrl: null,
+          pendingReload: false,
+          restartStartedAt: 0,
+        }
+        extPortModalOpen.value = true
+      }
     }
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : '保存监听端口失败'
@@ -292,6 +393,7 @@ function handleCopy(text: string, key: string) {
 onMounted(() => {
   void loadNetwork()
   void loadServerListenConfig()
+  void loadExtensionStatus()
 })
 
 onBeforeUnmount(() => {
@@ -649,5 +751,69 @@ onBeforeUnmount(() => {
         <pre class="font-mono text-[11px] overflow-x-auto text-slate-200"><code>{{ curlSnippet }}</code></pre>
       </div>
     </div>
+
+    <!-- 扩展模式修改端口同步提醒弹窗 -->
+    <Modal
+      :model-value="extPortModalOpen"
+      title="请同步修改浏览器扩展端口"
+      max-width="md"
+      @update:model-value="(val) => { if (!val) confirmExtPortModal() }"
+    >
+      <div class="space-y-4 text-xs sm:text-sm">
+        <div class="rounded-xl border border-amber-200 dark:border-amber-500/40 bg-amber-50/90 dark:bg-amber-500/10 p-3.5 flex items-start gap-3">
+          <AlertTriangle class="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+          <div class="space-y-1.5 text-amber-900 dark:text-amber-200 leading-relaxed">
+            <p class="font-semibold">
+              检测到当前正在使用浏览器扩展模式，网关端口已更改为
+              <span class="font-mono px-1.5 py-0.5 rounded bg-amber-200/70 dark:bg-amber-500/30">{{ extPortNotice.newPort }}</span>
+              <span v-if="extPortNotice.oldPort !== extPortNotice.newPort" class="text-[11px] font-normal text-amber-800/80 dark:text-amber-300/80">
+                （原端口 {{ extPortNotice.oldPort }}）
+              </span>
+            </p>
+            <p class="text-xs text-amber-800 dark:text-amber-300">
+              请务必同步修改浏览器扩展里的<strong>「网关地址」</strong>端口；<strong>不修改扩展端口会导致扩展无法向网关传输 Cookie 及自动保活续期</strong>。
+            </p>
+          </div>
+        </div>
+
+        <div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/80 dark:bg-slate-800/60 p-3.5 space-y-2">
+          <div class="flex items-center justify-between gap-2">
+            <span class="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100">
+              <Puzzle class="w-3.5 h-3.5 text-brand-600 dark:text-brand-400" />
+              新的扩展网关地址（本机直连）
+            </span>
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-slate-600 bg-white dark:bg-slate-700 px-2 py-0.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:border-brand-400 cursor-pointer"
+              @click="handleCopy(`http://127.0.0.1:${extPortNotice.newPort}`, 'ext-new-port-url')"
+            >
+              <Check v-if="copied === 'ext-new-port-url'" class="w-3 h-3 text-emerald-600" />
+              <Copy v-else class="w-3 h-3" />
+              <span>{{ copied === 'ext-new-port-url' ? '已复制' : '复制地址' }}</span>
+            </button>
+          </div>
+          <div class="font-mono text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-slate-900 dark:text-slate-100 select-all">
+            http://127.0.0.1:{{ extPortNotice.newPort }}
+          </div>
+          <p class="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+            操作方法：点击浏览器右上角 <strong>「AI Studio PG · Cookie 同步」</strong> 扩展图标 → 将 <strong>网关地址</strong> 改为上方新地址 → 点击 <strong>「保存设置并测试连接」</strong>（若用其他设备推 Cookie 到本机，也请同步修改目标端口）。
+          </p>
+        </div>
+
+        <p v-if="extPortNotice.restarting" class="text-[11px] text-slate-500 dark:text-slate-400">
+          网关正在按新端口 <code class="font-mono">{{ extPortNotice.newPort }}</code> 重启，点击下方「确定」后将自动跳转到新地址。
+        </p>
+      </div>
+
+      <template #footer>
+        <button
+          type="button"
+          class="inline-flex items-center justify-center rounded-lg bg-brand-600 px-4 py-2 text-xs sm:text-sm font-semibold text-white hover:bg-brand-700 transition-colors cursor-pointer"
+          @click="confirmExtPortModal"
+        >
+          确定
+        </button>
+      </template>
+    </Modal>
   </div>
 </template>

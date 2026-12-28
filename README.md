@@ -18,8 +18,9 @@
   <a href="./CHANGELOG.md">完整更新与修复日志 (CHANGELOG)</a>
 </p>
 
-> **最近更新（2026-12-28 · `v2026.12.28.1`）** · [查看完整更新与修复日志 (CHANGELOG.md)](./CHANGELOG.md)
+> **最近更新（2026-12-28 · `v2026.12.28.2`）** · [查看完整更新与修复日志 (CHANGELOG.md)](./CHANGELOG.md)
 >
+> - **扩展模式下修改监听端口新增同步提醒弹窗（`v2026.12.28.2`）**：在 Web 控制台修改网关端口（仅保存或保存并重启）时，若当前启用了浏览器扩展模式且端口发生变化，自动弹出醒目提醒框告知同步修改扩展「网关地址」端口（不改将导致无法传输 Cookie 及自动保活），附带新地址一键复制，点「确定」后消失并继续跳转（纯手动模式不打扰；未改动 `waa-signer`，Docker 容器支持直接一键热更新）。
 > - **修复 Docker 部署 `docker compose up -d` 报 `base name (${PYTHON_IMAGE}) should not be blank` 构建失败（`v2026.12.28.1`）**：将 `Dockerfile` 中 `ARG PYTHON_IMAGE=python:3.11-slim-bookworm` 移至首个 `FROM` 之前的全局作用域（此前位于 Stage 1 内部导致 Stage 2 `FROM ${PYTHON_IMAGE}` 读到空值），并补充防回归单测；未改动 `waa-signer`，已运行的 `v2026.12.25.2+` 容器支持直接一键热更新。
 > - **Web 后台新增「隐藏原生思维链（关闭 `mode=1`，默认关闭）」开关（`v2026.12.27.2`）**：在「系统设置 → 网关增强与模型探测」新增一键开关（默认关闭，不改变其他任何规则）；开启后仅关掉发往 Google 上游思考配置里的 `mode=1` 展示开关、保留所选思考档位（`low`/`medium`/`high`/`xhigh`）与预算本身——**不影响模型内部深度思考与智力**，仅隐藏 Google 原生英文思考摘要以免抢占酒馆 RP 预设思维链；支持热生效、纳入 Cache Replay 缓存指纹并带未重启后端防呆提醒（未改动 `waa-signer`，Docker 容器支持直接一键热更新）。
 > - **回退 `gemini-4-carbon`（4c）`auto` 默认思考强度 + 补齐 OpenAI 全非流式 10s 保活心跳与 Gemini 假流式 5s 心跳（`v2026.12.27.1`）**：移除 `v2026.12.26.1` 对 `4c` 硬编码注入的 `HIGH + mode=1`（`auto` 回归 `gc[16]=None`，上游照常按默认深度思考但不外露 Google 原生思维链，彻底恢复 RP 预设思维链并避免强制 `HIGH` 静默超时；显式传参、思考后缀变体与用户规则仍优先）；为 OpenAI `/v1/chat/completions`、`/v1/responses`、`/v1/completions` 非流式补齐超过 10s 自动激活的每 10s HTTP 换行保活流（兼容断连取消与 Cache Replay 续收回放）；Gemini 原生假流式 SSE 心跳由 15s 收紧至 5s（未改动 `waa-signer`，Docker 容器支持直接一键热更新）。
