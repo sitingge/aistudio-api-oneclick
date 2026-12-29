@@ -161,7 +161,9 @@ def test_dump_request_exchange_output():
             "请求接口:     POST /v1beta/models/gemini-3.7-flash:generateContent"
             in output
         )
-        assert "Bearer secre..." in output  # 敏感 Token 适度脱敏
+        assert "Bearer ***" in output  # AUTH-04: 仅保留协议前缀，严禁泄露密钥字符
+        assert "secret1234567890" not in output
+        assert "secre" not in output
         assert "你好" in output
         assert (
             "-------------------- [响应报文转储: req_test123] --------------------"
@@ -244,7 +246,7 @@ async def test_middleware_request_dump_and_access_log():
         set_dump_requests(False)
 
 
-def test_dump_request_to_file_by_req_id(tmp_path):
+def test_dump_request_to_file_by_req_id(tmp_path, monkeypatch):
     """验证按照请求 ID 转储为独立 JSON 文件并携带所有必要完整信息。"""
     from aistudio_api.infrastructure.utils.logger import (
         get_dump_dir,
@@ -253,7 +255,8 @@ def test_dump_request_to_file_by_req_id(tmp_path):
         set_dump_to_file,
     )
 
-    dump_test_dir = tmp_path / "test_dumps"
+    monkeypatch.setenv("AISTUDIO_DATA_DIR", str(tmp_path))
+    dump_test_dir = tmp_path / "dumps" / "test_dumps"
     set_dump_dir(dump_test_dir)
     set_dump_to_file(True)
 
@@ -294,12 +297,14 @@ def test_dump_request_to_file_by_req_id(tmp_path):
         assert data["url"] == "/v1beta/models/gemini-2.5-flash:generateContent"
         assert data["client"] == "127.0.0.1:45678"
         assert data["headers"]["content-type"] == "application/json"
+        assert data["headers"]["x-goog-api-key"] == "***"
         assert data["query_params"]["alt"] == "sse"
         assert data["status_code"] == 200
         assert data["elapsed_ms"] == 88.5
         assert data["is_stream"] is False
         assert data["body"]["tools"][0]["functionDeclarations"][0]["name"] == "reply_fn"
-        assert "测试抗截断" in data["raw_body"]
+        assert "raw_body" not in data
+        assert data["body"]["contents"][0]["parts"][0]["text"] == "测试抗截断"
         assert (
             data["response_body"]["candidates"][0]["content"]["parts"][0]["text"]
             == "成功"
@@ -325,7 +330,9 @@ def test_set_dump_to_file_overrides_env_var():
 
 
 @pytest.mark.asyncio
-async def test_file_only_dump_without_console_dump_works_for_keepalive_stream(tmp_path):
+async def test_file_only_dump_without_console_dump_works_for_keepalive_stream(
+    tmp_path, monkeypatch
+):
     """Verify dump_to_file=True works when dump_requests=False and does not buffer streaming responses."""
     import json
 
@@ -337,7 +344,8 @@ async def test_file_only_dump_without_console_dump_works_for_keepalive_stream(tm
         set_dump_to_file,
     )
 
-    dump_dir = tmp_path / "file_only_dumps"
+    monkeypatch.setenv("AISTUDIO_DATA_DIR", str(tmp_path))
+    dump_dir = tmp_path / "dumps" / "file_only_dumps"
     set_dump_dir(dump_dir)
     set_dump_requests(False)
     set_dump_to_file(True)
@@ -363,7 +371,8 @@ async def test_file_only_dump_without_console_dump_works_for_keepalive_stream(tm
         latest = dump_dir / "latest_request.json"
         assert latest.is_file()
         payload = json.loads(latest.read_text(encoding="utf-8"))
-        assert payload["raw_response_body"] == '\n{"ok":true}'
+        assert "raw_response_body" not in payload
+        assert payload["response_body"] == {"ok": True}
         assert payload["status_code"] == 200
     finally:
         app.router.routes[:] = [

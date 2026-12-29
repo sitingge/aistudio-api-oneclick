@@ -146,6 +146,7 @@ func newRuntime(ctx context.Context, options Options, prelude string) (*Runtime,
 			profile:         options.Profile,
 			loadImage:       options.LoadImage,
 			loadFrame:       options.LoadFrame,
+			loadSem:         make(chan struct{}, maxConcurrentHostLoads),
 			timezone:        location.String(),
 			locale:          options.Profile.Locale,
 			navigationStart: options.Profile.NavigationStart,
@@ -186,9 +187,18 @@ func newRuntime(ctx context.Context, options Options, prelude string) (*Runtime,
 		})
 		return runtime, nil
 	case <-ctx.Done():
+		shard.cx.InterruptVM(loop.vmID)
 		loop.close()
-		<-loop.exited
-		return nil, ctx.Err()
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-loop.exited:
+				return nil, ctx.Err()
+			case <-ticker.C:
+				shard.cx.InterruptVM(loop.vmID)
+			}
+		}
 	}
 }
 

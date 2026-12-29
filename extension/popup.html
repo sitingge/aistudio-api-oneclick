@@ -7,7 +7,7 @@
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      width: 340px;
+      width: 356px;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
       background: #f8fafc;
       color: #0f172a;
@@ -83,13 +83,32 @@
     .btn-secondary:hover { background: #cbd5e1; }
     .muted { color: #64748b; font-size: 11px; line-height: 1.5; }
     label { display: block; font-size: 11px; color: #475569; margin-bottom: 3px; }
-    input {
+    input[type="text"],
+    input[type="password"] {
       width: 100%;
       padding: 6px 8px;
       border: 1px solid #cbd5e1;
       border-radius: 6px;
       font-size: 12px;
       margin-bottom: 8px;
+    }
+    .checkbox-warn {
+      display: flex;
+      align-items: flex-start;
+      gap: 6px;
+      margin: 0 0 8px;
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid #fecaca;
+      background: #fef2f2;
+      color: #991b1b;
+      font-size: 11px;
+      line-height: 1.4;
+      cursor: pointer;
+    }
+    .checkbox-warn input[type="checkbox"] {
+      margin: 2px 0 0;
+      flex-shrink: 0;
     }
     .actions-link {
       display: flex;
@@ -112,7 +131,7 @@
         <span id="instanceBadge" class="badge off">-</span>
       </div>
       <div class="row">
-        <span>本机网关状态</span>
+        <span>网关连接状态</span>
         <span id="gwBadge" class="badge off">检测中...</span>
       </div>
       <div class="row">
@@ -131,13 +150,24 @@
     <div class="card">
       <label for="browserLabelInput">浏览器显示名称（多配置分号用）</label>
       <input id="browserLabelInput" type="text" placeholder="如：Edge 配置2 / Chrome 工作号" />
-      <label for="baseUrlInput">网关地址（本机直连免密；其他设备必填管理密码）</label>
+      <label for="baseUrlInput">网关地址（本机用配对令牌；远程默认强制 HTTPS）</label>
       <input id="baseUrlInput" type="text" placeholder="http://127.0.0.1:8080" />
+
+      <div id="localTokenWrap">
+        <label for="localExtTokenInput">本机扩展配对令牌（请从网关控制台复制）</label>
+        <input id="localExtTokenInput" type="password" autocomplete="off" placeholder="从控制台「Cookie 同步与续期」页复制令牌" />
+      </div>
+
       <div id="remotePwdWrap" style="display:none;">
         <label for="remotePwdInput">目标网关管理密码（推送到其他设备必填）</label>
-        <input id="remotePwdInput" type="password" placeholder="请输入目标设备 Web 后台管理密码" />
+        <input id="remotePwdInput" type="password" autocomplete="off" placeholder="请输入目标设备 Web 后台管理密码" />
+        <label id="insecureHttpWrap" class="checkbox-warn" for="allowInsecureHttpCheckbox">
+          <input id="allowInsecureHttpCheckbox" type="checkbox" />
+          <span>允许内网明文 HTTP 传输（高风险：可能泄露 Cookie 与密码）</span>
+        </label>
       </div>
-      <div id="localModeHint" class="muted" style="margin-bottom:8px;">当前为本机直连地址：免密通信，不受后台密码或外部攻击影响。</div>
+
+      <div id="localModeHint" class="muted" style="margin-bottom:8px;">当前为本机回环地址：请填入控制台的「本机扩展配对令牌」完成安全配对。</div>
       <button id="saveBtn" class="btn-secondary" type="button" style="width:100%;">保存设置并测试连接</button>
     </div>
 

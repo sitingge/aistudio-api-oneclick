@@ -93,7 +93,7 @@ if (($Port -le 0 -or [string]::IsNullOrWhiteSpace($ListenHost)) -and (Test-Path 
     }
 }
 if ($Port -le 0) { $Port = 8080 }
-if ([string]::IsNullOrWhiteSpace($ListenHost)) { $ListenHost = "0.0.0.0" }
+if ([string]::IsNullOrWhiteSpace($ListenHost)) { $ListenHost = "127.0.0.1" }
 if (-not $NoBrowser -and $env:AISTUDIO_NO_BROWSER -eq "1") {
     $NoBrowser = $true
 }
@@ -542,15 +542,37 @@ function Invoke-CheckAndUpdate {
     try {
         $applyArgs = @($UpdaterPy, "apply", "--root", $Root)
         if (-not [string]::IsNullOrWhiteSpace($selectedChannel)) { $applyArgs += @("--channel", $selectedChannel) }
-        $applyRaw = & $PyExe @applyArgs 2>&1
-        $applyJoined = ($applyRaw -join "`n").Trim()
+        # 严格分离 stdout 与 stderr，防止 stderr 诊断/警告文本污染 JSON 解析
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $PyExe
+        $psi.WorkingDirectory = $Root
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+        $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+        $quotedArgs = $applyArgs | ForEach-Object { '"' + ([string]$_ -replace '"', '\"') + '"' }
+        $psi.Arguments = ($quotedArgs -join ' ')
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        $stdErrTask = $proc.StandardError.ReadToEndAsync()
+        $applyStdout = ($proc.StandardOutput.ReadToEnd()).Trim()
+        $proc.WaitForExit()
+        $applyStderr = ($stdErrTask.GetAwaiter().GetResult()).Trim()
         $applyRes = $null
-        try {
-            $applyRes = $applyJoined | ConvertFrom-Json
-        } catch {}
+        if (-not [string]::IsNullOrWhiteSpace($applyStdout)) {
+            try {
+                $applyRes = $applyStdout | ConvertFrom-Json
+            } catch {}
+        }
 
         if (-not $applyRes -or -not $applyRes.ok) {
-            $errDetail = if ($applyRes -and $applyRes.error) { $applyRes.error } else { $applyJoined }
+            $errDetail = if ($applyRes -and $applyRes.error) {
+                $applyRes.error
+            } elseif (-not [string]::IsNullOrWhiteSpace($applyStderr)) {
+                $applyStderr
+            } else {
+                $applyStdout
+            }
             Write-Tag "!!" "更新失败: $errDetail" Red
             Start-GatewayProcess | Out-Null
             return

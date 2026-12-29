@@ -6,14 +6,19 @@ from aistudio_api.infrastructure.browser import browser_cookies, browser_session
 
 
 def test_looks_logged_out_detects_login_pages():
-    assert browser_session._looks_logged_out("https://aistudio.google.com/welcome") is True
+    assert (
+        browser_session._looks_logged_out("https://aistudio.google.com/welcome") is True
+    )
     assert (
         browser_session._looks_logged_out(
             "https://accounts.google.com/ServiceLogin?continue=x"
         )
         is True
     )
-    assert browser_session._looks_logged_out("https://aistudio.google.com/prompts/new") is False
+    assert (
+        browser_session._looks_logged_out("https://aistudio.google.com/prompts/new")
+        is False
+    )
     assert browser_session._looks_logged_out("https://aistudio.google.com/") is False
 
 
@@ -21,6 +26,7 @@ def test_extract_google_cookies_filters_and_prefers_aistudio():
     raw = [
         {"name": "SID", "value": "sid-value", "domain": ".google.com"},
         {"name": "SAPISID", "value": "sapi", "domain": ".google.com"},
+        {"name": "SAPISID", "value": "evil-sapi", "domain": "evilgoogle.com"},
         {"name": "SID", "value": "sid-aistudio", "domain": "aistudio.google.com"},
         {"name": "NID", "value": "nid", "domain": ".google.com"},
         {"name": "__Secure-1PSIDTS", "value": "", "domain": ".google.com"},
@@ -55,7 +61,7 @@ def test_list_browser_profiles_returns_paths():
     assert isinstance(rows, list)
     for row in rows:
         assert {"browser", "profile", "path"} <= set(row)
-        assert row["path"].endswith("Cookies")
+        assert str(row["path"]).endswith(("Cookies", "cookies.sqlite"))
 
 
 def test_profile_dir_created(tmp_path, monkeypatch):

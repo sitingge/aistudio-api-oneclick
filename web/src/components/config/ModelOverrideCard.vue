@@ -17,10 +17,12 @@ import { Plus, Trash2, ChevronDown, ChevronRight, Layers, Cpu, Wrench } from 'lu
 
 const props = defineProps<{
   models: ModelOverrideMap
+  allModelKeys?: string[]
 }>()
 
 const emit = defineEmits<{
   'update:models': [val: ModelOverrideMap]
+  selectExisting: [modelKey: string]
 }>()
 
 const newModelName = ref('')
@@ -34,12 +36,18 @@ function handleAddModel() {
   const name = newModelName.value.trim().toLowerCase().replace(/^models\//, '')
   if (!name) return
 
-  const next: ModelOverrideMap = { ...(props.models || {}) }
-  if (!next[name]) {
-    next[name] = {}
+  const fullKeys = new Set(props.allModelKeys ?? Object.keys(props.models || {}))
+  if (fullKeys.has(name)) {
     expandedMap.value[name] = true
-    emit('update:models', next)
+    emit('selectExisting', name)
+    newModelName.value = ''
+    return
   }
+
+  const next: ModelOverrideMap = { ...(props.models || {}) }
+  next[name] = {}
+  expandedMap.value[name] = true
+  emit('update:models', next)
   newModelName.value = ''
 }
 

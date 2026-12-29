@@ -208,8 +208,18 @@ def _content_parts_from_openai(content: Any) -> list[GeminiPart]:
         if not isinstance(item, dict):
             continue
         item_type = str(item.get("type") or "").strip().lower()
-        if item_type in ("text", "input_text", "output_text", "summary_text", "refusal"):
-            text = item.get("text") if item.get("text") is not None else item.get("refusal")
+        if item_type in (
+            "text",
+            "input_text",
+            "output_text",
+            "summary_text",
+            "refusal",
+        ):
+            text = (
+                item.get("text")
+                if item.get("text") is not None
+                else item.get("refusal")
+            )
             if isinstance(text, str) and text:
                 parts.extend(_split_markdown_data_images(text))
         elif item_type in ("image_url", "input_image", "image"):
@@ -221,9 +231,12 @@ def _content_parts_from_openai(content: Any) -> list[GeminiPart]:
                 if parsed_b64 is not None:
                     mime, b64 = parsed_b64
                 else:
-                    mime = str(
-                        item.get("mimeType") or item.get("mime_type") or "image/png"
-                    ).strip() or "image/png"
+                    mime = (
+                        str(
+                            item.get("mimeType") or item.get("mime_type") or "image/png"
+                        ).strip()
+                        or "image/png"
+                    )
                     b64 = stripped_b64
                 parts.append(
                     GeminiPart(inlineData=GeminiInlineData(mimeType=mime, data=b64))
@@ -286,9 +299,7 @@ def _content_parts_from_openai(content: Any) -> list[GeminiPart]:
             file_url = str(
                 file_box.get("file_url") or item.get("file_url") or ""
             ).strip()
-            file_id = str(
-                file_box.get("file_id") or item.get("file_id") or ""
-            ).strip()
+            file_id = str(file_box.get("file_id") or item.get("file_id") or "").strip()
             filename = str(
                 file_box.get("filename") or item.get("filename") or ""
             ).strip()
@@ -345,7 +356,10 @@ def _tool_call_name_map(messages: list[dict[str, Any]]) -> dict[str, str]:
     return mapping
 
 
-def sanitize_json_schema_for_gemini(schema: Any) -> Any:
+_MAX_SCHEMA_DEPTH = 32
+
+
+def sanitize_json_schema_for_gemini(schema: Any, *, _depth: int = 0) -> Any:
     """递归清洗 OpenAI / Zod 工具或结构化输出 JSON Schema，补全 Gemini 强制要求的数组 items 字段。
 
     - 仅在调用方传入 ``tools`` / ``response_format.json_schema`` / ``text.format`` 时执行，
@@ -354,8 +368,14 @@ def sanitize_json_schema_for_gemini(schema: Any) -> Any:
       或 ``None`` 时，优先从 ``prefixItems[0]`` 推断，否则自动补齐 ``{"type": "string"}``，
       避免 Gemini 上游返回 400 ``items: missing field``。
     """
+    if _depth > _MAX_SCHEMA_DEPTH:
+        raise ValueError(
+            f"JSON Schema nesting depth exceeds maximum limit ({_MAX_SCHEMA_DEPTH})"
+        )
     if isinstance(schema, list):
-        return [sanitize_json_schema_for_gemini(item) for item in schema]
+        return [
+            sanitize_json_schema_for_gemini(item, _depth=_depth + 1) for item in schema
+        ]
     if not isinstance(schema, dict):
         return schema
 
@@ -363,23 +383,33 @@ def sanitize_json_schema_for_gemini(schema: Any) -> Any:
     for k, v in schema.items():
         if k in ("properties", "$defs", "definitions") and isinstance(v, dict):
             out[k] = {
-                str(pk): sanitize_json_schema_for_gemini(pv) for pk, pv in v.items()
+                str(pk): sanitize_json_schema_for_gemini(pv, _depth=_depth + 1)
+                for pk, pv in v.items()
             }
-        elif k in ("anyOf", "oneOf", "allOf", "any_of", "one_of", "all_of") and isinstance(
-            v, list
-        ):
-            out[k] = [sanitize_json_schema_for_gemini(sub) for sub in v]
+        elif k in (
+            "anyOf",
+            "oneOf",
+            "allOf",
+            "any_of",
+            "one_of",
+            "all_of",
+        ) and isinstance(v, list):
+            out[k] = [
+                sanitize_json_schema_for_gemini(sub, _depth=_depth + 1) for sub in v
+            ]
         elif k in ("additionalProperties", "not", "not_") and isinstance(v, dict):
-            out[k] = sanitize_json_schema_for_gemini(v)
+            out[k] = sanitize_json_schema_for_gemini(v, _depth=_depth + 1)
         elif k in ("prefixItems", "prefix_items") and isinstance(v, list):
-            out[k] = [sanitize_json_schema_for_gemini(sub) for sub in v]
+            out[k] = [
+                sanitize_json_schema_for_gemini(sub, _depth=_depth + 1) for sub in v
+            ]
         elif k == "items":
             if isinstance(v, dict):
-                out[k] = sanitize_json_schema_for_gemini(v)
+                out[k] = sanitize_json_schema_for_gemini(v, _depth=_depth + 1)
             elif isinstance(v, list):
                 first_dict = next((sub for sub in v if isinstance(sub, dict)), None)
                 out[k] = (
-                    sanitize_json_schema_for_gemini(first_dict)
+                    sanitize_json_schema_for_gemini(first_dict, _depth=_depth + 1)
                     if first_dict is not None
                     else {"type": "string"}
                 )
@@ -391,13 +421,10 @@ def sanitize_json_schema_for_gemini(schema: Any) -> Any:
             out[k] = v
 
     raw_type = out.get("type")
-    is_array = False
-    if isinstance(raw_type, str) and raw_type.strip().lower() == "array":
-        is_array = True
-    elif isinstance(raw_type, list) and any(
-        isinstance(t, str) and t.strip().lower() == "array" for t in raw_type
-    ):
-        is_array = True
+    is_array = (isinstance(raw_type, str) and raw_type.strip().lower() == "array") or (
+        isinstance(raw_type, list)
+        and any(isinstance(t, str) and t.strip().lower() == "array" for t in raw_type)
+    )
 
     if is_array:
         cur_items = out.get("items")
@@ -409,7 +436,7 @@ def sanitize_json_schema_for_gemini(schema: Any) -> Any:
                 else None
             )
             out["items"] = (
-                sanitize_json_schema_for_gemini(first_prefix)
+                sanitize_json_schema_for_gemini(first_prefix, _depth=_depth + 1)
                 if first_prefix is not None
                 else {"type": "string"}
             )
@@ -528,7 +555,15 @@ def _normalize_openai_effort(raw: Any) -> str | None:
         return None
     if label == "none":
         return "low"
-    if label in ("xhigh", "extra_high", "extra-high", "extra high", "max", "very_high", "very-high"):
+    if label in (
+        "xhigh",
+        "extra_high",
+        "extra-high",
+        "extra high",
+        "max",
+        "very_high",
+        "very-high",
+    ):
         return "xhigh"
     return label
 
@@ -541,8 +576,7 @@ def _coerce_int_param(raw: Any) -> int | None:
     if isinstance(raw, str):
         stripped = raw.strip()
         if stripped and (
-            stripped.isdigit()
-            or (stripped[0] in "+-" and stripped[1:].isdigit())
+            stripped.isdigit() or (stripped[0] in "+-" and stripped[1:].isdigit())
         ):
             return int(stripped)
     return None
@@ -739,7 +773,9 @@ def openai_request_to_gemini(
             media_parts: list[GeminiPart] = []
             text_chunks: list[str] = []
 
-            def _split_tool_items(items: list[Any]) -> tuple[list[str], list[GeminiPart]]:
+            def _split_tool_items(
+                items: list[Any],
+            ) -> tuple[list[str], list[GeminiPart]]:
                 t_list: list[str] = []
                 m_list: list[GeminiPart] = []
                 for it in items:
@@ -751,7 +787,14 @@ def openai_request_to_gemini(
                         t_list.append(json.dumps(it, ensure_ascii=False))
                         continue
                     itype = str(it.get("type") or "").strip().lower()
-                    if itype in ("image_url", "input_image", "image", "input_audio", "file", "input_file"):
+                    if itype in (
+                        "image_url",
+                        "input_image",
+                        "image",
+                        "input_audio",
+                        "file",
+                        "input_file",
+                    ):
                         converted = _content_parts_from_openai([it])
                         m_list.extend(converted)
                     elif itype in ("text", "input_text", "output_text"):
@@ -778,7 +821,9 @@ def openai_request_to_gemini(
                     text = json.dumps(raw_content, ensure_ascii=False)
                 try:
                     parsed = (
-                        json.loads(text) if text.strip().startswith(("{", "[")) else text
+                        json.loads(text)
+                        if text.strip().startswith(("{", "["))
+                        else text
                     )
                 except Exception:
                     parsed = text
@@ -788,7 +833,9 @@ def openai_request_to_gemini(
                         media_parts.extend(m_c)
                         joined = "\n".join(t_c).strip()
                         parsed = {"result": joined or "(image attached)"}
-                elif isinstance(parsed, dict) and isinstance(parsed.get("content"), list):
+                elif isinstance(parsed, dict) and isinstance(
+                    parsed.get("content"), list
+                ):
                     # 兼容 MCP CallToolResult 包装对象：{"content": [{"type": "image", ...}], "isError": false}
                     t_c, m_c = _split_tool_items(parsed["content"])
                     if m_c:
@@ -808,9 +855,7 @@ def openai_request_to_gemini(
             tool_turn_parts: list[GeminiPart] = [GeminiPart(functionResponse=fr)]
             if media_parts:
                 tool_turn_parts.extend(media_parts)
-            contents.append(
-                GeminiContent(role="user", parts=tool_turn_parts)
-            )
+            contents.append(GeminiContent(role="user", parts=tool_turn_parts))
             continue
 
         parts = _content_parts_from_openai(msg.get("content"))
@@ -862,34 +907,46 @@ def openai_request_to_gemini(
     # 当酒馆等客户端发起重试、继续生成或带 assistant 预填充时，末尾往往是 model，
     # 自动补一条轻量 user 续写轮次即可兼容。
     if merged and merged[-1].role == "model":
-        merged.append(
-            GeminiContent(role="user", parts=[GeminiPart(text="请继续。")])
-        )
+        merged.append(GeminiContent(role="user", parts=[GeminiPart(text="请继续。")]))
 
     generation: dict[str, Any] = {}
-    if isinstance(payload.get("temperature"), (int, float)):
-        generation["temperature"] = float(payload["temperature"])
-    if isinstance(payload.get("top_p"), (int, float)):
-        generation["topP"] = float(payload["top_p"])
+    raw_temp = payload.get("temperature")
+    if isinstance(raw_temp, (int, float)) and not isinstance(raw_temp, bool):
+        generation["temperature"] = float(raw_temp)
+    raw_top_p = payload.get("top_p")
+    if isinstance(raw_top_p, (int, float)) and not isinstance(raw_top_p, bool):
+        generation["topP"] = float(raw_top_p)
     max_tokens = payload.get("max_completion_tokens")
-    if not isinstance(max_tokens, int):
+    if not isinstance(max_tokens, int) or isinstance(max_tokens, bool):
         max_tokens = payload.get("max_tokens")
-    if isinstance(max_tokens, int) and max_tokens > 0:
+    if (
+        isinstance(max_tokens, int)
+        and not isinstance(max_tokens, bool)
+        and max_tokens > 0
+    ):
         generation["maxOutputTokens"] = max_tokens
-    if isinstance(payload.get("top_k"), int):
-        generation["topK"] = int(payload["top_k"])
-    if isinstance(payload.get("seed"), int):
-        generation["seed"] = int(payload["seed"])
-    if isinstance(payload.get("presence_penalty"), (int, float)):
-        generation["presencePenalty"] = float(payload["presence_penalty"])
-    if isinstance(payload.get("frequency_penalty"), (int, float)):
-        generation["frequencyPenalty"] = float(payload["frequency_penalty"])
+    raw_top_k = payload.get("top_k")
+    if isinstance(raw_top_k, int) and not isinstance(raw_top_k, bool):
+        generation["topK"] = int(raw_top_k)
+    raw_seed = payload.get("seed")
+    if isinstance(raw_seed, int) and not isinstance(raw_seed, bool):
+        generation["seed"] = int(raw_seed)
+    raw_pres = payload.get("presence_penalty")
+    if isinstance(raw_pres, (int, float)) and not isinstance(raw_pres, bool):
+        generation["presencePenalty"] = float(raw_pres)
+    raw_freq = payload.get("frequency_penalty")
+    if isinstance(raw_freq, (int, float)) and not isinstance(raw_freq, bool):
+        generation["frequencyPenalty"] = float(raw_freq)
 
     stop = payload.get("stop")
     if isinstance(stop, str) and stop:
         generation["stopSequences"] = [stop]
     elif isinstance(stop, list):
-        stops = [str(s) for s in stop if isinstance(s, (str, int, float)) and str(s)]
+        stops = [
+            str(s)
+            for s in stop
+            if isinstance(s, (str, int, float)) and not isinstance(s, bool) and str(s)
+        ]
         if stops:
             generation["stopSequences"] = stops
 
@@ -1057,9 +1114,7 @@ def gemini_response_to_openai(
             if getattr(part, "thought", False):
                 continue
             media_markdowns.append(
-                _inline_data_to_markdown(
-                    part.inlineData.mimeType, part.inlineData.data
-                )
+                _inline_data_to_markdown(part.inlineData.mimeType, part.inlineData.data)
             )
 
     finish_raw = (candidate.finishReason or "STOP") if candidate is not None else "STOP"
@@ -1163,7 +1218,9 @@ def gemini_sse_event_to_openai_deltas(
             inline_data = part.get("inlineData")
             if isinstance(inline_data, dict):
                 raw_data = inline_data.get("data")
-                raw_mime = str(inline_data.get("mimeType") or "application/octet-stream")
+                raw_mime = str(
+                    inline_data.get("mimeType") or "application/octet-stream"
+                )
                 if isinstance(raw_data, str) and raw_data and not part.get("thought"):
                     media_md = _inline_data_to_markdown(raw_mime, raw_data)
                     if text_parts:
@@ -1268,9 +1325,12 @@ def _convert_responses_content_parts(raw_content: Any) -> Any:
                 if stripped_b64.lower().startswith("data:"):
                     data_uri = stripped_b64
                 else:
-                    mime = str(
-                        item.get("mimeType") or item.get("mime_type") or "image/png"
-                    ).strip() or "image/png"
+                    mime = (
+                        str(
+                            item.get("mimeType") or item.get("mime_type") or "image/png"
+                        ).strip()
+                        or "image/png"
+                    )
                     data_uri = f"data:{mime};base64,{stripped_b64}"
                 parts.append({"type": "image_url", "image_url": {"url": data_uri}})
                 continue
@@ -1299,12 +1359,22 @@ def _convert_responses_content_parts(raw_content: Any) -> Any:
                 }
             )
         elif ptype in ("input_file", "file"):
-            file_src = (
-                item.get("file") if isinstance(item.get("file"), dict) else item
+            file_src = item.get("file") if isinstance(item.get("file"), dict) else item
+            file_data = (
+                file_src.get("file_data")
+                if file_src.get("file_data") is not None
+                else item.get("file_data")
             )
-            file_data = file_src.get("file_data") if file_src.get("file_data") is not None else item.get("file_data")
-            file_url = file_src.get("file_url") if file_src.get("file_url") is not None else item.get("file_url")
-            file_id = file_src.get("file_id") if file_src.get("file_id") is not None else item.get("file_id")
+            file_url = (
+                file_src.get("file_url")
+                if file_src.get("file_url") is not None
+                else item.get("file_url")
+            )
+            file_id = (
+                file_src.get("file_id")
+                if file_src.get("file_id") is not None
+                else item.get("file_id")
+            )
             file_entry: dict[str, Any] = {}
             if isinstance(file_data, str) and file_data.strip():
                 file_entry["file_data"] = file_data.strip()
@@ -1315,7 +1385,12 @@ def _convert_responses_content_parts(raw_content: Any) -> Any:
             fname = file_src.get("filename") or item.get("filename")
             if fname:
                 file_entry["filename"] = fname
-            mtype = file_src.get("mime_type") or file_src.get("mimeType") or item.get("mime_type") or item.get("mimeType")
+            mtype = (
+                file_src.get("mime_type")
+                or file_src.get("mimeType")
+                or item.get("mime_type")
+                or item.get("mimeType")
+            )
             if mtype:
                 file_entry["mime_type"] = mtype
             parts.append({"type": "file", "file": file_entry})
@@ -1377,9 +1452,7 @@ def responses_request_to_chat_payload(payload: dict[str, Any]) -> dict[str, Any]
                 elif item_type == "custom_tool_call":
                     fn_name = str(item.get("name") or "custom_tool")
                     raw_in = (
-                        item.get("input")
-                        if "input" in item
-                        else item.get("arguments")
+                        item.get("input") if "input" in item else item.get("arguments")
                     )
                     if isinstance(raw_in, str):
                         try:
@@ -1387,7 +1460,9 @@ def responses_request_to_chat_payload(payload: dict[str, Any]) -> dict[str, Any]
                             args_str = (
                                 raw_in
                                 if isinstance(parsed_in, dict)
-                                else json.dumps({"input": parsed_in}, ensure_ascii=False)
+                                else json.dumps(
+                                    {"input": parsed_in}, ensure_ascii=False
+                                )
                             )
                         except Exception:
                             args_str = json.dumps({"input": raw_in}, ensure_ascii=False)
@@ -1445,9 +1520,13 @@ def responses_request_to_chat_payload(payload: dict[str, Any]) -> dict[str, Any]
                 is_content_block_list = (
                     isinstance(raw_out, list)
                     and bool(raw_out)
-                    and all(isinstance(el, dict) and isinstance(el.get("type"), str) for el in raw_out)
+                    and all(
+                        isinstance(el, dict) and isinstance(el.get("type"), str)
+                        for el in raw_out
+                    )
                     and any(
-                        str(el.get("type") or "").strip().lower() in _RESPONSES_OUTPUT_BLOCK_TYPES
+                        str(el.get("type") or "").strip().lower()
+                        in _RESPONSES_OUTPUT_BLOCK_TYPES
                         for el in raw_out
                     )
                 )
@@ -1671,9 +1750,7 @@ def gemini_response_to_openai_responses(
     has_tools = isinstance(tool_calls, list) and len(tool_calls) > 0
     has_reasoning = isinstance(reasoning, str) and bool(reasoning)
     if not text_out and not has_tools and not has_reasoning:
-        logger.warning(
-            "Responses 上游空响应，返回兜底提示: model=%s", requested_model
-        )
+        logger.warning("Responses 上游空响应，返回兜底提示: model=%s", requested_model)
         text_out = EMPTY_FALLBACK_TEXT
     if text_out or (not has_tools and not has_reasoning):
         output_items.append(

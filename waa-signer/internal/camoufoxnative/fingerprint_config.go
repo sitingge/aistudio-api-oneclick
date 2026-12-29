@@ -275,12 +275,16 @@ func writeAccountCamoufoxConfig(path string, saved savedFingerprint) error {
 	if err != nil {
 		return fmt.Errorf("编码账户 Camoufox 指纹: %w", err)
 	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("创建账户 Camoufox 指纹目录: %w", err)
+	}
 	temporary, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+"-*.tmp")
 	if err != nil {
 		return fmt.Errorf("创建账户 Camoufox 指纹临时文件: %w", err)
 	}
 	temporaryPath := temporary.Name()
 	defer os.Remove(temporaryPath)
+	_ = temporary.Chmod(0o600)
 	if _, err := temporary.Write(encoded); err != nil {
 		_ = temporary.Close()
 		return fmt.Errorf("写入账户 Camoufox 指纹: %w", err)

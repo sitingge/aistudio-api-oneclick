@@ -18,10 +18,12 @@ cd "$SCRIPT_DIR"
 
 SM_VERSION="v159.0-aistudio2api.4"
 ZIG_FALLBACK_VERSION="0.17.1"
+GO_FALLBACK_VERSION="go1.24.4"
 MIN_GO_MINOR_TOOLCHAIN=21
 
 RUN_TESTS=0
 FORCE_DEPS=0
+ALLOW_UNVERIFIED=0
 EXPLICIT_PROXY=""
 
 while [ "$#" -gt 0 ]; do
@@ -34,6 +36,10 @@ while [ "$#" -gt 0 ]; do
       FORCE_DEPS=1
       shift
       ;;
+    --allow-unverified)
+      ALLOW_UNVERIFIED=1
+      shift
+      ;;
     --proxy)
       if [ "$#" -lt 2 ]; then
         echo "错误: --proxy 需要参数" >&2
@@ -44,10 +50,11 @@ while [ "$#" -gt 0 ]; do
       ;;
     -h|--help)
       cat <<'EOF'
-用法: bash waa-signer/build.sh [--test] [--force-deps] [--proxy <url>]
-  --test        使用自动配置好的 CGO 环境运行 Go 单元测试
-  --force-deps  强制重新下载并校验 SpiderMonkey 静态库
-  --proxy       指定 HTTP/HTTPS/SOCKS5 下载代理
+用法: bash waa-signer/build.sh [--test] [--force-deps] [--proxy <url>] [--allow-unverified]
+  --test              使用自动配置好的 CGO 环境运行 Go 单元测试
+  --force-deps        强制重新下载并校验 SpiderMonkey 静态库
+  --proxy             指定 HTTP/HTTPS/SOCKS5 下载代理
+  --allow-unverified  显式允许在缺少 SHA-256 摘要时跳过校验（不推荐）
 EOF
       exit 0
       ;;
@@ -91,7 +98,10 @@ load_deps_env() {
       ZIG_FALLBACK_VERSION)
         [ -n "$val" ] && ZIG_FALLBACK_VERSION="$val"
         ;;
-      SM_SHA256_*|ZIG_SHA256_*)
+      GO_FALLBACK_VERSION)
+        [ -n "$val" ] && GO_FALLBACK_VERSION="$val"
+        ;;
+      SM_SHA256_*|ZIG_SHA256_*|GO_SHA256_*)
         if [[ "$key" =~ ^[A-Z0-9_]+$ ]]; then
           printf -v "$key" '%s' "$val"
         fi
@@ -130,15 +140,28 @@ ensure_path_dirs \
   "/opt/homebrew/bin" \
   "/usr/local/bin"
 
-tcp_port_open() {
+http_proxy_connect_ok() {
   local host="$1"
   local port="$2"
   if command -v python3 >/dev/null 2>&1; then
-    python3 -c "import socket,sys; s=socket.socket(); s.settimeout(0.25); rc=s.connect_ex(('${host}', ${port})); s.close(); sys.exit(0 if rc==0 else 1)" 2>/dev/null
-    return $?
-  fi
-  if command -v nc >/dev/null 2>&1; then
-    nc -z -w 1 "$host" "$port" >/dev/null 2>&1
+    python3 -c '
+import re, socket, sys
+host = sys.argv[1]
+port = int(sys.argv[2])
+s = socket.socket()
+s.settimeout(0.5)
+try:
+    s.connect((host, port))
+    s.sendall(b"CONNECT www.google.com:443 HTTP/1.1\r\nHost: www.google.com:443\r\n\r\n")
+    data = s.recv(256)
+    first_line = data.split(b"\r\n", 1)[0].decode("ascii", "ignore")
+    ok = bool(re.match(r"^HTTP/1\.[01]\s+(200|407)\b", first_line))
+    sys.exit(0 if ok else 1)
+except Exception:
+    sys.exit(1)
+finally:
+    s.close()
+' "$host" "$port" 2>/dev/null
     return $?
   fi
   return 1
@@ -180,7 +203,7 @@ detect_proxy() {
   fi
   local p
   for p in 7890 7897 10808 10809 2080; do
-    if tcp_port_open "127.0.0.1" "$p"; then
+    if http_proxy_connect_ok "127.0.0.1" "$p"; then
       printf 'http://127.0.0.1:%s' "$p"
       return
     fi
@@ -248,12 +271,23 @@ sha256_file() {
   return 1
 }
 
-verify_optional_sha256() {
+verify_sha256() {
   local f="$1"
   local expected="$2"
   local label="${3:-$f}"
   expected="$(printf '%s' "$expected" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
-  [ -z "$expected" ] && return 0
+  if [ -z "$expected" ]; then
+    if [ "$ALLOW_UNVERIFIED" -eq 1 ]; then
+      warn "未配置 SHA-256 (${label})，因传入 --allow-unverified 跳过校验"
+      return 0
+    fi
+    warn "缺少官方 SHA-256 校验值 (${label})，默认拒绝未校验归档（请补齐 deps.env 或显式传入 --allow-unverified）"
+    return 1
+  fi
+  if ! [[ "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+    warn "SHA-256 期望值格式无效 (${label}): ${expected}"
+    return 1
+  fi
   local actual
   if ! actual="$(sha256_file "$f")"; then
     warn "已配置 SHA-256 (${label}) 但系统缺少 sha256sum/shasum/openssl，拒绝跳过校验"
@@ -372,18 +406,28 @@ install_portable_go() {
     *) return 1 ;;
   esac
 
-  local go_ver=""
-  local v_url
-  for v_url in "https://go.dev/VERSION?m=text" "https://golang.google.cn/VERSION?m=text"; do
-    local tmp_v
-    tmp_v="$(curl -fsSL --connect-timeout 8 --max-time 15 ${PROXY:+-x "$PROXY"} "$v_url" 2>/dev/null | head -n 1 | tr -d '\r\n' || true)"
-    if [[ "$tmp_v" == go1.* ]]; then
-      go_ver="$tmp_v"
-      break
-    fi
-  done
-  if [ -z "$go_ver" ]; then
+  local go_ver="$GO_FALLBACK_VERSION"
+  if ! [[ "$go_ver" =~ ^go1\.[0-9]+(\.[0-9]+)?$ ]]; then
     go_ver="go1.24.4"
+  fi
+  local go_sha_key="GO_SHA256_$(printf '%s_%s' "$go_os" "$HOST_GO_ARCH" | tr '[:lower:]-' '[:upper:]_')"
+  local go_expected_sha="${!go_sha_key:-}"
+
+  if [ -z "$go_expected_sha" ]; then
+    local v_url
+    for v_url in "https://go.dev/VERSION?m=text" "https://golang.google.cn/VERSION?m=text"; do
+      local tmp_v
+      tmp_v="$(curl -fsSL --connect-timeout 8 --max-time 15 ${PROXY:+-x "$PROXY"} "$v_url" 2>/dev/null | head -n 1 | tr -d '\r\n' || true)"
+      if [[ "$tmp_v" =~ ^go1\.[0-9]+(\.[0-9]+)?$ ]]; then
+        go_ver="$tmp_v"
+        break
+      fi
+    done
+    local sha_cand
+    sha_cand="$(curl -fsSL --connect-timeout 8 --max-time 15 ${PROXY:+-x "$PROXY"} "https://go.dev/dl/${go_ver}.${go_os}-${HOST_GO_ARCH}.tar.gz.sha256" 2>/dev/null | tr -d '\r\n[:space:]' || true)"
+    if [[ "$sha_cand" =~ ^[0-9a-fA-F]{64}$ ]]; then
+      go_expected_sha="$sha_cand"
+    fi
   fi
 
   local tools_dir="${SCRIPT_DIR}/.deps/tools"
@@ -401,7 +445,7 @@ install_portable_go() {
   for u in "${dl_urls[@]}"; do
     log "正在下载独立 Go 工具链 (${go_ver}): $u"
     rm -f "$tmp_tar"
-    if curl_fetch "$u" "$tmp_tar" && verify_tar_gz "$tmp_tar" 20000000; then
+    if curl_fetch "$u" "$tmp_tar" && verify_tar_gz "$tmp_tar" 20000000 && verify_sha256 "$tmp_tar" "$go_expected_sha" "$tar_name"; then
       ok=1
       break
     fi
@@ -478,6 +522,8 @@ install_portable_zig() {
   local tmp_tar="${tools_dir}/${tar_name}"
   mkdir -p "$tools_dir"
 
+  local zig_sha_key="ZIG_SHA256_LINUX_$(printf '%s' "$HOST_ZIG_ARCH" | tr '[:lower:]-' '[:upper:]_')"
+  local zig_expected_sha="${!zig_sha_key:-}"
   local dl_urls=(
     "https://ziglang.org/download/${ZIG_FALLBACK_VERSION}/${tar_name}"
   )
@@ -485,14 +531,12 @@ install_portable_zig() {
   if [ -n "$zig_expected_sha" ]; then
     dl_urls+=("https://ghproxy.net/https://ziglang.org/download/${ZIG_FALLBACK_VERSION}/${tar_name}")
   fi
-  local zig_sha_key="ZIG_SHA256_LINUX_$(printf '%s' "$HOST_ZIG_ARCH" | tr '[:lower:]-' '[:upper:]_')"
-  local zig_expected_sha="${!zig_sha_key:-}"
   local ok=0
   local u
   for u in "${dl_urls[@]}"; do
     log "正在下载免配置静态编译器 Zig ${ZIG_FALLBACK_VERSION}: $u"
     rm -f "$tmp_tar"
-    if curl_fetch "$u" "$tmp_tar" && verify_tar_xz "$tmp_tar" 15000000 && verify_optional_sha256 "$tmp_tar" "$zig_expected_sha" "$tar_name"; then
+    if curl_fetch "$u" "$tmp_tar" && verify_tar_xz "$tmp_tar" 15000000 && verify_sha256 "$tmp_tar" "$zig_expected_sha" "$tar_name"; then
       ok=1
       break
     fi
@@ -530,7 +574,7 @@ setup_compiler() {
         local sdk_path
         sdk_path="$(xcrun --show-sdk-path 2>/dev/null || true)"
         if [ -n "$sdk_path" ]; then
-          sdk_flag=" -isysroot ${sdk_path} -F${sdk_path}/System/Library/Frameworks"
+          sdk_flag=" -isysroot \"${sdk_path}\" \"-F${sdk_path}/System/Library/Frameworks\""
         fi
       fi
       CC_CMD="zig cc -target ${ZIG_ARCH}-macos-none${sdk_flag}"
@@ -612,7 +656,7 @@ ensure_spidermonkey_deps() {
   local has_local=0
   local candidate
   for candidate in "$temp_tar" "${SCRIPT_DIR}/${tarball}" "${HOME}/Downloads/${tarball}"; do
-    if verify_tar_gz "$candidate" 10000000 && verify_optional_sha256 "$candidate" "$sm_expected_sha" "$tarball"; then
+    if verify_tar_gz "$candidate" 10000000 && verify_sha256 "$candidate" "$sm_expected_sha" "$tarball"; then
       log "检测到有效本地 SpiderMonkey 依赖包: ${candidate}"
       if [ "$candidate" != "$temp_tar" ]; then
         cp -f "$candidate" "$temp_tar"
@@ -642,7 +686,7 @@ ensure_spidermonkey_deps() {
     for url in "${download_urls[@]}"; do
       log "正在下载 SpiderMonkey 静态依赖库: ${url}"
       rm -f "$temp_tar"
-      if curl_fetch "$url" "$temp_tar" && verify_tar_gz "$temp_tar" 10000000 && verify_optional_sha256 "$temp_tar" "$sm_expected_sha" "$tarball"; then
+      if curl_fetch "$url" "$temp_tar" && verify_tar_gz "$temp_tar" 10000000 && verify_sha256 "$temp_tar" "$sm_expected_sha" "$tarball"; then
         dl_ok=1
         break
       fi

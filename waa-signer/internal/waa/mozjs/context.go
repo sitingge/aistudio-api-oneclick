@@ -21,6 +21,7 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -96,14 +97,20 @@ type Options struct {
 	Locale    string
 }
 
+type nativeSlot struct {
+	fn  NativeFunc
+	gen uint32
+}
+
 // Context 是绑定到创建它的锁定 OS 线程的 JSContext
 // 并发约束：除 Interrupt、InterruptVM 与 SetAsyncWake 外，其余方法与 Close 均须在创建线程调用
 type Context struct {
-	c           *C.mz_context
-	id          uintptr
-	natives     []NativeFunc
-	freeNatives []int32
-	onAsyncWake func()
+	c             *C.mz_context
+	id            uintptr
+	natives       []nativeSlot
+	freeNatives   []int32
+	nextNativeGen uint32
+	onAsyncWake   func()
 	// mu 保护 closed 与 onAsyncWake，使 Close 与跨线程的 Interrupt、InterruptVM 及后台唤醒互斥
 	mu     sync.Mutex
 	closed bool
@@ -229,6 +236,13 @@ func (cx *Context) SetNonLive(global Handle) {
 	}
 }
 
+// MarkVMClosed 标记指定 VM 已关闭，过滤其残留 Promise 拒绝并在分片无存活 VM 时排空微任务队列
+func (cx *Context) MarkVMClosed(vmID uint64) {
+	if vmID != 0 {
+		C.mz_mark_vm_closed(cx.c, C.uint64_t(vmID))
+	}
+}
+
 // SetAnchorGlobal 登记分片锚点全局对象句柄，供跳板识别并重建锚点 Realm 异常
 func (cx *Context) SetAnchorGlobal(global Handle) {
 	C.mz_set_anchor_global(cx.c, C.uint32_t(global))
@@ -293,7 +307,9 @@ func (cx *Context) RunSnapshot(started, pace, limit float64, runner, snapshotFn 
 		CPUMS:    float64(raw.cpu_ms),
 	}
 	if raw.proof != nil {
-		res.Proof = C.GoStringN(raw.proof, C.int(raw.proof_len))
+		if raw.proof_len <= math.MaxInt32 {
+			res.Proof = C.GoStringN(raw.proof, C.int(raw.proof_len))
+		}
 		C.mz_free(unsafe.Pointer(raw.proof))
 	}
 	if !ok {
@@ -407,34 +423,46 @@ func (cx *Context) NewFunction(global Handle, name string, nargs int, fn NativeF
 	return handle, err
 }
 
-// NewFunctionTracked 在 global 的 Realm 中新建调用 fn 的原生函数并返回可经 ReleaseNative 归还的槽位编号
-func (cx *Context) NewFunctionTracked(global Handle, name string, nargs int, fn NativeFunc) (Handle, int32, error) {
+// NewFunctionTracked 在 global 的 Realm 中新建调用 fn 的原生函数并返回带代际号的 64 位令牌（高 32 位为代际，低 32 位为槽位）
+func (cx *Context) NewFunctionTracked(global Handle, name string, nargs int, fn NativeFunc) (Handle, uint64, error) {
 	cName := C.CString(name)
 	defer C.free(unsafe.Pointer(cName))
+	cx.nextNativeGen++
+	if cx.nextNativeGen == 0 {
+		cx.nextNativeGen = 1
+	}
+	gen := cx.nextNativeGen
 	var slot int32
 	if n := len(cx.freeNatives); n > 0 {
 		slot = cx.freeNatives[n-1]
 		cx.freeNatives = cx.freeNatives[:n-1]
-		cx.natives[slot] = fn
+		cx.natives[slot] = nativeSlot{fn: fn, gen: gen}
 	} else {
 		slot = int32(len(cx.natives))
-		cx.natives = append(cx.natives, fn)
+		cx.natives = append(cx.natives, nativeSlot{fn: fn, gen: gen})
 	}
-	handle := Handle(C.mz_new_function(cx.c, C.uint32_t(global), cName, C.uint32_t(nargs), C.int32_t(slot)))
+	handle := Handle(C.mz_new_function(cx.c, C.uint32_t(global), cName, C.uint32_t(nargs), C.int32_t(slot), C.uint32_t(gen)))
 	if handle == 0 {
-		cx.natives[slot] = nil
+		cx.natives[slot] = nativeSlot{}
 		cx.freeNatives = append(cx.freeNatives, slot)
-		return 0, -1, cx.takeError()
+		return 0, 0, cx.takeError()
 	}
-	return handle, slot, nil
+	token := (uint64(gen) << 32) | uint64(uint32(slot))
+	return handle, token, nil
 }
 
-// ReleaseNative 释放先前经 NewFunctionTracked 登记的 Go 原生函数闭包，允许槽位复用
-func (cx *Context) ReleaseNative(slot int32) {
-	if slot < 0 || int(slot) >= len(cx.natives) || cx.natives[slot] == nil {
+// ReleaseNative 释放先前经 NewFunctionTracked 登记的 Go 原生函数闭包（校验代际防重复或跨代误释），允许槽位复用
+func (cx *Context) ReleaseNative(token uint64) {
+	gen := uint32(token >> 32)
+	slot := int32(uint32(token))
+	if gen == 0 || slot < 0 || int(slot) >= len(cx.natives) {
 		return
 	}
-	cx.natives[slot] = nil
+	entry := cx.natives[slot]
+	if entry.fn == nil || entry.gen != gen {
+		return
+	}
+	cx.natives[slot] = nativeSlot{}
 	cx.freeNatives = append(cx.freeNatives, slot)
 }
 

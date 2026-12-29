@@ -267,9 +267,15 @@ async def test_api_key_crud_preserves_rules_and_enforces_on_routes(
                 assert any("hydrogen" in mid for mid in ids_unlim)
 
             # 5) OpenAI /v1/chat/completions 校验白名单 + RPM
-            with patch(
-                "aistudio_api.application.api_service_gemini.generate_complete",
-                new=AsyncMock(return_value=_sample_resp("hello")),
+            with (
+                patch(
+                    "aistudio_api.infrastructure.gateway.model_discovery.model_discovery.get_models",
+                    new=AsyncMock(return_value=fake_models),
+                ),
+                patch(
+                    "aistudio_api.application.api_service_gemini.generate_complete",
+                    new=AsyncMock(return_value=_sample_resp("hello")),
+                ),
             ):
                 # 调未授权模型 -> 403
                 bad = await client.post(
@@ -297,12 +303,17 @@ async def test_api_key_crud_preserves_rules_and_enforces_on_routes(
 
                 # 同一分钟内第 2 条 -> 429，且绝不触发号池切号或账号冷却
                 from types import SimpleNamespace
+
                 from aistudio_api.api.state import runtime_state
 
                 rotator_calls: list[str] = []
                 spy_rotator = SimpleNamespace(
-                    record_rate_limited=lambda *a, **kw: rotator_calls.append("rate_limited"),
-                    select_best_account=lambda *a, **kw: rotator_calls.append("select_best"),
+                    record_rate_limited=lambda *a, **kw: rotator_calls.append(
+                        "rate_limited"
+                    ),
+                    select_best_account=lambda *a, **kw: rotator_calls.append(
+                        "select_best"
+                    ),
                 )
                 monkeypatch.setattr(runtime_state, "rotator", spy_rotator)
                 rl = await client.post(
@@ -341,9 +352,7 @@ async def test_api_key_crud_preserves_rules_and_enforces_on_routes(
             assert rst.json()["usage"]["total_requests"] == 0
 
             # 7) Gemini 原生接口同样受限（禁用 Key -> 403）
-            await client.put(
-                "/api-keys/sk-limited-001", json={"enabled": False}
-            )
+            await client.put("/api-keys/sk-limited-001", json={"enabled": False})
             with patch(
                 "aistudio_api.api.routes_gemini.handle_gemini_generate_content",
                 new=AsyncMock(return_value=_sample_resp("g")),
@@ -398,7 +407,11 @@ async def test_api_key_templates_and_batch_create_and_delete(isolated_env) -> No
             # 2) 更新模板
             upd_tpl = await client.put(
                 f"/api-keys/templates/{tpl_id}",
-                json={"daily_limit": 40, "default_expire_value": 3, "default_expire_unit": "days"},
+                json={
+                    "daily_limit": 40,
+                    "default_expire_value": 3,
+                    "default_expire_unit": "days",
+                },
             )
             assert upd_tpl.status_code == 200
             assert upd_tpl.json()["daily_limit"] == 40
@@ -466,8 +479,9 @@ async def test_expired_api_key_auto_deleted_and_blocked_with_401(
     isolated_env,
 ) -> None:
     """密钥到期后：调用鉴权立即返回 401 并自动从 config.yaml 删除，列表拉取也会自动清理。"""
-    import yaml
     from datetime import UTC, datetime, timedelta
+
+    import yaml
 
     cfg_file, _ = isolated_env
     past_iso = (datetime.now(UTC) - timedelta(minutes=5)).isoformat(timespec="seconds")
@@ -507,11 +521,15 @@ async def test_expired_api_key_auto_deleted_and_blocked_with_401(
                 },
             )
             assert resp.status_code == 401
-            # 已自动从 config.yaml 中删除
+            # 已自动标记为 expired=True / enabled=False 并保留记录，防止最后一把 Key 过期后意外退化为免密
             parsed_after = yaml.safe_load(cfg_file.read_text(encoding="utf-8")) or {}
-            assert parsed_after.get("api_keys") == []
+            saved_keys = parsed_after.get("api_keys") or []
+            assert len(saved_keys) == 1
+            assert saved_keys[0]["key"] == "sk-expired-only-one"
+            assert saved_keys[0]["enabled"] is False
+            assert saved_keys[0]["expired"] is True
 
-            # 场景 B：混合过期与未过期 Key，GET /api-keys 自动清理过期项、保留有效项
+            # 场景 B：混合过期与未过期 Key，GET /api-keys 自动标记过期项为禁用、保留有效项可用
             cfg_file.write_text(
                 yaml.dump(
                     {
@@ -539,9 +557,10 @@ async def test_expired_api_key_auto_deleted_and_blocked_with_401(
 
             listed = await client.get("/api-keys")
             assert listed.status_code == 200
-            rows = listed.json()
-            assert [r["key"] for r in rows] == ["sk-valid-mix"]
-            assert rows[0]["expires_at"] is not None
+            rows = {r["key"]: r for r in listed.json()}
+            assert rows["sk-expired-mix"]["enabled"] is False
+            assert rows["sk-valid-mix"]["enabled"] is True
+            assert rows["sk-valid-mix"]["expires_at"] is not None
 
             # 场景 C：单 Key 编辑可清除过期时间变为永不过期
             cleared = await client.put(

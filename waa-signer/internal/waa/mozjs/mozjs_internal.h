@@ -34,12 +34,13 @@
 #  include <windows.h>
 #endif
 
-extern "C" bool mzGoNative(uintptr_t id, int32_t native, mz_call* call);
+extern "C" bool mzGoNative(uintptr_t id, int32_t native, uint32_t generation, mz_call* call);
 extern "C" void mzGoWakeAsync(uintptr_t id);
 extern "C" void mozjs_set_camou_locale(const char* locale);
 extern "C" bool mozjs_delete_global_property(JSContext* cx, JSObject* global, JS::HandleId id);
 
 class HostJobQueue;
+struct DelayedDispatcher;
 
 // Rejection 记录一次 Promise 拒绝跟踪事件，promise 由 TraceRoots 保持 GC 存活
 struct Rejection {
@@ -105,13 +106,10 @@ struct mz_context {
   std::unordered_map<JS::Dispatchable*, uint64_t> dispatchableOwner;
   std::atomic<bool> hasDispatchables{false};
   bool shuttingDown = false;
-  // delayedState 由 DelayedDispatchToEventLoop 的分离线程共享持有，避免上下文释放后悬垂访问 mz_context*
-  struct DelayedDispatchState {
-    std::mutex mu;
-    bool shuttingDown = false;
-    mz_context* mz = nullptr;
-  };
-  std::shared_ptr<DelayedDispatchState> delayedState;
+  // liveVMs 记录本分片当前存活的 VM 编号（仅在分片 OS 线程读写），用于微任务执行前跳过已销毁 VM 的顶层与 iframe 微任务
+  std::unordered_set<uint64_t> liveVMs;
+  // delayed 为本上下文唯一的延迟异步任务调度器（单一定时线程 + 可取消优先队列），由 mz_context_free 安全通知并 join 后销毁
+  DelayedDispatcher* delayed = nullptr;
 };
 
 struct mz_call {
@@ -193,6 +191,7 @@ enum WindowFastFlags : int32_t {
   FAST_FLAG_DOC_HIDDEN_SET = 1 << 6,
   FAST_FLAG_DOC_HIDDEN_TRUE = 1 << 7,
   FAST_FLAG_PERF_VERIFIED = 1 << 8,
+  FAST_FLAG_NON_LIVE = 1 << 9,
 };
 
 inline int32_t GetWindowFastFlags(JSObject* win) {
@@ -327,6 +326,7 @@ bool HostMakeRealmFn(JSContext* cx, unsigned argc, JS::Value* vp);
 bool HostWebIDLSource(JSContext* cx, unsigned argc, JS::Value* vp);
 
 // runtime_async.cpp
+bool IsGlobalNonLive(mz_context* mz, JSObject* global);
 void FrameLocation(JSContext* cx, JS::HandleObject stack, std::string* file, uint32_t* line, uint32_t* column);
 void Capture(mz_context* mz);
 bool ThrowNamed(JSContext* cx, const char* type, const char* message, const char* name);

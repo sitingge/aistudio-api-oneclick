@@ -73,6 +73,12 @@ def _reset_proxy_cache(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(var, raising=False)
 
 
+@pytest.fixture(autouse=True)
+def _isolate_proxy_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """隔离宿主机代理环境变量与缓存，防止测试受宿主机代理干扰。"""
+    _reset_proxy_cache(monkeypatch)
+
+
 def test_normalize_proxy_url_formats() -> None:
     assert cfg_mod._normalize_proxy_url("127.0.0.1:7897") == "http://127.0.0.1:7897"
     assert (
@@ -266,7 +272,7 @@ async def test_waa_daemon_restarts_when_proxy_port_switches(
         patch.object(
             cfg_mod, "get_current_proxy_url", return_value="http://127.0.0.1:10809"
         ),
-        patch.object(proc, "stop", side_effect=fake_stop) as mock_stop,
+        patch.object(proc, "_stop_unlocked", side_effect=fake_stop) as mock_stop,
         patch("asyncio.create_subprocess_exec", side_effect=fake_spawn),
         patch.object(proc, "_read_stdout_loop", new=AsyncMock()),
         patch.object(proc, "_read_stderr_loop", new=AsyncMock()),

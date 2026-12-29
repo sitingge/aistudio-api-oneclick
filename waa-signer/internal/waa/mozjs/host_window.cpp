@@ -252,6 +252,7 @@ bool HostSetNonLive(JSContext* cx, unsigned argc, JS::Value* vp) {
     JSObject* obj = js::CheckedUnwrapStatic(&args[0].toObject());
     if (obj && JS::GetClass(obj) == &WindowClass) {
       ClearWindowCacheSlots(obj);
+      SetWindowFastFlag(obj, FAST_FLAG_NON_LIVE);
       if (JS::Realm* realm = JS::GetObjectRealmOrNull(obj)) {
         JS::SetRealmNonLive(realm);
       }

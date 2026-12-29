@@ -51,12 +51,18 @@ def _console_supports_color() -> bool:
         enable_virtual_terminal_processing = 0x0004
         handle = kernel32.GetStdHandle(std_error_handle)
         mode = wintypes.DWORD(0)
-        if not handle or handle == -1 or not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+        if (
+            not handle
+            or handle == -1
+            or not kernel32.GetConsoleMode(handle, ctypes.byref(mode))
+        ):
             return False
         if mode.value & enable_virtual_terminal_processing:
             return True
         return bool(
-            kernel32.SetConsoleMode(handle, mode.value | enable_virtual_terminal_processing)
+            kernel32.SetConsoleMode(
+                handle, mode.value | enable_virtual_terminal_processing
+            )
         )
     except Exception:
         return False
@@ -198,20 +204,28 @@ def set_dump_to_file(enabled: bool | None) -> None:
 
 
 def validate_safe_dump_dir(raw_dir: str | Path) -> Path:
-    """校验 dump_dir 必须位于 data 目录或项目 dumps 子目录内，严禁指向 static/ 或系统任意目录。"""
+    """校验 dump_dir 必须位于 dumps/ 或 data/dumps/ 子目录内，严禁指向 data 根、data/accounts 或 static/。"""
     from aistudio_api.config import _PROJECT_ROOT, resolve_data_dir
 
-    candidate = Path(str(raw_dir).strip()).expanduser().resolve()
+    raw_text = str(raw_dir).strip()
+    if not raw_text:
+        raise ValueError("dump_dir 不能为空")
+    candidate = Path(raw_text).expanduser().resolve()
+    data_root = resolve_data_dir().resolve()
+    accounts_dir = (data_root / "accounts").resolve()
     allowed_roots = (
-        resolve_data_dir().resolve(),
+        (data_root / "dumps").resolve(),
         (_PROJECT_ROOT / "dumps").resolve(),
     )
+    if candidate in (data_root, accounts_dir) or candidate.is_relative_to(accounts_dir):
+        raise ValueError(
+            "dump_dir 禁止指向 data/ 根目录或 data/accounts/ 凭据目录，请使用 dumps/ 或 data/dumps/ 子目录"
+        )
     if not any(
-        candidate == root or candidate.is_relative_to(root)
-        for root in allowed_roots
+        candidate == root or candidate.is_relative_to(root) for root in allowed_roots
     ):
         raise ValueError(
-            "dump_dir 仅允许位于 data/ 或 dumps/ 目录内（防止误写 static 静态目录或任意系统路径）"
+            "dump_dir 仅允许位于 dumps/ 或 data/dumps/ 子目录内（防止混入凭据目录或越界写入）"
         )
     return candidate
 
@@ -465,15 +479,78 @@ def get_logger(name: str = "aistudio") -> logging.Logger:
 dump_logger = get_logger("dump")
 
 _SENSITIVE_FIELD_RE = re.compile(
-    r"(?i)(authorization|api[_-]?key|^key$|cookie|set-cookie|token|secret|password|auth)"
+    r"(?i)(authorization|api[_-]?key|^key$|cookie|set-cookie|token|secret|password|passwd|auth)"
 )
-_URL_KEY_RE = re.compile(r"(?i)([?&](?:key|api_key|token)=)([^&#]+)")
+_URL_KEY_RE = re.compile(
+    r"(?i)([?&](?:key|api[_-]?key|token|access[_-]?token|password|passwd|pwd|auth|secret|client_secret)=)([^&#]+)"
+)
+_DUMP_FILE_LOCK = threading.Lock()
+_DEFAULT_MAX_DUMP_FILES = 200
+_DEFAULT_MAX_DUMP_TOTAL_BYTES = 100 * 1024 * 1024
+
+
+def _get_dump_limits() -> tuple[int, int]:
+    try:
+        max_files = max(
+            1,
+            int(os.getenv("AISTUDIO_MAX_DUMP_FILES", str(_DEFAULT_MAX_DUMP_FILES))),
+        )
+    except ValueError:
+        max_files = _DEFAULT_MAX_DUMP_FILES
+    try:
+        max_bytes = max(
+            1024 * 1024,
+            int(
+                os.getenv("AISTUDIO_MAX_DUMP_BYTES", str(_DEFAULT_MAX_DUMP_TOTAL_BYTES))
+            ),
+        )
+    except ValueError:
+        max_bytes = _DEFAULT_MAX_DUMP_TOTAL_BYTES
+    return max_files, max_bytes
+
+
+def _prune_dump_dir_locked(dump_folder: Path) -> None:
+    """对 dumps/ 目录执行滚动文件数量与总大小上限裁剪。"""
+    max_files, max_bytes = _get_dump_limits()
+    entries: list[tuple[float, int, Path]] = []
+    total_size = 0
+    try:
+        for item in dump_folder.iterdir():
+            if not item.is_file() or item.suffix != ".json":
+                continue
+            if item.name == "latest_request.json":
+                continue
+            try:
+                st = item.stat()
+            except OSError:
+                continue
+            total_size += st.st_size
+            entries.append((st.st_mtime, st.st_size, item))
+    except OSError:
+        return
+
+    if len(entries) <= max_files and total_size <= max_bytes:
+        return
+    entries.sort(key=lambda x: x[0])
+    remaining_files = len(entries)
+    for _mtime, fsize, fpath in entries:
+        if remaining_files <= max_files and total_size <= max_bytes:
+            break
+        try:
+            fpath.unlink(missing_ok=True)
+            remaining_files -= 1
+            total_size = max(0, total_size - fsize)
+        except OSError:
+            continue
 
 
 def _mask_url_secrets(raw_url: str) -> str:
     if not raw_url:
         return raw_url
-    return _URL_KEY_RE.sub(lambda m: f"{m.group(1)}***", raw_url)
+    from aistudio_api.infrastructure.utils.common import redact_proxy_url
+
+    redacted = redact_proxy_url(raw_url) or raw_url
+    return _URL_KEY_RE.sub(lambda m: f"{m.group(1)}***", redacted)
 
 
 def _mask_sensitive_value(key: str, val: str) -> str:
@@ -481,9 +558,12 @@ def _mask_sensitive_value(key: str, val: str) -> str:
         return "***"
     k_lower = key.lower()
     if "authorization" in k_lower:
-        return val[:12] + "..." if len(val) > 12 else "***"
+        scheme, sep, _rest = val.strip().partition(" ")
+        if sep and scheme and len(scheme) <= 24 and scheme.replace("-", "").isalnum():
+            return f"{scheme} ***"
+        return "***"
     if _SENSITIVE_FIELD_RE.search(k_lower):
-        return val[:6] + "..." if len(val) > 6 else "***"
+        return "***"
     return val
 
 
@@ -569,8 +649,11 @@ def dump_request_exchange(
             + "\n"
         )
     dump_file_path: Path | None = None
-    if is_dump_to_file_enabled():
+    # 跳过 401/403 未鉴权或拒绝请求的文件落盘，避免扫描器写满磁盘
+    if is_dump_to_file_enabled() and int(status_code) not in (401, 403):
         try:
+            from aistudio_api.infrastructure.utils.common import atomic_write_text
+
             dump_folder = get_dump_dir()
             clean_id = re.sub(r"[^\w\-.]", "_", req_id)
             dump_file_path = dump_folder / f"{clean_id}.json"
@@ -589,6 +672,7 @@ def dump_request_exchange(
                 except Exception:
                     parsed_resp = response_text
 
+            # 仅保留去重后的单份脱敏字段，避免双份大报文倍增磁盘占用与泄露敏感凭据
             record_data = {
                 "req_id": req_id,
                 "timestamp": timestamp,
@@ -599,29 +683,24 @@ def dump_request_exchange(
                 "model": model,
                 "account_id": account_id,
                 "auth_user": auth_user,
-                # 仅落盘脱敏后的请求/响应头与查询参数，严禁把 Authorization / Cookie / API Key 明文写入磁盘
                 "headers": safe_headers,
-                "safe_headers": safe_headers,
                 "query_params": safe_query_params,
-                "safe_query_params": safe_query_params,
                 "body": parsed_body,
-                "raw_body": body_text,
                 "status_code": status_code,
                 "elapsed_ms": elapsed_ms,
                 "is_stream": is_stream,
                 "response_headers": safe_resp_headers if response_headers else {},
-                "safe_response_headers": safe_resp_headers if response_headers else {},
                 "response_body": parsed_resp,
-                "raw_response_body": response_text,
                 "token_usage": token_usage,
                 "finish_reason": finish_reason,
                 "error_detail": error_detail,
             }
             serialized = json.dumps(record_data, ensure_ascii=False, indent=2)
-            dump_file_path.write_text(serialized, encoding="utf-8")
-
-            latest_file = dump_folder / "latest_request.json"
-            latest_file.write_text(serialized, encoding="utf-8")
+            with _DUMP_FILE_LOCK:
+                atomic_write_text(dump_file_path, serialized, mode=0o600)
+                latest_file = dump_folder / "latest_request.json"
+                atomic_write_text(latest_file, serialized, mode=0o600)
+                _prune_dump_dir_locked(dump_folder)
         except Exception as e:
             dump_logger.warning("请求文件转储失败: %s", e)
 
@@ -641,7 +720,7 @@ def dump_request_exchange(
         f"\n==================== [请求报文转储: {req_id}] ====================\n"
         f"记录时间:     {timestamp}\n"
         f"客户端:       {client}\n"
-        f"请求接口:     {method} {url}\n"
+        f"请求接口:     {method} {safe_url}\n"
         f"{model_line}"
         f"{acc_line}"
         f"{file_line}"

@@ -81,6 +81,9 @@ uint32_t mz_global_new(mz_context* mz, uint32_t same, const char* timezone, cons
 // mz_set_non_live 标记全局对象所属 Realm 已停用并清空其 Window 保留槽
 void mz_set_non_live(mz_context* mz, uint32_t global);
 
+// mz_mark_vm_closed 标记指定 VM 已关闭，清理其残留拒绝记录并在无存活 VM 时排空微任务队列
+void mz_mark_vm_closed(mz_context* mz, uint64_t vm_id);
+
 // mz_set_anchor_global 登记分片锚点全局对象句柄，供跨 Realm 异常重建识别锚点 Realm
 void mz_set_anchor_global(mz_context* mz, uint32_t global);
 
@@ -136,8 +139,8 @@ uint32_t mz_new_object(mz_context* mz, uint32_t global);
 // mz_parse_json 在 global 的 Realm 中解析 UTF-8 JSON
 bool mz_parse_json(mz_context* mz, uint32_t global, const char* json, size_t len, mz_value* out);
 
-// mz_new_function 在 global 的 Realm 中新建转调 Go 槽位 native 的函数，nargs 为函数 length
-uint32_t mz_new_function(mz_context* mz, uint32_t global, const char* name, uint32_t nargs, int32_t native);
+// mz_new_function 在 global 的 Realm 中新建转调 Go 槽位 native 的函数，nargs 为函数 length，generation 用于代际防误调
+uint32_t mz_new_function(mz_context* mz, uint32_t global, const char* name, uint32_t nargs, int32_t native, uint32_t generation);
 
 // mz_install_host_natives 在 target 上定义 C++ 实现的浏览器宿主原生函数
 bool mz_install_host_natives(mz_context* mz, uint32_t target);

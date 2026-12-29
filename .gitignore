@@ -11,11 +11,14 @@ build/
 
 /data/
 /tmp/
+/config.yaml
 stream_response.txt
 dumps/
 .vscode/
 !docs/BOTGUARD_VERIFICATION_CHAIN.md
 .env
+.env.local
+.env.*.local
 uv.toml
 .uv.toml
 uv.lock
@@ -31,6 +34,7 @@ db/
 node_modules/
 web/node_modules/
 web/dist/
+*.tsbuildinfo
 
 # Repomix outputs
 repomix-output.*
@@ -38,8 +42,11 @@ repomix.config.*
 
 # waa-signer binary & cache
 waa-signer/bin/*
-!waa-signer/bin/waa-signer.exe
 waa-signer/.deps/
+
+# Packed browser extensions (built reproducibly via scripts/pack_extensions.py or CI)
+extension/extension.zip
+extension-firefox/*.xpi
 
 
 # 一键包仓库不带上游 CI 工作流（推送需要 workflow 权限）

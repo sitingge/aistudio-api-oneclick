@@ -23,10 +23,12 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
@@ -37,9 +39,16 @@ from typing import Any
 DEFAULT_REPO = "sitingge/aistudio-api-oneclick"
 DEFAULT_BRANCH = "save"
 DEFAULT_CHANNEL = "stable"
-UPDATER_PROTOCOL_VERSION = 5
-USER_AGENT = "aistudio-api-oneclick-updater/5.0"
+UPDATER_PROTOCOL_VERSION = 6
+USER_AGENT = "aistudio-api-oneclick-updater/6.0"
 SIGNER_SOURCE_FINGERPRINT_REL = "waa-signer/.signer_source_sha256"
+
+# 下载与解压安全上限（防 OOM / Zip 炸弹）
+MAX_DOWNLOAD_BYTES = 150 * 1024 * 1024
+MAX_TEXT_RESPONSE_BYTES = 10 * 1024 * 1024
+MAX_EXTRACT_TOTAL_BYTES = 512 * 1024 * 1024
+MAX_EXTRACT_SINGLE_FILE_BYTES = 150 * 1024 * 1024
+MAX_EXTRACT_FILES = 10000
 # 第三方镜像只用来加速：查询更新信息，以及下载「已知官方 SHA-256」的发布包（下载后必须比对一致）。
 # 没有官方校验值时一律只走 GitHub 官方地址，避免镜像站被劫持或替换后把恶意代码装进来。
 GITHUB_MIRRORS: tuple[str, ...] = (
@@ -61,7 +70,7 @@ MANAGED_SYNC_DIRS: tuple[str, ...] = (
     "tests",
 )
 
-# Paths relative to project root that must NEVER be overwritten during update
+# Paths relative to project root that must NEVER be overwritten during update (case-insensitive)
 PRESERVED_TOP_LEVEL: frozenset[str] = frozenset(
     {
         "data",
@@ -71,6 +80,8 @@ PRESERVED_TOP_LEVEL: frozenset[str] = frozenset(
         ".pytest_cache",
         ".ruff_cache",
         "config.yaml",
+        ".env",
+        ".env.local",
     }
 )
 PRESERVED_PREFIXES: tuple[str, ...] = (
@@ -178,7 +189,9 @@ def _extract_pyproject_dependency_spec(path: Path) -> Any:
 def _pyproject_deps_changed(src: Path, dst: Path) -> bool:
     if not dst.is_file():
         return True
-    return _extract_pyproject_dependency_spec(src) != _extract_pyproject_dependency_spec(dst)
+    return _extract_pyproject_dependency_spec(
+        src
+    ) != _extract_pyproject_dependency_spec(dst)
 
 
 def _configure_stdio_utf8() -> None:
@@ -422,7 +435,9 @@ def read_local_version_info(root: Path) -> dict[str, Any]:
     if st_path.is_file():
         try:
             data = json.loads(st_path.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and (data.get("release_tag") or data.get("commit_sha")):
+            if isinstance(data, dict) and (
+                data.get("release_tag") or data.get("commit_sha")
+            ):
                 sha = str(data.get("commit_sha") or "").strip().lower()
                 rel_tag = str(data.get("release_tag") or "").strip()
                 commit_ts = _parse_iso_ts(
@@ -439,7 +454,9 @@ def read_local_version_info(root: Path) -> dict[str, Any]:
                 state_info = {
                     "app_version": app_version,
                     "version_summary": version_summary,
-                    "channel": _normalize_channel(str(data.get("channel") or resolved_channel)),
+                    "channel": _normalize_channel(
+                        str(data.get("channel") or resolved_channel)
+                    ),
                     "release_tag": rel_tag or vfields.get("release_tag", ""),
                     "release_asset_id": str(data.get("release_asset_id") or "").strip(),
                     "release_prerelease": bool(
@@ -502,8 +519,10 @@ def read_local_version_info(root: Path) -> dict[str, Any]:
                 info["updated_ts"] is None or latest_mtime > float(info["updated_ts"])
             ):
                 info["updated_ts"] = latest_mtime
-                info["updated_at"] = datetime.fromtimestamp(latest_mtime).astimezone().strftime(
-                    "%Y-%m-%d %H:%M:%S"
+                info["updated_at"] = (
+                    datetime.fromtimestamp(latest_mtime)
+                    .astimezone()
+                    .strftime("%Y-%m-%d %H:%M:%S")
                 )
                 if info["source"] == "unknown":
                     info["source"] = "file_mtime"
@@ -511,6 +530,59 @@ def read_local_version_info(root: Path) -> dict[str, Any]:
             pass
 
     return info
+
+
+def _normalized_host_port(parsed: urllib.parse.ParseResult) -> tuple[str, int]:
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return host, port
+
+
+class _SafeHTTPRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """禁止 HTTPS->HTTP 协议降级与非 HTTP(S) 跳转，并在跨主机重定向时剥离敏感认证头。"""
+
+    _SENSITIVE_HEADERS: frozenset[str] = frozenset(
+        {"authorization", "cookie", "proxy-authorization"}
+    )
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        orig_url = req.full_url
+        resolved_url = urllib.parse.urljoin(orig_url, newurl)
+        orig_parsed = urllib.parse.urlparse(orig_url)
+        new_parsed = urllib.parse.urlparse(resolved_url)
+        orig_scheme = orig_parsed.scheme.lower()
+        new_scheme = new_parsed.scheme.lower()
+
+        if new_scheme not in ("http", "https"):
+            raise urllib.error.HTTPError(
+                resolved_url,
+                code,
+                f"Refused redirect to unsupported scheme: {new_scheme!r}",
+                headers,
+                fp,
+            )
+        if orig_scheme == "https" and new_scheme != "https":
+            raise urllib.error.HTTPError(
+                resolved_url,
+                code,
+                "Refused insecure HTTPS-to-HTTP redirect",
+                headers,
+                fp,
+            )
+
+        new_req = super().redirect_request(req, fp, code, msg, headers, resolved_url)
+        if new_req is None:
+            return None
+
+        if _normalized_host_port(orig_parsed) != _normalized_host_port(new_parsed):
+            for hdr_dict in (new_req.headers, new_req.unredirected_hdrs):
+                for hdr_name in list(hdr_dict.keys()):
+                    if hdr_name.lower() in self._SENSITIVE_HEADERS:
+                        del hdr_dict[hdr_name]
+        return new_req
 
 
 def _build_opener(proxy_url: str | None = None) -> urllib.request.OpenerDirector:
@@ -526,11 +598,40 @@ def _build_opener(proxy_url: str | None = None) -> urllib.request.OpenerDirector
             or ""
         )
     ).strip()
+    handlers: list[urllib.request.BaseHandler] = [_SafeHTTPRedirectHandler()]
     if resolved_proxy:
-        return urllib.request.build_opener(
-            urllib.request.ProxyHandler({"http": resolved_proxy, "https": resolved_proxy})
+        handlers.append(
+            urllib.request.ProxyHandler(
+                {"http": resolved_proxy, "https": resolved_proxy}
+            )
         )
-    return urllib.request.build_opener()
+    return urllib.request.build_opener(*handlers)
+
+
+def _read_stream_bounded(resp: Any, *, max_bytes: int, url: str) -> bytes:
+    content_len_hdr = None
+    if hasattr(resp, "headers") and resp.headers is not None:
+        with contextlib.suppress(Exception):
+            content_len_hdr = resp.headers.get("Content-Length")
+    if content_len_hdr:
+        with contextlib.suppress(ValueError, TypeError):
+            declared = int(str(content_len_hdr).strip())
+            if declared > max_bytes:
+                raise RuntimeError(
+                    f"响应体积 ({declared} bytes) 超过安全上限 ({max_bytes} bytes): {url}"
+                )
+    buf = bytearray()
+    chunk_size = 64 * 1024
+    while True:
+        chunk = resp.read(chunk_size)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            raise RuntimeError(
+                f"响应体积超过安全上限 ({max_bytes} bytes)，已中止下载: {url}"
+            )
+    return bytes(buf)
 
 
 def _http_get_json(
@@ -541,12 +642,15 @@ def _http_get_json(
         "User-Agent": USER_AGENT,
         "Accept": "application/vnd.github+json",
     }
+    parsed = urllib.parse.urlparse(url)
     token = (os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN") or "").strip()
-    if token:
+    if token and (parsed.hostname or "").lower() in ("api.github.com", "github.com"):
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, headers=headers)
     with opener.open(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8", errors="replace")
+        raw = _read_stream_bounded(
+            resp, max_bytes=MAX_TEXT_RESPONSE_BYTES, url=url
+        ).decode("utf-8", errors="replace")
         return json.loads(raw)
 
 
@@ -562,10 +666,14 @@ def _http_get_text(
         },
     )
     with opener.open(req, timeout=timeout) as resp:
-        return resp.read().decode("utf-8", errors="replace")
+        return _read_stream_bounded(
+            resp, max_bytes=MAX_TEXT_RESPONSE_BYTES, url=url
+        ).decode("utf-8", errors="replace")
 
 
-def _parse_github_commits_atom(xml_text: str, *, limit: int = 10) -> list[dict[str, Any]]:
+def _parse_github_commits_atom(
+    xml_text: str, *, limit: int = 10
+) -> list[dict[str, Any]]:
     """Parse GitHub's public commits/{branch}.atom feed into GitHub API commit shape."""
     root = ET.fromstring(xml_text)
     entries: list[dict[str, Any]] = []
@@ -681,19 +789,23 @@ def _fetch_head_via_git_ls_remote(
 
 
 def _http_download_bytes(
-    url: str, *, timeout: float = 60.0, proxy_url: str | None = None
+    url: str,
+    *,
+    timeout: float = 60.0,
+    proxy_url: str | None = None,
+    max_bytes: int = MAX_DOWNLOAD_BYTES,
 ) -> bytes:
     opener = _build_opener(proxy_url)
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     with opener.open(req, timeout=timeout) as resp:
-        return resp.read()
+        return _read_stream_bounded(resp, max_bytes=max_bytes, url=url)
 
 
 def _normalize_sha256_digest(value: Any) -> str:
     """把 GitHub 资产的 ``sha256:<hex>`` 统一成 64 位小写十六进制；格式不对时返回空串。"""
     text = str(value or "").strip().lower()
     if text.startswith("sha256:"):
-        text = text[len("sha256:"):]
+        text = text[len("sha256:") :]
     return text if re.fullmatch(r"[0-9a-f]{64}", text) else ""
 
 
@@ -719,7 +831,16 @@ def _is_prerelease_tag(tag_name: str, title: str = "") -> bool:
     combined = f"{tag_name} {title}".lower()
     return any(
         token in combined
-        for token in ("-beta", ".beta", "beta", "-alpha", "-rc", "测试版", "preview", "canary")
+        for token in (
+            "-beta",
+            ".beta",
+            "beta",
+            "-alpha",
+            "-rc",
+            "测试版",
+            "preview",
+            "canary",
+        )
     )
 
 
@@ -878,7 +999,7 @@ def _fetch_github_releases(
             )
             parsed = _parse_github_releases_atom(xml_text, repo_name)
             if parsed:
-                return parsed, "atom"
+                return parsed, ("atom_mirror" if prefix else "atom")
         except Exception as exc:
             last_err = exc
             continue
@@ -936,12 +1057,8 @@ def select_release_for_channel(
         reverse=True,
     )
     sorted_releases = [item for _, item in ordered]
-    latest_stable = next(
-        (r for r in sorted_releases if not r.get("prerelease")), None
-    )
-    latest_beta = next(
-        (r for r in sorted_releases if r.get("prerelease")), None
-    )
+    latest_stable = next((r for r in sorted_releases if not r.get("prerelease")), None)
+    latest_beta = next((r for r in sorted_releases if r.get("prerelease")), None)
     norm_channel = _normalize_channel(channel)
     if norm_channel == "stable":
         target = latest_stable
@@ -980,8 +1097,10 @@ def _scrape_release_zip_assets(
         if any(url == known for known, _ in assets):
             continue
         end = links[index + 1].start() if index + 1 < len(links) else len(page)
-        digest = re.search(r"sha256:[0-9a-fA-F]{64}", page[match.end():end])
-        assets.append((url, _normalize_sha256_digest(digest.group(0)) if digest else ""))
+        digest = re.search(r"sha256:[0-9a-fA-F]{64}", page[match.end() : end])
+        assets.append(
+            (url, _normalize_sha256_digest(digest.group(0)) if digest else "")
+        )
     return assets
 
 
@@ -992,53 +1111,47 @@ def _download_release_archive(
     timeout: float = 120.0,
     proxy_url: str | None = None,
 ) -> bytes:
-    """下载指定 Release 的 ZIP 更新包，并核对 GitHub 官方公布的 SHA-256。
+    """下载指定 Release 的 ZIP 更新包，并强制核对 GitHub 官方公布的 SHA-256（Fail-Closed）。
 
-    镜像只在已知官方校验值时启用；没有校验值的备用地址只允许直连 GitHub。
+    严禁静默降级至无 SHA-256 摘要的 archive/refs/tags/*.zip 或 zipball_url。
     """
     tag_name = str(remote.get("tag_name") or "").strip()
     if tag_name and not _is_safe_tag_name(tag_name):
         raise RuntimeError(f"Release 标签名格式异常，已中止更新: {tag_name[:80]!r}")
-    is_pre = bool(remote.get("prerelease"))
-    candidates: dict[str, str] = {}
+
+    verified_candidates: dict[str, str] = {}
 
     asset_url = str(remote.get("asset_url") or "").strip()
     if asset_url:
         if not _is_official_repo_url(asset_url, repo_name):
             raise RuntimeError("更新包地址不属于上游仓库，已中止更新")
-        candidates[asset_url] = _normalize_sha256_digest(remote.get("asset_digest"))
+        digest = _normalize_sha256_digest(remote.get("asset_digest"))
+        if digest:
+            verified_candidates[asset_url] = digest
 
-    if tag_name and not any(candidates.values()):
+    if tag_name and not verified_candidates:
         for url, digest in _scrape_release_zip_assets(
             repo_name, tag_name, timeout=10.0, proxy_url=proxy_url
         ):
-            if _is_official_repo_url(url, repo_name) and (not asset_url or url == asset_url):
-                candidates[url] = digest
+            if (
+                digest
+                and _is_official_repo_url(url, repo_name)
+                and (not asset_url or url == asset_url)
+            ):
+                verified_candidates[url] = digest
 
-    if tag_name and not asset_url:
-        std_names = (
-            ("aistudio-api-oneclick-beta.zip", "aistudio-api-oneclick-stable.zip")
-            if is_pre
-            else ("aistudio-api-oneclick-stable.zip", "aistudio-api-oneclick.zip")
+    if not verified_candidates:
+        raise RuntimeError(
+            "无法获取 GitHub 官方 SHA-256 摘要，已拒绝未经完整性校验的更新包"
+            "（无法直连 GitHub 时请先开启代理再试）"
         )
-        for name in std_names:
-            candidates.setdefault(
-                f"https://github.com/{repo_name}/releases/download/{tag_name}/{name}", ""
-            )
-    if tag_name:
-        candidates.setdefault(
-            f"https://github.com/{repo_name}/archive/refs/tags/{tag_name}.zip", ""
-        )
-
-    zipball_url = str(remote.get("zipball_url") or "").strip()
-    if zipball_url and _is_official_repo_url(zipball_url, repo_name):
-        candidates.setdefault(zipball_url, "")
 
     errors: list[str] = []
-    for mirror in GITHUB_MIRRORS:
-        for base_url, digest in candidates.items():
-            if mirror and not digest:
-                continue
+    sha_mismatch_errors: list[str] = []
+    for base_url, digest in verified_candidates.items():
+        if not digest:
+            continue
+        for mirror in GITHUB_MIRRORS:
             url = f"{mirror}{base_url}"
             try:
                 data = (
@@ -1049,18 +1162,95 @@ def _download_release_archive(
                 if not data or data[:2] != b"PK":
                     errors.append(f"{url}: 响应不是有效的 ZIP 包")
                     continue
-                if digest and hashlib.sha256(data).hexdigest() != digest:
-                    errors.append(f"{url}: 文件与 GitHub 官方 SHA-256 不一致，已丢弃")
+                if hashlib.sha256(data).hexdigest() != digest:
+                    msg = f"{url}: 文件与 GitHub 官方 SHA-256 不一致，已丢弃"
+                    errors.append(msg)
+                    sha_mismatch_errors.append(msg)
                     continue
                 return data
             except Exception as exc:
                 errors.append(f"{url}: {exc}")
+
+    if sha_mismatch_errors:
+        raise RuntimeError(
+            "Release 更新包 SHA-256 完整性校验失败，已中止更新: "
+            + " | ".join(sha_mismatch_errors[:3])
+        )
     raise RuntimeError(
-        "下载 Release 更新包失败（无法直连 GitHub 时请先开启代理再试）: " + " | ".join(errors[:3])
+        "下载 Release 更新包失败（无法直连 GitHub 时请先开启代理再试）: "
+        + " | ".join(errors[:3])
     )
 
 
-def _summarize_release_channel_item(rel: dict[str, Any] | None) -> dict[str, Any] | None:
+def _parse_release_version_tuple(tag: str) -> tuple[int, ...] | None:
+    """从 Release 标签（如 v2026.12.28-stable / v2026.12.24.4-beta）提取主版本号元组。"""
+    m = re.match(r"^\s*v?(\d+(?:\.\d+)*)", str(tag or "").strip(), re.I)
+    if not m:
+        return None
+    parts = [int(seg) for seg in m.group(1).split(".")]
+    return tuple(parts) if parts else None
+
+
+def _compare_version_tuples(left: tuple[int, ...], right: tuple[int, ...]) -> int:
+    max_len = max(len(left), len(right))
+    a = left + (0,) * (max_len - len(left))
+    b = right + (0,) * (max_len - len(right))
+    if a < b:
+        return -1
+    if a > b:
+        return 1
+    return 0
+
+
+def _is_release_downgrade(
+    local: dict[str, Any],
+    target_tag: str,
+    target_ts: float,
+    *,
+    feed_source: str,
+    is_channel_switch: bool,
+) -> bool:
+    """校验目标 Release 是否构成降级回滚（非显式切换通道时拒绝回滚至更旧版本）。"""
+    if is_channel_switch:
+        return False
+    local_tag = str(local.get("release_tag") or "").strip()
+    if not local_tag or local_tag.lower() == target_tag.lower():
+        return False
+
+    local_ts = local.get("updated_ts")
+    local_ts_f = float(local_ts) if isinstance(local_ts, (int, float)) else None
+    local_ver = _parse_release_version_tuple(local_tag)
+    target_ver = _parse_release_version_tuple(target_tag)
+
+    if local_ver is not None and target_ver is not None:
+        cmp = _compare_version_tuples(target_ver, local_ver)
+        if cmp < 0:
+            return True
+        if (
+            cmp == 0
+            and local_ts_f is not None
+            and target_ts > 0
+            and target_ts < (local_ts_f - 60.0)
+        ):
+            return True
+        return bool(
+            feed_source in ("atom", "atom_mirror")
+            and local_ts_f is not None
+            and target_ts > 0
+            and target_ts < (local_ts_f - 86400.0)
+        )
+
+    if local_ts_f is not None:
+        if target_ts > 0 and target_ts < (local_ts_f - 60.0):
+            return True
+        if feed_source in ("atom", "atom_mirror") and target_ts <= 0:
+            return True
+    return False
+
+
+def _summarize_release_channel_item(
+    rel: dict[str, Any] | None,
+) -> dict[str, Any] | None:
     if not rel:
         return None
     asset_url, asset_name, asset_size = _select_release_zip_asset(rel)
@@ -1078,7 +1268,6 @@ def _summarize_release_channel_item(rel: dict[str, Any] | None) -> dict[str, Any
 
 
 def _check_release_update(
-    root: Path,
     *,
     repo_name: str,
     branch_name: str,
@@ -1093,6 +1282,7 @@ def _check_release_update(
     version_summary = str(local.get("version_summary") or "")
     releases_url = f"https://github.com/{repo_name}/releases"
 
+    feed_source = "api"
     if releases_override is not None:
         releases = [
             r
@@ -1100,7 +1290,7 @@ def _check_release_update(
             if (r := _normalize_release_record(item)) is not None
         ]
     else:
-        releases, _ = _fetch_github_releases(
+        releases, feed_source = _fetch_github_releases(
             repo_name, timeout=timeout, proxy_url=proxy_url
         )
 
@@ -1132,13 +1322,20 @@ def _check_release_update(
     target_body = str(target.get("body") or "").strip()
     target_is_pre = bool(target.get("prerelease"))
     target_date_iso = str(target.get("published_at") or "")
-    target_date_local = str(target.get("published_local") or _format_local_time(target_date_iso))
-    target_ts = float(target.get("published_ts") or _parse_iso_ts(target_date_iso) or 0.0)
+    target_date_local = str(
+        target.get("published_local") or _format_local_time(target_date_iso)
+    )
+    target_ts = float(
+        target.get("published_ts") or _parse_iso_ts(target_date_iso) or 0.0
+    )
     asset_url, asset_name, asset_size = _select_release_zip_asset(target)
     asset_id = ""
     asset_digest = ""
     for a in target.get("assets") or []:
-        if isinstance(a, dict) and str(a.get("browser_download_url") or "") == asset_url:
+        if (
+            isinstance(a, dict)
+            and str(a.get("browser_download_url") or "") == asset_url
+        ):
             asset_id = str(a.get("id") or "").strip()
             asset_digest = str(a.get("digest") or "")
             break
@@ -1147,7 +1344,30 @@ def _check_release_update(
     local_tag = str(local.get("release_tag") or "").strip()
     local_asset_id = str(local.get("release_asset_id") or "").strip()
     local_ts = local.get("updated_ts")
-    if local_tag:
+    effective_channel_label = "测试版" if target_is_pre else "稳定版"
+    local_is_pre = bool(local.get("release_prerelease")) or (
+        "beta" in local_tag.lower() if local_tag else local.get("channel") == "beta"
+    )
+    local_release_type = "beta" if local_is_pre else "stable"
+    effective_release_type = "beta" if target_is_pre else "stable"
+    is_channel_switch = bool(local_tag) and (
+        local_release_type != effective_release_type
+    )
+    switch_direction = (
+        ("to_beta" if effective_release_type == "beta" else "to_stable")
+        if is_channel_switch
+        else ""
+    )
+    downgrade_blocked = _is_release_downgrade(
+        local,
+        target_tag,
+        target_ts,
+        feed_source=feed_source,
+        is_channel_switch=is_channel_switch,
+    )
+    if downgrade_blocked:
+        has_update = False
+    elif local_tag:
         if local_tag.lower() != target_tag.lower():
             has_update = True
         elif asset_id and local_asset_id and asset_id != local_asset_id:
@@ -1165,7 +1385,11 @@ def _check_release_update(
     else:
         # 旧版（无 release_tag 记录）默认提示可升级到最新 Release
         has_update = True
-        if isinstance(local_ts, (int, float)) and target_ts > 0 and (float(local_ts) - target_ts) > 86400:
+        if (
+            isinstance(local_ts, (int, float))
+            and target_ts > 0
+            and (float(local_ts) - target_ts) > 86400
+        ):
             has_update = False
 
     def _release_to_entry(rel: dict[str, Any]) -> dict[str, str]:
@@ -1178,7 +1402,10 @@ def _check_release_update(
             msg = f"{msg}\n{body}"
         return {
             "sha": tag,
-            "date": str(rel.get("published_local") or _format_local_time(str(rel.get("published_at") or ""))),
+            "date": str(
+                rel.get("published_local")
+                or _format_local_time(str(rel.get("published_at") or ""))
+            ),
             "message": msg,
         }
 
@@ -1197,21 +1424,11 @@ def _check_release_update(
     recent_entries = [_release_to_entry(r) for r in ordered_for_display[:8]]
     pending_entries = [_release_to_entry(target)] if has_update else recent_entries[:5]
 
-    effective_channel_label = "测试版" if target_is_pre else "稳定版"
-    local_is_pre = bool(local.get("release_prerelease")) or (
-        "beta" in local_tag.lower() if local_tag else local.get("channel") == "beta"
-    )
-    local_release_type = "beta" if local_is_pre else "stable"
-    effective_release_type = "beta" if target_is_pre else "stable"
-    is_channel_switch = bool(local_tag) and (local_release_type != effective_release_type)
-    switch_direction = (
-        ("to_beta" if effective_release_type == "beta" else "to_stable")
-        if is_channel_switch
-        else ""
-    )
     return {
         "ok": True,
         "source": "release",
+        "feed_source": feed_source,
+        "downgrade_blocked": downgrade_blocked,
         "channel": channel,
         "local_release_type": local_release_type,
         "effective_release_type": effective_release_type,
@@ -1234,7 +1451,9 @@ def _check_release_update(
             "short_sha": target_tag,
             "date_iso": target_date_iso,
             "date_local": target_date_local,
-            "message": f"{target_title}\n{target_body}".strip() if target_body else target_title,
+            "message": f"{target_title}\n{target_body}".strip()
+            if target_body
+            else target_title,
             "asset_id": asset_id,
             "asset_name": asset_name,
             "asset_size": asset_size,
@@ -1276,7 +1495,6 @@ def check_upstream_update(
     release_err: Exception | None = None
     try:
         rel_res = _check_release_update(
-            root,
             repo_name=repo_name,
             branch_name=branch_name,
             channel=resolved_channel,
@@ -1353,7 +1571,9 @@ def check_upstream_update(
 
     latest = commits_raw[0]
     remote_sha = str(latest.get("sha") or "")
-    remote_commit = latest.get("commit") if isinstance(latest.get("commit"), dict) else {}
+    remote_commit = (
+        latest.get("commit") if isinstance(latest.get("commit"), dict) else {}
+    )
     remote_committer = (
         remote_commit.get("committer")
         if isinstance(remote_commit.get("committer"), dict)
@@ -1375,14 +1595,22 @@ def check_upstream_update(
             c_sha = str(item.get("sha") or "").strip().lower()
             if not c_sha:
                 continue
-            if c_sha == local_sha or c_sha.startswith(local_sha) or local_sha.startswith(c_sha[:7]):
+            if (
+                c_sha == local_sha
+                or c_sha.startswith(local_sha)
+                or local_sha.startswith(c_sha[:7])
+            ):
                 matched_idx = idx
                 break
         if matched_idx == 0:
             has_update = False
         else:
             has_update = True
-            slice_items = commits_raw[:matched_idx] if matched_idx is not None else commits_raw[:5]
+            slice_items = (
+                commits_raw[:matched_idx]
+                if matched_idx is not None
+                else commits_raw[:5]
+            )
             for item in slice_items:
                 c_obj = item.get("commit") or {}
                 c_dt = (c_obj.get("committer") or {}).get("date") or ""
@@ -1439,7 +1667,9 @@ def check_upstream_update(
                 )
                 raw_files = cmp_data.get("files") if isinstance(cmp_data, dict) else []
             else:
-                det_url = f"https://api.github.com/repos/{repo_name}/commits/{remote_sha}"
+                det_url = (
+                    f"https://api.github.com/repos/{repo_name}/commits/{remote_sha}"
+                )
                 detail = (
                     _http_get_json(det_url, timeout=timeout, proxy_url=proxy_url)
                     if proxy_url is not None
@@ -1499,11 +1729,198 @@ def check_upstream_update(
     }
 
 
-def _should_preserve(rel_posix: str) -> bool:
-    top = rel_posix.split("/", 1)[0]
+def _collect_dynamic_preserved_paths(
+    root: Path,
+) -> tuple[frozenset[str], tuple[str, ...]]:
+    """根据环境变量收集位于项目根目录内的自定义配置/数据保护路径（大小写不敏感）。"""
+    exact: set[str] = set()
+    prefixes: list[str] = []
+    try:
+        root_resolved = root.resolve()
+    except OSError:
+        return frozenset(), ()
+
+    file_env_vars = (
+        "AISTUDIO_CONFIG_FILE",
+        "AISTUDIO_STATS_FILE",
+        "AISTUDIO_ROTATOR_STATE_FILE",
+    )
+    dir_env_vars = (
+        "AISTUDIO_DATA_DIR",
+        "AISTUDIO_ACCOUNTS_DIR",
+    )
+    for var in file_env_vars:
+        raw = (os.getenv(var) or "").strip()
+        if not raw:
+            continue
+        cand = Path(raw)
+        if not cand.is_absolute():
+            cand = root_resolved / cand
+        with contextlib.suppress(OSError, ValueError):
+            rel = (
+                cand.resolve()
+                .relative_to(root_resolved)
+                .as_posix()
+                .casefold()
+                .strip("/")
+            )
+            if rel:
+                exact.add(rel)
+
+    for var in dir_env_vars:
+        raw = (os.getenv(var) or "").strip()
+        if not raw:
+            continue
+        cand = Path(raw)
+        if not cand.is_absolute():
+            cand = root_resolved / cand
+        with contextlib.suppress(OSError, ValueError):
+            rel = (
+                cand.resolve()
+                .relative_to(root_resolved)
+                .as_posix()
+                .casefold()
+                .strip("/")
+            )
+            if rel:
+                exact.add(rel)
+                prefixes.append(f"{rel}/")
+
+    return frozenset(exact), tuple(prefixes)
+
+
+def _should_preserve(
+    rel_posix: str,
+    *,
+    extra_exact: frozenset[str] = frozenset(),
+    extra_prefixes: tuple[str, ...] = (),
+) -> bool:
+    norm = rel_posix.replace("\\", "/").lstrip("/").casefold()
+    if not norm:
+        return True
+    top = norm.split("/", 1)[0]
     if top in PRESERVED_TOP_LEVEL:
         return True
-    return any(rel_posix.startswith(prefix) for prefix in PRESERVED_PREFIXES)
+    if top.startswith(".env.") and top != ".env.example":
+        return True
+    if any(norm.startswith(prefix) for prefix in PRESERVED_PREFIXES):
+        return True
+    if norm in extra_exact:
+        return True
+    return any(norm.startswith(prefix) for prefix in extra_prefixes)
+
+
+def _safe_extract_zip(
+    raw_zip: bytes,
+    dest_dir: Path,
+    *,
+    max_files: int = MAX_EXTRACT_FILES,
+    max_single_file_bytes: int = MAX_EXTRACT_SINGLE_FILE_BYTES,
+    max_total_bytes: int = MAX_EXTRACT_TOTAL_BYTES,
+) -> None:
+    """安全解压 ZIP：逐成员校验路径越界、拒绝符号链接并限制单文件与总解压字节数。"""
+    dest_resolved = dest_dir.resolve()
+    extracted_files = 0
+    total_written = 0
+
+    with zipfile.ZipFile(io.BytesIO(raw_zip)) as zf:
+        infos = zf.infolist()
+        if len(infos) > max_files:
+            raise RuntimeError(
+                f"更新包文件数 ({len(infos)}) 超过安全上限 ({max_files})，已中止更新"
+            )
+
+        for info in infos:
+            unix_mode = (info.external_attr >> 16) & 0xFFFF
+            if stat.S_ISLNK(unix_mode):
+                raise RuntimeError(
+                    f"更新包包含非法的符号链接条目，已中止更新: {info.filename!r}"
+                )
+
+            raw_name = info.filename.replace("\\", "/")
+            if (
+                not raw_name
+                or raw_name.startswith("/")
+                or re.match(r"^[A-Za-z]:", raw_name)
+            ):
+                raise RuntimeError(
+                    f"更新包包含非法绝对路径条目，已中止更新: {info.filename!r}"
+                )
+            parts = [p for p in raw_name.split("/") if p and p != "."]
+            if not parts:
+                continue
+            if any(p == ".." for p in parts):
+                raise RuntimeError(
+                    f"更新包包含路径穿越条目，已中止更新: {info.filename!r}"
+                )
+
+            target = dest_resolved.joinpath(*parts)
+            cur = dest_resolved
+            for part in parts[:-1]:
+                cur = cur / part
+                if cur.is_symlink():
+                    raise RuntimeError(
+                        f"解压目录包含符号链接，已中止更新: {info.filename!r}"
+                    )
+            if target.is_symlink():
+                raise RuntimeError(f"解压目标为符号链接，已中止更新: {info.filename!r}")
+
+            if info.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                if not target.resolve().is_relative_to(dest_resolved):
+                    raise RuntimeError(f"更新包目录越界，已中止更新: {info.filename!r}")
+                continue
+
+            extracted_files += 1
+            if extracted_files > max_files:
+                raise RuntimeError(
+                    f"更新包文件数超过安全上限 ({max_files})，已中止更新"
+                )
+            if info.file_size > max_single_file_bytes:
+                raise RuntimeError(
+                    f"更新包单文件体积超过安全上限 ({max_single_file_bytes} bytes): {info.filename!r}"
+                )
+
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if not target.parent.resolve().is_relative_to(dest_resolved):
+                raise RuntimeError(f"更新包文件路径越界，已中止更新: {info.filename!r}")
+
+            file_written = 0
+            with zf.open(info, "r") as src_stream, target.open("wb") as out_stream:
+                while True:
+                    chunk = src_stream.read(64 * 1024)
+                    if not chunk:
+                        break
+                    file_written += len(chunk)
+                    total_written += len(chunk)
+                    if file_written > max_single_file_bytes:
+                        raise RuntimeError(
+                            f"更新包单文件实际解压体积超限 ({max_single_file_bytes} bytes): {info.filename!r}"
+                        )
+                    if total_written > max_total_bytes:
+                        raise RuntimeError(
+                            f"更新包总解压体积超过安全上限 ({max_total_bytes} bytes)，疑似 Zip 炸弹，已中止"
+                        )
+                    out_stream.write(chunk)
+
+
+def _assert_safe_destination(root: Path, dst_file: Path) -> None:
+    """落盘前校验目标路径位于项目根目录内，且目标及其各级父目录均非符号链接。"""
+    root_resolved = root.resolve()
+    try:
+        rel_parts = dst_file.relative_to(root).parts
+    except ValueError as exc:
+        raise RuntimeError(f"目标路径越出项目根目录，拒绝写入: {dst_file}") from exc
+
+    cur = root
+    for part in rel_parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise RuntimeError(f"目标路径包含符号链接，拒绝覆盖: {cur}")
+
+    parent_resolved = dst_file.parent.resolve()
+    if not parent_resolved.is_relative_to(root_resolved):
+        raise RuntimeError(f"目标父目录越出项目根目录，拒绝写入: {dst_file}")
 
 
 def _download_archive(
@@ -1539,7 +1956,8 @@ def _download_archive(
         except Exception as exc:
             errors.append(f"{url}: {exc}")
     raise RuntimeError(
-        "下载上游更新包失败（无法直连 GitHub 时请先开启代理再试）: " + " | ".join(errors[:3])
+        "下载上游更新包失败（无法直连 GitHub 时请先开启代理再试）: "
+        + " | ".join(errors[:3])
     )
 
 
@@ -1571,8 +1989,13 @@ def _save_update_state(
         "commit_message": str(remote.get("message") or ""),
         "applied_at": datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S"),
     }
-    tmp = st_path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp = st_path.with_name(f"{st_path.name}.tmp.{os.getpid()}.{id(payload)}")
+    text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    with tmp.open("w", encoding="utf-8") as fh:
+        fh.write(text)
+        fh.flush()
+        with contextlib.suppress(OSError):
+            os.fsync(fh.fileno())
     tmp.replace(st_path)
 
 
@@ -1589,7 +2012,14 @@ def _stop_local_signer_processes(root: Path) -> bool:
             "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; Write-Output $_.ProcessId }"
         )
         out = subprocess.check_output(
-            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                ps_script,
+            ],
             stderr=subprocess.DEVNULL,
             text=True,
             timeout=6,
@@ -1610,16 +2040,30 @@ def _cleanup_old_binary_backups(root: Path) -> None:
                 old_file.unlink()
 
 
-def _copy_file_with_lock_recovery(src_file: Path, dst_file: Path, *, root: Path, rel_posix: str) -> None:
-    """安全覆盖目标文件；若遇到 Windows 运行中二进制文件锁，自动停进程或重命名热替换。"""
+def _copy_file_with_lock_recovery(
+    src_file: Path, dst_file: Path, *, root: Path, rel_posix: str
+) -> Path | None:
+    """安全覆盖目标文件；拒绝覆盖符号链接，遇到 Windows 运行中二进制文件锁时尝试热替换。
+
+    若触发了 .old 重命名热替换，返回备份的 .old 路径以便失败回滚，否则返回 None。
+    """
+    _assert_safe_destination(root, dst_file)
     dst_file.parent.mkdir(parents=True, exist_ok=True)
-    is_signer_bin = rel_posix.startswith("waa-signer/bin/") and dst_file.suffix.lower() in (".exe", ".dll")
+    if dst_file.is_symlink():
+        raise RuntimeError(f"目标文件为符号链接，拒绝覆盖: {dst_file}")
+
+    is_signer_bin = rel_posix.casefold().startswith(
+        "waa-signer/bin/"
+    ) and dst_file.suffix.lower() in (
+        ".exe",
+        ".dll",
+    )
     if is_signer_bin and dst_file.exists():
         _stop_local_signer_processes(root)
 
     try:
         shutil.copy2(src_file, dst_file)
-        return
+        return None
     except PermissionError:
         if os.name != "nt" or not dst_file.exists():
             raise
@@ -1628,84 +2072,20 @@ def _copy_file_with_lock_recovery(src_file: Path, dst_file: Path, *, root: Path,
     _stop_local_signer_processes(root)
     backup = dst_file.with_name(dst_file.name + ".old")
     with contextlib.suppress(OSError):
-        if backup.exists():
+        if backup.exists() and not backup.is_symlink():
             backup.unlink()
+    moved_backup = backup
     try:
         dst_file.replace(backup)
     except OSError:
         # 若 .old 也被占用，换带时间戳的备份名再试一次
-        ts_backup = dst_file.with_name(f"{dst_file.name}.{int(datetime.now().timestamp())}.old")
-        dst_file.replace(ts_backup)
-    shutil.copy2(src_file, dst_file)
-
-
-def _extract_protocol_version(updater_file: Path) -> int:
-    try:
-        txt = updater_file.read_text(encoding="utf-8", errors="replace")
-        m = re.search(r"^\s*UPDATER_PROTOCOL_VERSION\s*=\s*(\d+)", txt, re.M)
-        return int(m.group(1)) if m else 1
-    except Exception:
-        return 1
-
-
-def _try_bootstrap_newer_updater(
-    *,
-    extract_root: Path,
-    root: Path,
-    repo_name: str,
-    branch_name: str,
-    channel: str,
-    raw_zip: bytes,
-    remote: dict[str, Any],
-    proxy_url: str | None,
-) -> dict[str, Any] | None:
-    """两段式自举：若更新包携带更新版本的 scripts/updater.py，先更新自身并移交其执行大规模落盘（复用已下载压缩包）。"""
-    new_updater_src = extract_root / "scripts" / "updater.py"
-    dst_updater = root / "scripts" / "updater.py"
-    if not new_updater_src.is_file():
-        return None
-    if _files_have_same_content(new_updater_src, dst_updater):
-        return None
-    new_proto = _extract_protocol_version(new_updater_src)
-    # 仅当目标包内的 updater 协议版本 >= 当前版本（且兼容 _bootstrapped 参数）时自举，避免回退到旧逻辑
-    if new_proto < UPDATER_PROTOCOL_VERSION:
-        return None
-    try:
-        import importlib.util
-        import inspect
-
-        dst_updater.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(new_updater_src, dst_updater)
-        spec = importlib.util.spec_from_file_location(
-            f"aistudio_updater_bootstrap_{new_proto}", dst_updater
+        ts_backup = dst_file.with_name(
+            f"{dst_file.name}.{int(datetime.now().timestamp())}.old"
         )
-        if spec is None or spec.loader is None:
-            return None
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        apply_fn = getattr(mod, "apply_upstream_update", None)
-        if apply_fn is None:
-            return None
-        sig = inspect.signature(apply_fn)
-        if "_bootstrapped" not in sig.parameters:
-            return None
-        call_kwargs: dict[str, Any] = {
-            "repo": repo_name,
-            "branch": branch_name,
-            "archive_bytes": raw_zip,
-            "remote_override": remote,
-            "proxy_url": proxy_url,
-            "_bootstrapped": True,
-        }
-        if "channel" in sig.parameters:
-            call_kwargs["channel"] = channel
-        res = apply_fn(root, **call_kwargs)
-        if isinstance(res, dict):
-            res["bootstrapped"] = True
-            return res
-    except Exception:
-        return None
-    return None
+        dst_file.replace(ts_backup)
+        moved_backup = ts_backup
+    shutil.copy2(src_file, dst_file)
+    return moved_backup
 
 
 def _prune_removed_managed_files(
@@ -1713,6 +2093,8 @@ def _prune_removed_managed_files(
     root: Path,
     *,
     skip_prefixes: tuple[str, ...] = (),
+    extra_exact: frozenset[str] = frozenset(),
+    extra_prefixes: tuple[str, ...] = (),
 ) -> list[str]:
     """清理受管源码目录中上游已删除的旧文件，避免大规模重构后残留旧模块或冲突 Go/Python 文件。"""
     removed: list[str] = []
@@ -1721,22 +2103,28 @@ def _prune_removed_managed_files(
             continue
         src_dir = extract_root / rel_dir
         dst_dir = root / rel_dir
-        if not src_dir.is_dir() or not dst_dir.is_dir():
+        if not src_dir.is_dir() or not dst_dir.is_dir() or dst_dir.is_symlink():
             continue
         expected_rel = {
-            p.relative_to(extract_root).as_posix()
+            p.relative_to(extract_root).as_posix().casefold()
             for p in src_dir.rglob("*")
-            if p.is_file()
+            if p.is_file() and not p.is_symlink()
         }
         for existing in list(dst_dir.rglob("*")):
-            if not existing.is_file():
+            if existing.is_symlink() or not existing.is_file():
                 continue
             rel_posix = existing.relative_to(root).as_posix()
-            if _should_preserve(rel_posix):
+            if _should_preserve(
+                rel_posix, extra_exact=extra_exact, extra_prefixes=extra_prefixes
+            ):
                 continue
-            if "__pycache__/" in rel_posix or existing.suffix.lower() in (".pyc", ".pyo", ".old"):
+            if "__pycache__/" in rel_posix or existing.suffix.lower() in (
+                ".pyc",
+                ".pyo",
+                ".old",
+            ):
                 continue
-            if rel_posix not in expected_rel:
+            if rel_posix.casefold() not in expected_rel:
                 try:
                     existing.unlink()
                     removed.append(rel_posix)
@@ -1744,7 +2132,7 @@ def _prune_removed_managed_files(
                     pass
         # 清理空子目录
         for sub in sorted(
-            (p for p in dst_dir.rglob("*") if p.is_dir()),
+            (p for p in dst_dir.rglob("*") if p.is_dir() and not p.is_symlink()),
             key=lambda p: len(p.parts),
             reverse=True,
         ):
@@ -1768,7 +2156,9 @@ def _is_running_in_docker() -> bool:
     if Path("/.dockerenv").exists() or Path("/run/.containerenv").exists():
         return True
     try:
-        cgroup = Path("/proc/1/cgroup").read_text(encoding="utf-8", errors="ignore").lower()
+        cgroup = (
+            Path("/proc/1/cgroup").read_text(encoding="utf-8", errors="ignore").lower()
+        )
         if any(tok in cgroup for tok in ("docker", "containerd", "kubepods", "podman")):
             return True
     except OSError:
@@ -1794,11 +2184,29 @@ def compute_signer_source_fingerprint(
         top = rel.split("/", 1)[0]
         if top in ("bin", ".deps", "__pycache__") or rel == ".signer_source_sha256":
             continue
-        if p.suffix.lower() in (".exe", ".old", ".dll", ".so", ".dylib", ".a", ".o", ".tmp"):
+        if p.suffix.lower() in (
+            ".exe",
+            ".old",
+            ".dll",
+            ".so",
+            ".dylib",
+            ".a",
+            ".o",
+            ".tmp",
+        ):
             continue
         raw = p.read_bytes()
         # 统一文本文件换行符为 LF，确保 Windows 打包与 Linux Docker 构建算出的指纹完全一致
-        if _is_text_file(p) or p.suffix.lower() in (".go", ".mod", ".sum", ".c", ".h", ".zig", ".sh", ".env"):
+        if _is_text_file(p) or p.suffix.lower() in (
+            ".go",
+            ".mod",
+            ".sum",
+            ".c",
+            ".h",
+            ".zig",
+            ".sh",
+            ".env",
+        ):
             raw = raw.replace(b"\r\n", b"\n")
         hasher.update(rel.encode("utf-8"))
         hasher.update(b"\x00")
@@ -1844,7 +2252,9 @@ def _parse_requirement_specs(req_file: Path) -> dict[str, str]:
         return {}
     specs: dict[str, str] = {}
     with contextlib.suppress(OSError):
-        for raw_line in req_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+        for raw_line in req_file.read_text(
+            encoding="utf-8", errors="ignore"
+        ).splitlines():
             line = raw_line.split("#", 1)[0].strip()
             if not line or line.startswith(("-", "--")):
                 continue
@@ -1856,28 +2266,260 @@ def _parse_requirement_specs(req_file: Path) -> dict[str, str]:
     return specs
 
 
+def _parse_pep440_fallback(
+    version_str: str,
+) -> tuple[int, tuple[int, ...], int, int, int, int] | None:
+    """无 packaging 第三方库时的 PEP 440 常见版本号元组解析器。"""
+    text = str(version_str or "").strip().split("+", 1)[0]
+    m = re.match(
+        r"^(?:(?P<epoch>\d+)!)?"
+        r"(?P<release>\d+(?:\.\d+)*)"
+        r"(?:[-_.]?(?P<pre_l>a|alpha|b|beta|c|rc|pre|preview)[-_.]?(?P<pre_n>\d*))?"
+        r"(?:[-_.]?(?:post|rev|r)[-_.]?(?P<post_n>\d*))?"
+        r"(?:[-_.]?dev[-_.]?(?P<dev_n>\d*))?$",
+        text,
+        re.I,
+    )
+    if not m:
+        return None
+    epoch = int(m.group("epoch") or 0)
+    release = tuple(int(p) for p in m.group("release").split("."))
+    pre_label = (m.group("pre_l") or "").lower()
+    if pre_label in ("a", "alpha"):
+        pre_rank = -3
+    elif pre_label in ("b", "beta"):
+        pre_rank = -2
+    elif pre_label in ("c", "rc", "pre", "preview"):
+        pre_rank = -1
+    else:
+        pre_rank = 0
+    pre_num = int(m.group("pre_n") or 0) if pre_label else 0
+    post_num = int(m.group("post_n") or 0) if m.group("post_n") is not None else -1
+    dev_num = int(m.group("dev_n") or 0) if m.group("dev_n") is not None else 10**9
+    return (epoch, release, pre_rank, pre_num, post_num, dev_num)
+
+
+def _compare_pep440_fallback(installed: str, target: str) -> int | None:
+    a = _parse_pep440_fallback(installed)
+    b = _parse_pep440_fallback(target)
+    if a is None or b is None:
+        return None
+    max_rel = max(len(a[1]), len(b[1]))
+    rel_a = a[1] + (0,) * (max_rel - len(a[1]))
+    rel_b = b[1] + (0,) * (max_rel - len(b[1]))
+    norm_a = (a[0], rel_a, a[2], a[3], a[4], a[5])
+    norm_b = (b[0], rel_b, b[2], b[3], b[4], b[5])
+    if norm_a < norm_b:
+        return -1
+    if norm_a > norm_b:
+        return 1
+    return 0
+
+
+def _match_specifier_fallback(installed_ver: str, spec_str: str) -> bool:
+    """无 packaging 时的 PEP 440 版本范围约束校验（支持 >=, <=, >, <, ==, !=, ~=, .*）。"""
+    spec_clean = spec_str.strip()
+    if not spec_clean:
+        return True
+    for raw_clause in spec_clean.split(","):
+        clause = raw_clause.strip()
+        if not clause:
+            continue
+        m = re.match(r"^(===|==|~=|!=|>=|<=|>|<)\s*(.+)$", clause)
+        if not m:
+            return False
+        op, target = m.group(1), m.group(2).strip()
+        if op == "===":
+            if installed_ver.strip() != target:
+                return False
+            continue
+        if op == "~=":
+            parsed_t = _parse_pep440_fallback(target)
+            if parsed_t is None or len(parsed_t[1]) < 2:
+                return False
+            cmp_lo = _compare_pep440_fallback(installed_ver, target)
+            if cmp_lo is None or cmp_lo < 0:
+                return False
+            upper_rel = list(parsed_t[1][:-1])
+            upper_rel[-1] += 1
+            upper_str = ".".join(str(x) for x in upper_rel)
+            if parsed_t[0]:
+                upper_str = f"{parsed_t[0]}!{upper_str}"
+            cmp_hi = _compare_pep440_fallback(installed_ver, upper_str)
+            if cmp_hi is None or cmp_hi >= 0:
+                return False
+            continue
+        if target.endswith(".*") and op in ("==", "!="):
+            prefix = target[:-2]
+            parsed_i = _parse_pep440_fallback(installed_ver)
+            parsed_p = _parse_pep440_fallback(prefix)
+            if parsed_i is None or parsed_p is None:
+                return False
+            rel_len = len(parsed_p[1])
+            rel_i = parsed_i[1] + (0,) * max(0, rel_len - len(parsed_i[1]))
+            matched = parsed_i[0] == parsed_p[0] and rel_i[:rel_len] == parsed_p[1]
+            if (op == "==" and not matched) or (op == "!=" and matched):
+                return False
+            continue
+        cmp = _compare_pep440_fallback(installed_ver, target)
+        if cmp is None:
+            return False
+        if op == ">=" and cmp < 0:
+            return False
+        if op == "<=" and cmp > 0:
+            return False
+        if op == ">" and cmp <= 0:
+            return False
+        if op == "<" and cmp >= 0:
+            return False
+        if op == "==" and cmp != 0:
+            return False
+        if op == "!=" and cmp == 0:
+            return False
+    return True
+
+
+def _check_requirement_satisfied(
+    spec_line: str,
+    *,
+    _seen: set[str] | None = None,
+) -> bool:
+    """检查单条依赖规范（含版本约束与 extras 传递依赖）是否已被当前 Python 环境满足。"""
+    import importlib.metadata
+
+    seen = _seen if _seen is not None else set()
+    key = re.sub(r"\s+", "", spec_line).lower()
+    if key in seen:
+        return True
+    seen.add(key)
+
+    try:
+        from packaging.requirements import (  # type: ignore[import-not-found]
+            Requirement,
+        )
+    except ImportError:
+        Requirement = None  # type: ignore[assignment,misc]
+
+    if Requirement is not None:
+        try:
+            req = Requirement(spec_line)
+        except Exception:
+            return False
+        if req.marker is not None:
+            with contextlib.suppress(Exception):
+                if not req.marker.evaluate():
+                    return True
+        try:
+            dist = importlib.metadata.distribution(req.name)
+        except importlib.metadata.PackageNotFoundError:
+            return False
+        except Exception:
+            return False
+        if req.specifier and not req.specifier.contains(dist.version, prereleases=True):
+            return False
+        if req.extras:
+            provides = {
+                e.strip().lower()
+                for e in (dist.metadata.get_all("Provides-Extra") or [])
+            }
+            for extra in req.extras:
+                extra_low = extra.strip().lower()
+                if provides and extra_low not in provides:
+                    return False
+                for raw_sub in dist.requires or []:
+                    try:
+                        sub_req = Requirement(raw_sub)
+                    except Exception:
+                        continue
+                    if sub_req.marker is None:
+                        continue
+                    try:
+                        active = sub_req.marker.evaluate({"extra": extra})
+                        active_without_extra = sub_req.marker.evaluate({"extra": ""})
+                    except Exception:
+                        continue
+                    if active and not active_without_extra:
+                        sub_clean = str(sub_req).split(";", 1)[0].strip()
+                        if not _check_requirement_satisfied(sub_clean, _seen=seen):
+                            return False
+        return True
+
+    # 纯标准库回退解析（无 packaging）
+    base_part, _, marker_part = spec_line.partition(";")
+    marker_clean = marker_part.strip()
+    if marker_clean:
+        m_plat = re.search(
+            r"""sys_platform\s*(==|!=)\s*['"]([^'"]+)['"]""", marker_clean
+        )
+        if m_plat:
+            op, plat = m_plat.group(1), m_plat.group(2)
+            if (op == "==" and sys.platform != plat) or (
+                op == "!=" and sys.platform == plat
+            ):
+                return True
+
+    m_req = re.match(
+        r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[([^\]]+)\])?\s*(.*)$",
+        base_part.strip(),
+    )
+    if not m_req:
+        return False
+    pkg_name = m_req.group(1)
+    raw_extras = m_req.group(2) or ""
+    spec_str = (m_req.group(3) or "").strip()
+    extras = [e.strip().lower() for e in raw_extras.split(",") if e.strip()]
+
+    try:
+        dist = importlib.metadata.distribution(pkg_name)
+    except importlib.metadata.PackageNotFoundError:
+        return False
+    except Exception:
+        return False
+
+    if spec_str and not _match_specifier_fallback(dist.version, spec_str):
+        return False
+
+    if extras:
+        provides = {
+            e.strip().lower() for e in (dist.metadata.get_all("Provides-Extra") or [])
+        }
+        for extra in extras:
+            if provides and extra not in provides:
+                return False
+            for raw_sub in dist.requires or []:
+                sub_base, sep, sub_marker = raw_sub.partition(";")
+                if not sep:
+                    continue
+                matched_extras = {
+                    em.group(1).strip().lower()
+                    for em in re.finditer(
+                        r"""extra\s*==\s*['"]([^'"]+)['"]""", sub_marker
+                    )
+                }
+                if extra in matched_extras:
+                    cleaned_sub = sub_base.strip()
+                    if cleaned_sub and not _check_requirement_satisfied(
+                        cleaned_sub, _seen=seen
+                    ):
+                        return False
+    return True
+
+
 def _find_missing_docker_dependencies(old_req: Path, new_req: Path) -> list[str]:
-    """检查 Docker 容器内本次更新的 requirements.txt 是否有当前镜像未安装的新增/变动依赖。"""
+    """检查 Docker 容器内本次更新的 requirements.txt 是否有当前镜像未满足的包、版本范围或 extras。"""
     new_specs = _parse_requirement_specs(new_req)
     if not new_specs:
         return []
     old_specs = _parse_requirement_specs(old_req)
     changed_pkgs = [
-        (name, spec)
-        for name, spec in new_specs.items()
-        if old_specs.get(name) != spec
+        (name, spec) for name, spec in new_specs.items() if old_specs.get(name) != spec
     ]
     if not changed_pkgs:
         return []
-    import importlib.metadata
 
     missing: list[str] = []
-    for norm_name, spec in changed_pkgs:
-        try:
-            importlib.metadata.version(norm_name)
-        except importlib.metadata.PackageNotFoundError:
-            missing.append(spec)
-        except Exception:
+    for _norm_name, spec in changed_pkgs:
+        if not _check_requirement_satisfied(spec):
             missing.append(spec)
     return missing
 
@@ -1886,15 +2528,16 @@ def _ensure_unix_exec_bit(path: Path, rel_posix: str) -> None:
     """Restore +x permission bits on Unix shell scripts and native binaries after zip extraction."""
     if sys.platform == "win32" or not path.is_file():
         return
-    if rel_posix.endswith(".sh") or rel_posix in ("main.py", "waa-signer/bin/waa-signer"):
+    if rel_posix.endswith(".sh") or rel_posix in (
+        "main.py",
+        "waa-signer/bin/waa-signer",
+    ):
         with contextlib.suppress(OSError):
             mode = path.stat().st_mode
             path.chmod(mode | 0o755)
 
 
-def _rebuild_unix_signer(
-    root: Path, *, proxy_url: str | None = None
-) -> dict[str, Any]:
+def _rebuild_unix_signer(root: Path, *, proxy_url: str | None = None) -> dict[str, Any]:
     """Rebuild native waa-signer binary on Linux / macOS / Termux via waa-signer/build.sh."""
     build_sh = root / "waa-signer" / "build.sh"
     if not build_sh.is_file():
@@ -1949,7 +2592,12 @@ def _rebuild_unix_signer(
 
 def _verify_signer_binary(root: Path) -> dict[str, Any] | None:
     """更新完 waa-signer 后执行一次快速 -check 校验可执行性与引擎版本。"""
-    exe = root / "waa-signer" / "bin" / ("waa-signer.exe" if os.name == "nt" else "waa-signer")
+    exe = (
+        root
+        / "waa-signer"
+        / "bin"
+        / ("waa-signer.exe" if os.name == "nt" else "waa-signer")
+    )
     if not exe.is_file():
         return None
     try:
@@ -1967,6 +2615,21 @@ def _verify_signer_binary(root: Path) -> dict[str, Any] | None:
     return None
 
 
+def _rollback_applied_files(
+    tx_records: list[tuple[Path, Path | None, Path | None]],
+) -> None:
+    """逆序回滚本次更新已写入/创建/重命名的目标文件，避免半更新损坏。"""
+    for dst_file, backup_copy, moved_old in reversed(tx_records):
+        with contextlib.suppress(OSError):
+            if backup_copy is not None and backup_copy.is_file():
+                dst_file.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(backup_copy, dst_file)
+            elif moved_old is not None and moved_old.is_file():
+                moved_old.replace(dst_file)
+            elif dst_file.is_file() and not dst_file.is_symlink():
+                dst_file.unlink()
+
+
 def apply_upstream_update(
     root: Path,
     *,
@@ -1976,7 +2639,6 @@ def apply_upstream_update(
     archive_bytes: bytes | None = None,
     remote_override: dict[str, Any] | None = None,
     proxy_url: str | None = None,
-    _bootstrapped: bool = False,
 ) -> dict[str, Any]:
     """Download and safely overlay upstream Release (or branch) files onto ``root`` while preserving user data."""
     in_docker = _is_running_in_docker()
@@ -2026,7 +2688,9 @@ def apply_upstream_update(
                 ),
             }
         remote = dict(check.get("remote") or {})
-        update_source = str(check.get("source") or ("release" if remote.get("tag_name") else "branch"))
+        update_source = str(
+            check.get("source") or ("release" if remote.get("tag_name") else "branch")
+        )
 
     if archive_bytes is not None:
         raw_zip = archive_bytes
@@ -2058,27 +2722,30 @@ def apply_upstream_update(
     signer_rebuilt = False
     signer_rebuild_info: dict[str, Any] | None = None
     signer_check: dict[str, Any] | None = None
+    extra_exact, extra_prefixes = _collect_dynamic_preserved_paths(root)
 
     _cleanup_old_binary_backups(root)
 
     with tempfile.TemporaryDirectory(prefix="aistudio_update_") as tmp_dir:
         tmp_path = Path(tmp_dir)
-        with zipfile.ZipFile(io.BytesIO(raw_zip)) as zf:
-            zf.extractall(tmp_path)
+        extract_base = tmp_path / "extracted"
+        extract_base.mkdir(parents=True, exist_ok=True)
+        _safe_extract_zip(raw_zip, extract_base)
 
         # GitHub archives wrap everything inside a single top-level directory
-        entries = list(tmp_path.iterdir())
-        extract_root = entries[0] if len(entries) == 1 and entries[0].is_dir() else tmp_path
+        entries = list(extract_base.iterdir())
+        extract_root = (
+            entries[0] if len(entries) == 1 and entries[0].is_dir() else extract_base
+        )
 
         # Docker 容器智能预检（零文件落盘前校验）：
         # 1) 签名器源码指纹必须与当前镜像一致（容器内无 Go/Zig 工具链无法重编）
-        # 2) requirements.txt 不能新增当前镜像未安装的 Python 依赖包
+        # 2) requirements.txt 的版本下限与 extras 依赖均须由当前镜像满足
         if in_docker:
             local_fp = read_local_signer_source_fingerprint(root)
-            remote_fp = (
-                read_local_signer_source_fingerprint(extract_root)
-                or compute_signer_source_fingerprint(extract_root)
-            )
+            remote_fp = read_local_signer_source_fingerprint(
+                extract_root
+            ) or compute_signer_source_fingerprint(extract_root)
             if not local_fp:
                 return {
                     "ok": False,
@@ -2110,86 +2777,130 @@ def apply_upstream_update(
                     "docker_rebuild_required": True,
                     "missing_dependencies": missing_deps,
                     "error": (
-                        f"本次更新新增了容器内尚未安装的 Python 依赖（{', '.join(missing_deps[:6])}）。"
+                        f"本次更新新增或升级了容器内尚未满足的 Python 依赖（{', '.join(missing_deps[:6])}）。"
                         "请在宿主机更新代码后执行 `docker compose build --no-cache && docker compose up -d` 完成升级。"
                     ),
                 }
 
-        # 两段式自举：若上游携带更新版本的 updater.py，先升级更新器再由新版接管大规模落盘
-        if not _bootstrapped:
-            boot_res = _try_bootstrap_newer_updater(
-                extract_root=extract_root,
-                root=root,
-                repo_name=repo_name,
-                branch_name=branch_name,
-                channel=resolved_channel,
-                raw_zip=raw_zip,
-                remote=remote,
-                proxy_url=proxy_url,
-            )
-            if boot_res is not None:
-                return boot_res
+        backup_dir = tmp_path / "_rollback_backup"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        tx_records: list[tuple[Path, Path | None, Path | None]] = []
+        apply_error = ""
 
-        # 若更新包包含新版前端编译产物，清理本地旧版带旧哈希/无哈希的残留静态资源
-        new_static_assets_dir = extract_root / "src" / "aistudio_api" / "static" / "assets"
-        dst_static_assets_dir = root / "src" / "aistudio_api" / "static" / "assets"
-        if new_static_assets_dir.is_dir() and dst_static_assets_dir.is_dir():
-            new_asset_names = {
-                p.name for p in new_static_assets_dir.iterdir() if p.is_file()
-            }
-            for old_asset in dst_static_assets_dir.iterdir():
-                if old_asset.is_file() and old_asset.name not in new_asset_names:
-                    with contextlib.suppress(OSError):
-                        old_asset.unlink()
-
-        for src_file in extract_root.rglob("*"):
-            if not src_file.is_file():
+        # 先完成全部文件安全落盘（带备份记录），确认无文件锁/权限错误后再清理旧静态资源与废弃文件
+        for idx, src_file in enumerate(extract_root.rglob("*")):
+            if src_file.is_symlink() or not src_file.is_file():
                 continue
             rel = src_file.relative_to(extract_root)
             rel_posix = rel.as_posix()
-            if _should_preserve(rel_posix):
+            if _should_preserve(
+                rel_posix, extra_exact=extra_exact, extra_prefixes=extra_prefixes
+            ):
                 skipped_files.append(rel_posix)
                 continue
             # Docker 容器热更新时保护镜像编译好的 Linux waa-signer 二进制与签名器指纹，不写入 Windows .exe 或多余源码
-            if in_docker and (rel_posix == "waa-signer" or rel_posix.startswith("waa-signer/")):
+            if in_docker and (
+                rel_posix.casefold() == "waa-signer"
+                or rel_posix.casefold().startswith("waa-signer/")
+            ):
                 skipped_files.append(rel_posix)
                 continue
             dst_file = root / rel
+            try:
+                _assert_safe_destination(root, dst_file)
+            except RuntimeError as exc:
+                failed_files.append(rel_posix)
+                apply_error = str(exc)
+                break
             if _files_have_same_content(src_file, dst_file):
                 unchanged_count += 1
                 continue
             # 在覆盖前精准判断 pyproject.toml 是否真的改动了依赖声明
             pyproject_dep_diff = (
-                rel_posix == "pyproject.toml"
+                rel_posix.casefold() == "pyproject.toml"
                 and _pyproject_deps_changed(src_file, dst_file)
             )
+            backup_copy: Path | None = None
+            if dst_file.is_file() and not dst_file.is_symlink():
+                backup_copy = backup_dir / f"{idx}.bak"
+                shutil.copy2(dst_file, backup_copy)
             try:
-                _copy_file_with_lock_recovery(
+                moved_old = _copy_file_with_lock_recovery(
                     src_file, dst_file, root=root, rel_posix=rel_posix
                 )
+                tx_records.append((dst_file, backup_copy, moved_old))
                 _ensure_unix_exec_bit(dst_file, rel_posix)
                 updated_files.append(rel_posix)
-                if rel_posix.startswith(("extension/", "extension-firefox/")):
+                rel_low = rel_posix.casefold()
+                if rel_low.startswith(("extension/", "extension-firefox/")):
                     extension_updated = True
                     extension_changed_files.append(rel_posix)
-                if rel_posix in ("requirements.txt", "uv.lock") or pyproject_dep_diff:
+                if rel_low in ("requirements.txt", "uv.lock") or pyproject_dep_diff:
                     deps_updated = True
                     deps_changed_files.append(rel_posix)
-                if rel_posix.startswith("waa-signer/bin/"):
+                if rel_low.startswith("waa-signer/bin/"):
                     signer_updated = True
-                elif rel_posix.startswith("waa-signer/"):
+                elif rel_low.startswith("waa-signer/"):
                     signer_source_updated = True
-            except PermissionError:
+            except (PermissionError, OSError, RuntimeError) as exc:
                 failed_files.append(rel_posix)
+                apply_error = str(exc)
+                break
+
+        if failed_files:
+            _rollback_applied_files(tx_records)
+            return {
+                "ok": False,
+                "rolled_back": True,
+                "protocol_version": UPDATER_PROTOCOL_VERSION,
+                "source": update_source,
+                "channel": resolved_channel,
+                "bootstrapped": False,
+                "repo": repo_name,
+                "branch": branch_name,
+                "remote": remote,
+                "failed_files": failed_files,
+                "error": (
+                    f"更新文件落盘失败，已自动回滚全部已改动文件且未更新版本状态"
+                    f"（受阻文件: {', '.join(failed_files[:6])}）: {apply_error}"
+                ),
+            }
+
+        # 全部新文件落盘成功后，再清理本地旧版带旧哈希/无哈希的残留静态资源
+        new_static_assets_dir = (
+            extract_root / "src" / "aistudio_api" / "static" / "assets"
+        )
+        dst_static_assets_dir = root / "src" / "aistudio_api" / "static" / "assets"
+        if (
+            new_static_assets_dir.is_dir()
+            and dst_static_assets_dir.is_dir()
+            and not dst_static_assets_dir.is_symlink()
+        ):
+            new_asset_names = {
+                p.name.casefold()
+                for p in new_static_assets_dir.iterdir()
+                if p.is_file() and not p.is_symlink()
+            }
+            for old_asset in dst_static_assets_dir.iterdir():
+                if (
+                    old_asset.is_file()
+                    and not old_asset.is_symlink()
+                    and old_asset.name.casefold() not in new_asset_names
+                ):
+                    with contextlib.suppress(OSError):
+                        old_asset.unlink()
 
         # 清理受管源码目录中上游已删除的旧文件
         removed_files = _prune_removed_managed_files(
             extract_root,
             root,
             skip_prefixes=("waa-signer/",) if in_docker else (),
+            extra_exact=extra_exact,
+            extra_prefixes=extra_prefixes,
         )
         if not in_docker and any(
-            r.startswith("waa-signer/") and not r.startswith("waa-signer/bin/")
+            r.casefold().startswith("waa-signer/")
+            and not r.casefold().startswith("waa-signer/bin/")
             for r in removed_files
         ):
             signer_source_updated = True
@@ -2236,7 +2947,7 @@ def apply_upstream_update(
         "protocol_version": UPDATER_PROTOCOL_VERSION,
         "source": update_source,
         "channel": resolved_channel,
-        "bootstrapped": _bootstrapped,
+        "bootstrapped": False,
         "repo": repo_name,
         "branch": branch_name,
         "remote": remote,
@@ -2274,7 +2985,9 @@ def main(argv: list[str] | None = None) -> int:
         choices=("", "stable", "beta"),
         help="Release channel: stable or beta",
     )
-    parser.add_argument("--timeout", type=float, default=5.0, help="HTTP timeout in seconds")
+    parser.add_argument(
+        "--timeout", type=float, default=5.0, help="HTTP timeout in seconds"
+    )
     parser.add_argument(
         "--fast",
         action="store_true",

@@ -45,7 +45,9 @@ def server(monkeypatch, tmp_path):
 def _client(peer=LOCAL, base_url="http://127.0.0.1:8080") -> httpx.AsyncClient:
     asgi = ProxyHeadersMiddleware(app_module.app, trusted_hosts="127.0.0.1,::1")
     return httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=asgi, client=peer), base_url=base_url, headers=JSON
+        transport=httpx.ASGITransport(app=asgi, client=peer),
+        base_url=base_url,
+        headers=JSON,
     )
 
 
@@ -61,7 +63,9 @@ def _bearer(token: str) -> dict[str, str]:
 async def test_local_browser_enters_without_password(server, host):
     async with _client() as c:
         assert (await c.get("/api-keys", headers={"host": host})).status_code == 200
-        assert (await c.get("/auth/check", headers={"host": host})).json()["admin_access_allowed"]
+        assert (await c.get("/auth/check", headers={"host": host})).json()[
+            "admin_access_allowed"
+        ]
 
 
 @pytest.mark.asyncio
@@ -89,7 +93,9 @@ async def test_outsider_cannot_enter_without_password(server, peer, headers):
         check = (await c.get("/auth/check", headers=headers)).json()
         assert check["admin_access_allowed"] is False
         # 对话接口同样不能免密调用
-        chat = await c.post("/v1/chat/completions", headers=headers, json={"model": "m"})
+        chat = await c.post(
+            "/v1/chat/completions", headers=headers, json={"model": "m"}
+        )
         assert chat.status_code == 401
     assert "sk-" not in (server / "config.yaml").read_text(encoding="utf-8")
 
@@ -112,14 +118,17 @@ def test_http10_reverse_proxy_is_not_local(server):
     [
         ("https://evil.example", 401),
         ("null", 401),
-        # 没有账号，放行后会停在“服务未就绪”
+        ("chrome-extension://abc", 401),
+        ("moz-extension://12345678-1234-1234-1234-1234567890ab", 401),
+        # 没有账号，本机合法页面放行后会停在“服务未就绪”
         ("http://localhost:3000", 503),
-        ("chrome-extension://abc", 503),
     ],
 )
 async def test_foreign_website_cannot_use_keyless_api(server, origin, status):
     async with _client() as c:
-        resp = await c.post("/v1/chat/completions", headers={"origin": origin}, json={"model": "m"})
+        resp = await c.post(
+            "/v1/chat/completions", headers={"origin": origin}, json={"model": "m"}
+        )
     assert resp.status_code == status
 
 
@@ -205,7 +214,9 @@ def test_container_only_trusts_its_own_bridge():
         "eth0\t00000000\t010012AC\t0003\t0\t0\t0\t00000000\t0\t0\t0\n"
         "eth0\t000012AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n"
     )
-    assert [str(n) for n in activity_log._parse_proc_net_route(route)] == ["172.18.0.0/16"]
+    assert [str(n) for n in activity_log._parse_proc_net_route(route)] == [
+        "172.18.0.0/16"
+    ]
 
 
 # ---------- 白名单与密码管理 ----------
@@ -244,7 +255,9 @@ async def test_password_rules(server):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("content", ["{broken", "[]", '{"web_password": {"hash": "zz"}}'])
+@pytest.mark.parametrize(
+    "content", ["{broken", "[]", '{"web_password": {"hash": "zz"}}']
+)
 async def test_corrupted_access_file_never_opens_the_door(server, monkeypatch, content):
     store = admin_access.admin_access_store
     store.set_ui_password(new_password=PASSWORD)
@@ -260,11 +273,15 @@ async def test_corrupted_access_file_never_opens_the_door(server, monkeypatch, c
         locked = await c.get("/api-keys")
         assert locked.status_code == 503
         assert "admin_access.json" in locked.json()["detail"]["message"]
-        assert (await c.post("/v1/chat/completions", json={"model": "m"})).status_code == 401
         # 环境变量密码始终是可用的救急入口
         monkeypatch.setattr(settings, "web_password", "emergency-password")
         ok = await c.get("/api-keys", headers=_bearer("emergency-password"))
         assert ok.status_code == 200
+    # 远端无 Key 推理请求仍被 401 拦截
+    async with _client(OUTSIDE) as c_out:
+        assert (
+            await c_out.post("/v1/chat/completions", json={"model": "m"})
+        ).status_code == 401
     # 重新保存时，损坏的原文件会留一份备份
     admin_access.admin_access_store.update_settings(mode="off", operator_ip="127.0.0.1")
     assert json.loads(path.read_text(encoding="utf-8"))["mode"] == "off"
@@ -306,7 +323,11 @@ async def test_large_body_is_rejected_before_it_is_read(server):
             yield b"x" * 65536
 
     async with _client(OUTSIDE) as c:
-        for path, code in (("/v1/chat/completions", 401), ("//v1//responses", 401), ("/pool/import", 401)):
+        for path, code in (
+            ("/v1/chat/completions", 401),
+            ("//v1//responses", 401),
+            ("/pool/import", 401),
+        ):
             sent = 0
             resp = await c.post(path, content=body())
             assert resp.status_code == code

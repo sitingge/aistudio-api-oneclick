@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <list>
+#include <queue>
 #include <thread>
 #include <utility>
 
@@ -126,6 +127,31 @@ bool ThrowNamed(JSContext* cx, const char* type, const char* message, const char
   return false;
 }
 
+// IsGlobalNonLive 报告目标全局对象是否已停用或归属已关闭 VM（覆盖顶层 Window 与未摘除的 iframe）
+bool IsGlobalNonLive(mz_context* mz, JSObject* global) {
+  if (!global) {
+    return true;
+  }
+  JSObject* unwrapped = js::CheckedUnwrapStatic(global);
+  if (!unwrapped) {
+    return true;
+  }
+  if (JS::GetClass(unwrapped) != &WindowClass) {
+    return false;
+  }
+  if (GetWindowFastFlags(unwrapped) & FAST_FLAG_NON_LIVE) {
+    return true;
+  }
+  JS::Value ownerVal = JS::GetReservedSlot(unwrapped, JSCLASS_GLOBAL_SLOT_COUNT + 7);
+  if (ownerVal.isNumber()) {
+    uint64_t ownerVM = static_cast<uint64_t>(ownerVal.toNumber());
+    if (ownerVM != 0 && mz && mz->liveVMs.find(ownerVM) == mz->liveVMs.end()) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // ReportMicrotask 捕获微任务待决异常并交由 microtaskReporter(global, exception) 上报，忽略上报器自身异常
 static void ReportMicrotask(mz_context* mz, JS::HandleObject global) {
   JSContext* cx = mz->cx;
@@ -144,18 +170,21 @@ static void ReportMicrotask(mz_context* mz, JS::HandleObject global) {
     mz_release(mz, value);
     return;
   }
+  JS::RootedObject reporterObj(cx, &reporter.toObject());
+  JSAutoRealm ar(cx, reporterObj);
   JS::RootedValueArray<2> args(cx);
   args[0].setObject(*global);
   args[1].set(Slot(mz, value));
   mz_release(mz, value);
   JS::RootedValue rval(cx);
-  if (!JS::Call(cx, JS::UndefinedHandleValue, reporter, args, &rval)) {
+  if (!JS_WrapValue(cx, args[0]) || !JS_WrapValue(cx, args[1]) ||
+      !JS::Call(cx, JS::UndefinedHandleValue, reporter, args, &rval)) {
     JS_ClearPendingException(cx);
   }
 }
 
 // RunMicrotasks 依次排空微任务队列（JS Promise 任务与 queueMicrotask 嵌入方回调）
-// 受 mz->draining 防重入保护；检测到 mz->interrupt 置位时提前中止
+// 受 mz->draining 防重入保护；检测到 mz->interrupt 置位时提前中止，执行前跳过已停用 Window/VM 的残留微任务
 void RunMicrotasks(mz_context* mz) {
   JSContext* cx = mz->cx;
   if (mz->draining) {
@@ -177,7 +206,7 @@ void RunMicrotasks(mz_context* mz) {
     }
     if (task.get()->isJS()) {
       global = task.get()->asJS().executionGlobal();
-      if (!global) {
+      if (!global || IsGlobalNonLive(mz, global)) {
         continue;
       }
       JSAutoRealm ar(cx, global);
@@ -186,11 +215,19 @@ void RunMicrotasks(mz_context* mz) {
       }
     } else if (task.get()->embedderValue().isObject()) {
       JS::RootedValue fn(cx, task.get()->embedderValue());
-      JS::RootedObject callback(cx, &fn.toObject());
+      JSObject* callbackRaw = js::CheckedUnwrapStatic(&fn.toObject());
+      if (!callbackRaw) {
+        continue;
+      }
+      JS::RootedObject callback(cx, callbackRaw);
       global = JS::GetNonCCWObjectGlobal(callback);
+      if (!global || IsGlobalNonLive(mz, global)) {
+        continue;
+      }
       JSAutoRealm ar(cx, callback);
+      JS::RootedValue wrappedFn(cx, JS::ObjectValue(*callback));
       JS::RootedValue rval(cx);
-      if (!JS::Call(cx, JS::UndefinedHandleValue, fn, JS::HandleValueArray::empty(), &rval)) {
+      if (!JS::Call(cx, JS::UndefinedHandleValue, wrappedFn, JS::HandleValueArray::empty(), &rval)) {
         ReportMicrotask(mz, global);
       }
     }
@@ -424,9 +461,129 @@ static void AsyncTaskFinished(void* closure, JS::Dispatchable* dispatchable) {
   mz->dispatchableOwner.erase(dispatchable);
 }
 
-// DispatchToEventLoop 由后台辅助线程将异步任务连同所属 VM 编号入队，释放 dispatchMu 后再回调 Go 唤醒事件循环
+// DelayedTask 表示延迟异步派发优先队列中的单条任务（所有权在入队时移交 raw，出队/清理时恢复为 UniquePtr）
+struct DelayedTask {
+  std::chrono::steady_clock::time_point due;
+  uint64_t seq;
+  JS::Dispatchable* raw;
+};
+
+struct DelayedTaskLater {
+  bool operator()(const DelayedTask& a, const DelayedTask& b) const {
+    if (a.due != b.due) {
+      return a.due > b.due;
+    }
+    return a.seq > b.seq;
+  }
+};
+
+// DelayedDispatcher 为单个 mz_context 维护唯一可取消定时线程与优先队列，替代无边界 std::thread::detach
+struct DelayedDispatcher {
+  mz_context* mz;
+  std::mutex mu;
+  std::condition_variable cv;
+  std::priority_queue<DelayedTask, std::vector<DelayedTask>, DelayedTaskLater> queue;
+  uint64_t nextSeq = 0;
+  bool shuttingDown = false;
+  bool threadStarted = false;
+  std::thread worker;
+
+  explicit DelayedDispatcher(mz_context* owner) : mz(owner) {}
+
+  bool enqueue(js::UniquePtr<JS::Dispatchable>&& dispatchable, uint32_t delayMs) {
+    auto due = std::chrono::steady_clock::now() + std::chrono::milliseconds(delayMs);
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      if (shuttingDown) {
+        return false;
+      }
+      if (!threadStarted) {
+        threadStarted = true;
+        worker = std::thread([this]() { run(); });
+      }
+      queue.push(DelayedTask{due, ++nextSeq, dispatchable.release()});
+    }
+    cv.notify_one();
+    return true;
+  }
+
+  void run() {
+    for (;;) {
+      JS::Dispatchable* raw = nullptr;
+      {
+        std::unique_lock<std::mutex> lock(mu);
+        for (;;) {
+          if (shuttingDown) {
+            return;
+          }
+          if (queue.empty()) {
+            cv.wait(lock, [this]() { return shuttingDown || !queue.empty(); });
+            continue;
+          }
+          auto nextDue = queue.top().due;
+          if (std::chrono::steady_clock::now() >= nextDue) {
+            raw = queue.top().raw;
+            queue.pop();
+            break;
+          }
+          cv.wait_until(lock, nextDue);
+        }
+      }
+      js::UniquePtr<JS::Dispatchable> task(raw);
+      uintptr_t wakeID = 0;
+      bool enqueued = false;
+      {
+        std::lock_guard<std::mutex> lock(mz->dispatchMu);
+        if (!mz->shuttingDown) {
+          uint64_t owner = 0;
+          auto it = mz->dispatchableOwner.find(task.get());
+          if (it != mz->dispatchableOwner.end()) {
+            owner = it->second;
+          }
+          mz->dispatchables.push_back(mz_context::PendingDispatchable{std::move(task), owner});
+          mz->hasDispatchables.store(true, std::memory_order_release);
+          wakeID = mz->id;
+          enqueued = true;
+        }
+      }
+      if (enqueued) {
+        mzGoWakeAsync(wakeID);
+      } else if (task) {
+        JS::Dispatchable::ReleaseFailedTask(std::move(task));
+      }
+    }
+  }
+
+  std::vector<JS::Dispatchable*> stopAndJoin() {
+    std::thread toJoin;
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      shuttingDown = true;
+      if (worker.joinable()) {
+        toJoin = std::move(worker);
+      }
+    }
+    cv.notify_all();
+    if (toJoin.joinable()) {
+      toJoin.join();
+    }
+    std::vector<JS::Dispatchable*> remaining;
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      remaining.reserve(queue.size());
+      while (!queue.empty()) {
+        remaining.push_back(queue.top().raw);
+        queue.pop();
+      }
+    }
+    return remaining;
+  }
+};
+
+// DispatchToEventLoop 由后台辅助线程将异步任务连同所属 VM 编号入队，在锁内缓存 wakeID，解锁后再回调 Go 唤醒事件循环
 static bool DispatchToEventLoop(void* closure, js::UniquePtr<JS::Dispatchable>&& dispatchable) {
   auto* mz = static_cast<mz_context*>(closure);
+  uintptr_t wakeID = 0;
   {
     std::lock_guard<std::mutex> lock(mz->dispatchMu);
     if (mz->shuttingDown) {
@@ -439,8 +596,9 @@ static bool DispatchToEventLoop(void* closure, js::UniquePtr<JS::Dispatchable>&&
     }
     mz->dispatchables.push_back(mz_context::PendingDispatchable{std::move(dispatchable), owner});
     mz->hasDispatchables.store(true, std::memory_order_release);
+    wakeID = mz->id;
   }
-  mzGoWakeAsync(mz->id);
+  mzGoWakeAsync(wakeID);
   return true;
 }
 
@@ -449,48 +607,36 @@ static bool DelayedDispatchToEventLoop(void* closure, js::UniquePtr<JS::Dispatch
     return DispatchToEventLoop(closure, std::move(dispatchable));
   }
   auto* mz = static_cast<mz_context*>(closure);
-  auto state = mz->delayedState;
-  if (!state) {
+  if (!mz || !mz->delayed) {
     return false;
   }
-  {
-    std::lock_guard<std::mutex> lock(state->mu);
-    if (state->shuttingDown || !state->mz) {
-      return false;
-    }
+  return mz->delayed->enqueue(std::move(dispatchable), delayMs);
+}
+
+extern "C" void mz_mark_vm_closed(mz_context* mz, uint64_t vm_id) {
+  if (!mz || vm_id == 0) {
+    return;
   }
-  // 极少使用的延迟异步任务（如 Atomics.waitAsync）经共享状态安全转交事件循环线程执行
-  JS::Dispatchable* raw = dispatchable.release();
-  std::thread([state, raw, delayMs]() {
-    std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
-    js::UniquePtr<JS::Dispatchable> task(raw);
-    uintptr_t wakeID = 0;
-    bool enqueued = false;
-    {
-      std::lock_guard<std::mutex> delayedLock(state->mu);
-      if (!state->shuttingDown && state->mz) {
-        mz_context* target = state->mz;
-        std::lock_guard<std::mutex> lock(target->dispatchMu);
-        if (!target->shuttingDown) {
-          uint64_t owner = 0;
-          auto it = target->dispatchableOwner.find(task.get());
-          if (it != target->dispatchableOwner.end()) {
-            owner = it->second;
-          }
-          target->dispatchables.push_back(mz_context::PendingDispatchable{std::move(task), owner});
-          target->hasDispatchables.store(true, std::memory_order_release);
-          wakeID = target->id;
-          enqueued = true;
-        }
+  mz->liveVMs.erase(vm_id);
+  if (!mz->rejections.empty()) {
+    std::deque<Rejection> kept;
+    for (auto& rejection : mz->rejections) {
+      JSObject* promise = rejection.promise.get();
+      JSObject* unwrapped = promise ? js::CheckedUnwrapStatic(promise) : nullptr;
+      JSObject* global = unwrapped ? JS::GetNonCCWObjectGlobal(unwrapped) : nullptr;
+      if (promise && global && !IsGlobalNonLive(mz, global)) {
+        kept.push_back(Rejection{JS::Heap<JSObject*>(promise), rejection.handled});
       }
+      rejection.promise = nullptr;
     }
-    if (enqueued) {
-      mzGoWakeAsync(wakeID);
-    } else if (task) {
-      JS::Dispatchable::ReleaseFailedTask(std::move(task));
+    mz->rejections.swap(kept);
+  }
+  if (mz->liveVMs.empty() && mz->cx && !mz->draining) {
+    while (JS::HasAnyMicroTasks(mz->cx)) {
+      (void)JS::DequeueNextMicroTask(mz->cx);
     }
-  }).detach();
-  return true;
+    JS::JobQueueIsEmpty(mz->cx);
+  }
 }
 
 // DrainDispatchables 在上下文关闭阶段批量换出并中止全部待处理后台异步任务
@@ -563,6 +709,7 @@ extern "C" const char* mz_init(void) {
     JS::SetProcessBuildIdOp(StencilBuildId);
     mzInitErr = JS_InitWithFailureDiagnostic();
     if (!mzInitErr) {
+      mz_clock_init();
       helperPool = new HelperPool();
       helperPool->start(kHelperThreadCount);
       JS::SetHelperThreadTaskCallback(DispatchHelperTask, kHelperThreadCount, 512 * 1024);
@@ -588,8 +735,6 @@ extern "C" mz_context* mz_context_new(uintptr_t id, uint32_t heap_bytes, size_t 
   auto* mz = new mz_context();
   mz->cx = cx;
   mz->id = id;
-  mz->delayedState = std::make_shared<mz_context::DelayedDispatchState>();
-  mz->delayedState->mz = mz;
   JS_SetContextPrivate(cx, mz);
   if (stack_quota) {
     JS_SetNativeStackQuota(cx, JS::NativeStackSize(stack_quota));
@@ -609,6 +754,7 @@ extern "C" mz_context* mz_context_new(uintptr_t id, uint32_t heap_bytes, size_t 
     delete mz;
     return nullptr;
   }
+  mz->delayed = new DelayedDispatcher(mz);
   mz->jobQueue = new HostJobQueue(mz);
   JS::SetJobQueue(cx, mz->jobQueue);
   JS::InitAsyncTaskCallbacks(cx, DispatchToEventLoop, DelayedDispatchToEventLoop, AsyncTaskStarted, AsyncTaskFinished, mz);
@@ -627,18 +773,27 @@ extern "C" mz_context* mz_context_new(uintptr_t id, uint32_t heap_bytes, size_t 
   return mz;
 }
 
-// mz_context_free 须按顺序执行：置位关闭并排空异步任务 -> 清空根表并移除 GC Tracer -> 销毁上下文与队列
+// mz_context_free 须按顺序执行：通知并 join 定时线程 -> 置位关闭并排空异步任务 -> 清空根表并移除 GC Tracer -> 销毁上下文与队列
 extern "C" void mz_context_free(mz_context* mz) {
   if (!mz) {
     return;
   }
-  if (mz->delayedState) {
-    std::lock_guard<std::mutex> delayedLock(mz->delayedState->mu);
-    mz->delayedState->shuttingDown = true;
-    mz->delayedState->mz = nullptr;
+  std::vector<JS::Dispatchable*> remainingDelayed;
+  if (mz->delayed) {
+    remainingDelayed = mz->delayed->stopAndJoin();
   }
   {
     std::lock_guard<std::mutex> lock(mz->dispatchMu);
+    for (JS::Dispatchable* raw : remainingDelayed) {
+      js::UniquePtr<JS::Dispatchable> task(raw);
+      uint64_t owner = 0;
+      auto it = mz->dispatchableOwner.find(task.get());
+      if (it != mz->dispatchableOwner.end()) {
+        owner = it->second;
+      }
+      mz->dispatchables.push_back(mz_context::PendingDispatchable{std::move(task), owner});
+      mz->hasDispatchables.store(true, std::memory_order_release);
+    }
     mz->shuttingDown = true;
   }
   DrainDispatchables(mz, JS::Dispatchable::ShuttingDown);
@@ -647,6 +802,7 @@ extern "C" void mz_context_free(mz_context* mz) {
     std::lock_guard<std::mutex> lock(mz->dispatchMu);
     mz->dispatchableOwner.clear();
   }
+  mz->liveVMs.clear();
   for (auto& slot : mz->slots) {
     slot = JS::UndefinedValue();
   }
@@ -659,6 +815,7 @@ extern "C" void mz_context_free(mz_context* mz) {
   mz->freeSlots.clear();
   mz->rejections.clear();
   JS_DestroyContext(mz->cx);
+  delete mz->delayed;
   delete mz->jobQueue;
   delete mz;
 }

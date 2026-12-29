@@ -7,7 +7,7 @@ import json
 import re
 import time
 from collections.abc import AsyncGenerator
-from contextlib import aclosing, suppress
+from contextlib import aclosing
 from pathlib import Path
 from typing import Literal
 
@@ -34,6 +34,7 @@ from aistudio_api.api.schemas import (
     GeminiGenerateContentRequest,
 )
 from aistudio_api.api.state import runtime_state
+from aistudio_api.application import session_recovery as _session_recovery
 from aistudio_api.application.account_orchestrator import (
     MAX_RETRIES,
     ensure_active_account,
@@ -87,9 +88,7 @@ from aistudio_api.infrastructure.utils.logger import get_logger
 
 logger = get_logger("api.gemini")
 
-QUOTA_COUNTING_503_HINT = (
-    "此 503 高负载错误仍会计入账号额度，已停止自动重试，请耐心等待后再试，不要反复重试。"
-)
+QUOTA_COUNTING_503_HINT = "此 503 高负载错误仍会计入账号额度，已停止自动重试，请耐心等待后再试，不要反复重试。"
 
 
 def _request_context_snapshot(client: AIStudioClient) -> SessionContext:
@@ -445,19 +444,42 @@ async def _generate_inner(
 SHORT_RATE_LIMIT_COOLDOWN_SECONDS = 600
 
 
+AUTH_403_MAX_FAILOVERS = 2
+
+
 class Auth403RetryManager:
-    """403 阶梯重试管理器：前 2 次重放，后 2 次重新签名，最后 1 次切号。
+    """403 阶梯重试管理器：单账号前 2 次重放、后 2 次重签、第 5 次切号；切号后归零单账号计数并受总切号上限约束。
 
     force_recreate_signer 用于通知本地 WAA IPC 签名器销毁僵死热 Worker 冷重建，
     由处理入口在当次请求中消费后立即归零，避免重复触发昂贵的冷启动。
     """
 
-    def __init__(self, max_retries: int = AUTH_403_MAX_RETRIES) -> None:
-        self.count: int = 0
+    def __init__(
+        self,
+        max_retries: int = AUTH_403_MAX_RETRIES,
+        max_failovers: int = AUTH_403_MAX_FAILOVERS,
+    ) -> None:
+        self.per_account_403_count: int = 0
+        self.total_403_failovers: int = 0
         self.max_retries: int = max_retries
+        self.max_403_failovers: int = max(0, int(max_failovers))
         self.current_prepared: PreparedRequest | None = None
         self.pinned_ctx: SessionContext | None = None
         self.force_recreate_signer: bool = False
+
+    @property
+    def count(self) -> int:
+        return self.per_account_403_count
+
+    @count.setter
+    def count(self, value: int) -> None:
+        self.per_account_403_count = int(value)
+
+    def reset_for_new_account(self) -> None:
+        """切换到新账号后重置单账号 403 阶梯计数，保留单请求总切号次数。"""
+        self.per_account_403_count = 0
+        self.current_prepared = None
+        self.pinned_ctx = None
 
     @staticmethod
     def _diagnostic_context(
@@ -514,7 +536,7 @@ class Auth403RetryManager:
             ) from exc
 
         diag = self._diagnostic_context(client, self.current_prepared, request_ctx)
-        self.count += 1
+        self.per_account_403_count += 1
         _record_request_rotator_event(
             "auth_error", model=model, request_ctx=request_ctx
         )
@@ -523,7 +545,7 @@ class Auth403RetryManager:
         #    直接自动标记该「账号×模型」不支持并秒切其他付费号，避免浪费后续 3 次重签与冷启动。
         active_acc, failed_id = _request_account(request_ctx)
         if (
-            self.count >= 2
+            self.per_account_403_count >= 2
             and active_acc is not None
             and bool(getattr(active_acc, "is_trial", False))
             and failed_id
@@ -548,15 +570,23 @@ class Auth403RetryManager:
                 self.current_prepared = None
                 self.pinned_ctx = None
                 self.force_recreate_signer = False
-                if await try_switch_account(
-                    model=model,
-                    failed_account_id=failed_id,
-                    expected_cookie_id=request_ctx.cookie_id if request_ctx else None,
+                if (
+                    self.total_403_failovers < self.max_403_failovers
+                    and await try_switch_account(
+                        model=model,
+                        failed_account_id=failed_id,
+                        expected_cookie_id=request_ctx.cookie_id
+                        if request_ctx
+                        else None,
+                    )
                 ):
-                    self.count = 0
+                    self.total_403_failovers += 1
+                    self.per_account_403_count = 0
                     logger.warning(
-                        "试用 Pro 账号在付费模型 %s 连续 403，已单模型隔离并秒切备用付费账号: %s",
+                        "试用 Pro 账号在付费模型 %s 连续 403，已单模型隔离并秒切备用付费账号 (%d/%d): %s",
                         model,
+                        self.total_403_failovers,
+                        self.max_403_failovers,
                         diag,
                     )
                     return True
@@ -569,12 +599,12 @@ class Auth403RetryManager:
                 ) from exc
 
         # 1. 前 2 次 403: 重放已签名请求
-        if self.count <= 2:
+        if self.per_account_403_count <= 2:
             # 本次快照由请求处理器绑定，不读取客户端共享的最近请求。
             self.force_recreate_signer = False
             logger.warning(
                 "HTTP 403 重试 (%d/2 重放): model=%s, %s",
-                self.count,
+                self.per_account_403_count,
                 model,
                 diag,
             )
@@ -582,10 +612,10 @@ class Auth403RetryManager:
 
         # 2. 后 2 次 403: 重新生成 WAA 签名（默认不再用 Python httpx 调 accounts.google.com/RotateCookies，
         # 避免跨 TLS 指纹轮换 PSIDTS 触发 Google 设备风控登出）
-        if self.count <= 4:
+        if self.per_account_403_count <= 4:
             self.current_prepared = None
             self.pinned_ctx = request_ctx
-            if self.count == 3:
+            if self.per_account_403_count == 3:
                 from aistudio_api.infrastructure.gateway.model_defaults import (
                     get_configured_cookie_keepalive,
                 )
@@ -614,32 +644,65 @@ class Auth403RetryManager:
                             return True
                     except Exception:
                         pass
-            self.force_recreate_signer = self.count == 3
+            self.force_recreate_signer = self.per_account_403_count == 3
             logger.warning(
                 "HTTP 403 重试 (%d/2 重签): model=%s, force_recreate=%s, %s",
-                self.count - 2,
+                self.per_account_403_count - 2,
                 model,
                 self.force_recreate_signer,
                 diag,
             )
             return True
 
-        # 3. 第 5 次 403: 切换备用账号
-        if self.count == 5:
+        # 3. 第 5 次 403: 切换备用账号（受单请求总切号上限约束，切号成功后归零单账号计数以恢复新号完整 5 级自愈）
+        if self.per_account_403_count == 5:
             self.current_prepared = None
             self.pinned_ctx = None
             self.force_recreate_signer = True
             _, failed_id = _request_account(request_ctx)
+            if self.total_403_failovers >= self.max_403_failovers:
+                logger.error(
+                    "HTTP 403 跨账号故障转移已达上限 (%d/%d)，停止重试: model=%s, %s",
+                    self.total_403_failovers,
+                    self.max_403_failovers,
+                    model,
+                    diag,
+                )
+                raise HTTPException(
+                    403, detail={"message": str(exc), "type": "auth_error"}
+                ) from exc
             if await try_switch_account(
                 model=model,
                 failed_account_id=failed_id,
                 expected_cookie_id=request_ctx.cookie_id if request_ctx else None,
             ):
-                logger.warning(
-                    "HTTP 403 切换备用账号重试: model=%s, %s",
-                    model,
-                    diag,
+                account_svc = runtime_state.account_service
+                curr_acc = (
+                    account_svc.get_active_account()
+                    if account_svc is not None
+                    else None
                 )
+                curr_id = curr_acc.id if curr_acc is not None else None
+                if (
+                    account_svc is not None
+                    and failed_id is not None
+                    and curr_id == failed_id
+                ):
+                    logger.warning(
+                        "HTTP 403 原地刷新同账号重试: model=%s, %s",
+                        model,
+                        diag,
+                    )
+                else:
+                    self.total_403_failovers += 1
+                    self.per_account_403_count = 0
+                    logger.warning(
+                        "HTTP 403 切换备用账号重试 (%d/%d): model=%s, %s",
+                        self.total_403_failovers,
+                        self.max_403_failovers,
+                        model,
+                        diag,
+                    )
                 return True
             logger.error(
                 "HTTP 403 且无可用备用账号，停止重试: model=%s, %s", model, diag
@@ -764,14 +827,12 @@ def is_network_class_error(exc: Exception) -> bool:
     return False
 
 
-from aistudio_api.application.session_recovery import (
-    LAST_LOCAL_SYNC as _LAST_BROWSER_REFRESH,
-    LAST_NEEDS_LOGIN as _LAST_BROWSER_NEEDS_LOGIN,
-    LAST_TAB_RECOVERY as _LAST_FORCE_TAB_RECOVERY,
-    allow_force_tab_recovery as _allow_force_tab_recovery,
-    allow_local_sync as _allow_browser_refresh,
-    recover_session_on_401,
-)
+_LAST_BROWSER_REFRESH = _session_recovery.LAST_LOCAL_SYNC
+_LAST_BROWSER_NEEDS_LOGIN = _session_recovery.LAST_NEEDS_LOGIN
+_LAST_FORCE_TAB_RECOVERY = _session_recovery.LAST_TAB_RECOVERY
+_allow_force_tab_recovery = _session_recovery.allow_force_tab_recovery
+_allow_browser_refresh = _session_recovery.allow_local_sync
+recover_session_on_401 = _session_recovery.recover_session_on_401
 
 _LAST_401_REFRESH: dict[str, float] = {}
 
@@ -786,6 +847,7 @@ def _allow_401_refresh(account_id: str, cooldown_seconds: float = 300.0) -> bool
         return False
     _LAST_401_REFRESH[account_id] = now
     return True
+
 
 def classify_gemini_error_payload(exc: Exception) -> tuple[int, str, str]:
     """Extract standard Gemini HTTP status code, message, and status string from an exception."""
@@ -847,7 +909,11 @@ def classify_gemini_error_payload(exc: Exception) -> tuple[int, str, str]:
             status_map.get(status, "INTERNAL" if status >= 500 else "UNKNOWN"),
         )
     if isinstance(exc, TimeoutError):
-        return 504, str(exc) or "Upstream model response timed out.", "DEADLINE_EXCEEDED"
+        return (
+            504,
+            str(exc) or "Upstream model response timed out.",
+            "DEADLINE_EXCEEDED",
+        )
     try:
         import httpx
 
@@ -1132,6 +1198,13 @@ async def handle_attempt_exception(
         ) from exc
 
     if isinstance(exc, ModelUnavailableForAccountError):
+        if not _is_request_generation_current(request_ctx):
+            if not has_yielded_data:
+                logger.info("忽略旧 Cookie 代际的模型不可用错误: account=%s", failed_id)
+                return True
+            raise HTTPException(
+                503, detail="Request credentials were replaced."
+            ) from exc
         rotator = runtime_state.rotator
         if rotator is not None and failed_id:
             rotator.record_model_unsupported(
@@ -1262,7 +1335,9 @@ async def handle_attempt_exception(
                     "account_id": failed_id,
                 },
             ) from exc
-        raise HTTPException(403, detail={"message": str(exc), "type": "auth_error"}) from exc
+        raise HTTPException(
+            403, detail={"message": str(exc), "type": "auth_error"}
+        ) from exc
 
     if isinstance(exc, AuthError):
         logger.warning("账号权限被拒绝 (HTTP 403): %s", exc)
@@ -1286,7 +1361,12 @@ async def handle_attempt_exception(
         )
         zero_quota = is_zero_quota_limit_error(exc)
         runtime_state.record(target_model, "rate_limited")
-        if zero_quota and runtime_state.rotator is not None and failed_id:
+        if (
+            zero_quota
+            and runtime_state.rotator is not None
+            and failed_id
+            and _is_request_generation_current(request_ctx)
+        ):
             runtime_state.rotator.record_model_unsupported(
                 failed_id,
                 target_model,
@@ -1309,7 +1389,9 @@ async def handle_attempt_exception(
             upstream_detail,
         )
         if not has_yielded_data and await try_switch_account(
-            model=target_model, failed_account_id=failed_id
+            model=target_model,
+            failed_account_id=failed_id,
+            expected_cookie_id=request_ctx.cookie_id if request_ctx else None,
         ):
             shown_failover = (
                 failover_attempt if failover_attempt is not None else attempt
@@ -1324,8 +1406,7 @@ async def handle_attempt_exception(
             return True
         cooldown_remaining = active_account_cooldown_remaining(failed_id, target_model)
         is_daily_quota = (
-            daily_flag
-            or cooldown_remaining > SHORT_RATE_LIMIT_COOLDOWN_SECONDS
+            daily_flag or cooldown_remaining > SHORT_RATE_LIMIT_COOLDOWN_SECONDS
         )
         if is_daily_quota:
             retry_note = (
@@ -1365,9 +1446,13 @@ async def handle_attempt_exception(
             },
         ) from exc
 
-    if isinstance(exc, RequestError) and exc.status == 503 and (
-        is_quota_counting_503_payload(clean_upstream_error_message(str(exc)))
-        or is_quota_counting_503_payload(str(exc))
+    if (
+        isinstance(exc, RequestError)
+        and exc.status == 503
+        and (
+            is_quota_counting_503_payload(clean_upstream_error_message(str(exc)))
+            or is_quota_counting_503_payload(str(exc))
+        )
     ):
         clean_msg = clean_upstream_error_message(str(exc))
         message_with_hint = (
@@ -1461,7 +1546,9 @@ async def handle_attempt_exception(
                 exc,
             )
             if await try_switch_account(
-                model=target_model, failed_account_id=failed_id
+                model=target_model,
+                failed_account_id=failed_id,
+                expected_cookie_id=request_ctx.cookie_id if request_ctx else None,
             ):
                 return True
 
@@ -1526,9 +1613,16 @@ def _extract_requested_thinking_level_name(
     gen_cfg = getattr(req, "generationConfig", None)
     tc = getattr(gen_cfg, "thinkingConfig", None) if gen_cfg is not None else None
     if isinstance(tc, dict):
-        raw = str(
-            tc.get("thinkingLevel") or tc.get("thinking_level") or tc.get("level") or ""
-        ).strip().upper()
+        raw = (
+            str(
+                tc.get("thinkingLevel")
+                or tc.get("thinking_level")
+                or tc.get("level")
+                or ""
+            )
+            .strip()
+            .upper()
+        )
         if raw in ("XHIGH", "EXTRA_HIGH", "EXTRA HIGH", "EXTRA-HIGH", "5", "6"):
             return "xhigh", "thinkingConfig"
         if raw in ("MINIMAL", "4"):
@@ -1539,11 +1633,15 @@ def _extract_requested_thinking_level_name(
             return "medium", "thinkingConfig"
         if raw in ("HIGH", "3"):
             return "high", "thinkingConfig"
-    eff = str(
-        (getattr(gen_cfg, "reasoningEffort", None) if gen_cfg is not None else None)
-        or getattr(req, "reasoningEffort", None)
-        or ""
-    ).strip().upper()
+    eff = (
+        str(
+            (getattr(gen_cfg, "reasoningEffort", None) if gen_cfg is not None else None)
+            or getattr(req, "reasoningEffort", None)
+            or ""
+        )
+        .strip()
+        .upper()
+    )
     if eff in ("XHIGH", "EXTRA_HIGH", "EXTRA HIGH", "EXTRA-HIGH"):
         return "xhigh", "reasoningEffort"
     if eff in ("MINIMAL", "LOW", "MEDIUM", "HIGH"):
@@ -1576,7 +1674,11 @@ def _downgrade_unsupported_thinking_level(
     )
     if "thinking" not in msg and not any(tok in msg for tok in level_tokens):
         return None
-    if "thinking" in msg and "level" not in msg and not any(tok in msg for tok in level_tokens):
+    if (
+        "thinking" in msg
+        and "level" not in msg
+        and not any(tok in msg for tok in level_tokens)
+    ):
         return None
     if tried_levels is not None and active_level in tried_levels:
         return None
@@ -1587,19 +1689,28 @@ def _downgrade_unsupported_thinking_level(
 
     if model_id:
         model_discovery.record_unsupported_thinking_level(model_id, active_level)
-        supported, default_lvl, _ = model_discovery.get_supported_thinking_levels(model_id)
+        supported, default_lvl, _ = model_discovery.get_supported_thinking_levels(
+            model_id
+        )
     else:
         supported, default_lvl = ["low", "medium", "high"], "high"
 
     fallback_level: str | None = None
     for cand in _THINKING_DOWNGRADE_PREFS.get(active_level, ("high", "medium", "low")):
-        if cand != active_level and (not supported or cand in supported):
-            if tried_levels is None or cand not in tried_levels:
-                fallback_level = cand
-                break
-    if fallback_level is None and default_lvl and default_lvl != active_level:
-        if tried_levels is None or default_lvl not in tried_levels:
-            fallback_level = default_lvl
+        if (
+            cand != active_level
+            and (not supported or cand in supported)
+            and (tried_levels is None or cand not in tried_levels)
+        ):
+            fallback_level = cand
+            break
+    if (
+        fallback_level is None
+        and default_lvl
+        and default_lvl != active_level
+        and (tried_levels is None or default_lvl not in tried_levels)
+    ):
+        fallback_level = default_lvl
 
     gen_cfg = getattr(req, "generationConfig", None)
     if gen_cfg is None:
@@ -1620,18 +1731,27 @@ def _downgrade_unsupported_thinking_level(
                 active_level,
                 fallback_level,
             )
-        next_cfg = gen_cfg.model_copy(update={"thinkingConfig": None, "reasoningEffort": None})
+        next_cfg = gen_cfg.model_copy(
+            update={"thinkingConfig": None, "reasoningEffort": None}
+        )
         return (
-            req.model_copy(update={"generationConfig": next_cfg, "reasoningEffort": None}),
+            req.model_copy(
+                update={"generationConfig": next_cfg, "reasoningEffort": None}
+            ),
             active_level,
             "auto",
         )
 
     if fallback_level:
-        next_cfg = gen_cfg.model_copy(update={"reasoningEffort": fallback_level.upper()})
+        next_cfg = gen_cfg.model_copy(
+            update={"reasoningEffort": fallback_level.upper()}
+        )
         return (
             req.model_copy(
-                update={"generationConfig": next_cfg, "reasoningEffort": fallback_level.upper()}
+                update={
+                    "generationConfig": next_cfg,
+                    "reasoningEffort": fallback_level.upper(),
+                }
             ),
             active_level,
             fallback_level,
@@ -1660,9 +1780,8 @@ def _drop_max_output_tokens_if_unsupported(
         return None
     msg = str(exc).lower()
     if (
-        ("max_output_tokens" not in msg and "maxoutputtokens" not in msg)
-        or "not supported" not in msg
-    ):
+        "max_output_tokens" not in msg and "maxoutputtokens" not in msg
+    ) or "not supported" not in msg:
         return None
     gen_cfg = getattr(req, "generationConfig", None)
     if gen_cfg is None or getattr(gen_cfg, "maxOutputTokens", None) is None:
@@ -1671,9 +1790,7 @@ def _drop_max_output_tokens_if_unsupported(
     return req.model_copy(update={"generationConfig": next_cfg})
 
 
-def _is_pinned_ctx_usable(
-    pinned_ctx: SessionContext | None, model: str | None
-) -> bool:
+def _is_pinned_ctx_usable(pinned_ctx: SessionContext | None, model: str | None) -> bool:
     """校验 403 同号重试锁定的会话是否仍然启用、未过期且未触发人工验证。"""
     if pinned_ctx is None:
         return False
@@ -1683,10 +1800,38 @@ def _is_pinned_ctx_usable(
             return False
         if not _is_request_generation_current(pinned_ctx):
             return False
-    if acc_id and runtime_state.rotator is not None:
-        if not runtime_state.rotator.is_account_available(acc_id, model=model):
-            return False
-    return True
+    return not (
+        acc_id
+        and runtime_state.rotator is not None
+        and not runtime_state.rotator.is_account_available(acc_id, model=model)
+    )
+
+
+def _reset_auth_manager_after_retry(
+    auth_manager: Auth403RetryManager,
+    exc: Exception,
+    prev_account_id: str | None,
+) -> None:
+    """重试前清理已签名缓存；仅在确实发生跨账号切换时归零单账号 403 计数，避免同账号网络退避重置 403 阶梯。"""
+    account_svc = runtime_state.account_service
+    curr_acc = account_svc.get_active_account() if account_svc is not None else None
+    curr_account_id = curr_acc.id if curr_acc is not None else None
+    switched_account = (
+        curr_account_id is not None and curr_account_id != prev_account_id
+    ) or isinstance(
+        exc,
+        (
+            UsageLimitExceeded,
+            ModelUnavailableForAccountError,
+            AccountVerificationRequiredError,
+            AccountRestrictedError,
+        ),
+    )
+    if switched_account:
+        auth_manager.reset_for_new_account()
+    else:
+        auth_manager.current_prepared = None
+        auth_manager.pinned_ctx = None
 
 
 async def _do_generate_content(
@@ -1702,7 +1847,11 @@ async def _do_generate_content(
     last_error: Exception | None = None
     auth_manager = Auth403RetryManager()
     budget_attempts = _effective_ordinary_max_attempts()
-    total_attempts = budget_attempts + AUTH_403_MAX_RETRIES + MAX_RETRIES
+    total_attempts = (
+        budget_attempts
+        + AUTH_403_MAX_RETRIES * (auth_manager.max_403_failovers + 1)
+        + MAX_RETRIES
+    )
     ordinary_attempt = 0
     failover_attempts = 0
     tried_thinking_downgrades: set[str] = set()
@@ -1718,12 +1867,14 @@ async def _do_generate_content(
         except Exception as bind_exc:
             # 账号绑定/凭据解析/签名进程启动失败：同样归入网络类故障，不消耗模型额度
             last_error = bind_exc
+            bind_ctx = _request_context_snapshot(client)
+            _, prev_bind_id = _request_account(bind_ctx)
             if await handle_attempt_exception(
                 bind_exc,
                 attempt=ordinary_attempt,
                 model_path=model_path,
                 normalized_model=None,
-                request_ctx=_request_context_snapshot(client),
+                request_ctx=bind_ctx,
                 failover_attempt=failover_attempts,
             ):
                 if isinstance(
@@ -1745,8 +1896,7 @@ async def _do_generate_content(
                     ordinary_attempt += 1
                 if isinstance(bind_exc, SessionExpiredError):
                     auth_manager.force_recreate_signer = True
-                auth_manager.current_prepared = None
-                auth_manager.pinned_ctx = None
+                _reset_auth_manager_after_retry(auth_manager, bind_exc, prev_bind_id)
                 continue
             raise
         if auth_manager.pinned_ctx is not None and not _is_pinned_ctx_usable(
@@ -1811,7 +1961,9 @@ async def _do_generate_content(
             _bound_email = (
                 getattr(_acc_meta, "email", None)
                 if _acc_meta is not None
-                else (_curr_acc.get("account_email") if _same_acc or not _acc_id else None)
+                else (
+                    _curr_acc.get("account_email") if _same_acc or not _acc_id else None
+                )
             )
             _bound_auth_user = (
                 getattr(_acc_meta, "auth_user", None)
@@ -1942,6 +2094,7 @@ async def _do_generate_content(
                 ):
                     continue
                 raise
+            _, prev_req_id = _request_account(request_ctx)
             if await handle_attempt_exception(
                 exc,
                 attempt=ordinary_attempt,
@@ -1970,8 +2123,7 @@ async def _do_generate_content(
                     ordinary_attempt += 1
                 if isinstance(exc, SessionExpiredError):
                     auth_manager.force_recreate_signer = True
-                auth_manager.current_prepared = None
-                auth_manager.pinned_ctx = None
+                _reset_auth_manager_after_retry(auth_manager, exc, prev_req_id)
                 continue
             raise
 
@@ -2283,7 +2435,6 @@ def _build_gemini_fake_stream(
         sleep_seconds_for_chunk,
         split_text_for_stream,
     )
-
     from aistudio_api.infrastructure.utils import activity_log as _act_log_mod
 
     _fake_req_meta = _act_log_mod.current_request_context()
@@ -2325,9 +2476,7 @@ def _build_gemini_fake_stream(
         gen_task: asyncio.Task[GeminiGenerateContentResponse] | None = None
         try:
             gen_task = asyncio.create_task(
-                generate_complete(
-                    model_path, req, client, flags, track_activity=False
-                )
+                generate_complete(model_path, req, client, flags, track_activity=False)
             )
             keepalive_chunk = (
                 "data: "
@@ -2348,13 +2497,9 @@ def _build_gemini_fake_stream(
                 )
                 + "\n\n"
             )
-            keepalive_interval = max(
-                0.01, float(_GEMINI_FAKE_STREAM_KEEPALIVE_SECONDS)
-            )
+            keepalive_interval = max(0.01, float(_GEMINI_FAKE_STREAM_KEEPALIVE_SECONDS))
             while not gen_task.done():
-                done, _ = await asyncio.wait(
-                    {gen_task}, timeout=keepalive_interval
-                )
+                done, _ = await asyncio.wait({gen_task}, timeout=keepalive_interval)
                 if not done:
                     yield keepalive_chunk
             resp = await gen_task
@@ -2394,9 +2539,11 @@ def _build_gemini_fake_stream(
                             }
                             if response_id:
                                 payload_img["responseId"] = response_id
-                            yield "data: " + json.dumps(
-                                payload_img, ensure_ascii=False
-                            ) + "\n\n"
+                            yield (
+                                "data: "
+                                + json.dumps(payload_img, ensure_ascii=False)
+                                + "\n\n"
+                            )
             text_sig: str | None = None
             for candidate in resp.candidates:
                 for part in candidate.content.parts:
@@ -2548,10 +2695,8 @@ def _build_gemini_fake_stream(
                 )
             yield format_sse_error(exc)
         finally:
-            if gen_task is not None and not gen_task.done():
-                gen_task.cancel()
-                with suppress(BaseException):
-                    await gen_task
+            if gen_task is not None:
+                await _close_generation_task(gen_task)
             if not activity_finished:
                 end_acc = (
                     sync_attempt_account_from_task(gen_task)
@@ -2635,7 +2780,11 @@ def _build_gemini_streaming_response(
             last_stream_error: Exception | None = None
             auth_manager = Auth403RetryManager()
             budget_attempts = _effective_ordinary_max_attempts()
-            total_attempts = budget_attempts + AUTH_403_MAX_RETRIES + MAX_RETRIES
+            total_attempts = (
+                budget_attempts
+                + AUTH_403_MAX_RETRIES * (auth_manager.max_403_failovers + 1)
+                + MAX_RETRIES
+            )
             ordinary_attempt = 0
             failover_attempts = 0
             tried_thinking_downgrades: set[str] = set()
@@ -2657,12 +2806,14 @@ def _build_gemini_streaming_response(
                 except Exception as bind_exc:
                     # 绑定/签名阶段失败按网络类故障处理，不消耗模型额度
                     last_stream_error = bind_exc
+                    bind_ctx = _request_context_snapshot(client)
+                    _, prev_bind_id = _request_account(bind_ctx)
                     if await handle_attempt_exception(
                         bind_exc,
                         attempt=ordinary_attempt,
                         model_path=model_path,
                         normalized_model=None,
-                        request_ctx=_request_context_snapshot(client),
+                        request_ctx=bind_ctx,
                         failover_attempt=failover_attempts,
                     ):
                         if isinstance(
@@ -2684,8 +2835,9 @@ def _build_gemini_streaming_response(
                             ordinary_attempt += 1
                         if isinstance(bind_exc, SessionExpiredError):
                             auth_manager.force_recreate_signer = True
-                        auth_manager.current_prepared = None
-                        auth_manager.pinned_ctx = None
+                        _reset_auth_manager_after_retry(
+                            auth_manager, bind_exc, prev_bind_id
+                        )
                         continue
                     raise
                 if auth_manager.pinned_ctx is not None and not _is_pinned_ctx_usable(
@@ -2700,7 +2852,9 @@ def _build_gemini_streaming_response(
                 )
                 normalized = normalize_gemini_request(active_req, model_path)
                 activity_log.update_current_thinking(
-                    _describe_thinking_level(active_req, normalized=normalized, flags=flags)
+                    _describe_thinking_level(
+                        active_req, normalized=normalized, flags=flags
+                    )
                 )
                 request_ctx = effective_ctx
                 try:
@@ -2725,7 +2879,9 @@ def _build_gemini_streaming_response(
                         if reused_cached_prepared
                         else str(
                             getattr(
-                                getattr(getattr(client, "session", None), "_signer", None),
+                                getattr(
+                                    getattr(client, "session", None), "_signer", None
+                                ),
                                 "last_pool_state",
                                 "",
                             )
@@ -2742,12 +2898,20 @@ def _build_gemini_streaming_response(
                     _bound_email = (
                         getattr(_acc_meta, "email", None)
                         if _acc_meta is not None
-                        else (_curr_acc.get("account_email") if _same_acc or not _acc_id else None)
+                        else (
+                            _curr_acc.get("account_email")
+                            if _same_acc or not _acc_id
+                            else None
+                        )
                     )
                     _bound_auth_user = (
                         getattr(_acc_meta, "auth_user", None)
                         if _acc_meta is not None
-                        else (_curr_acc.get("auth_user") if _same_acc or not _acc_id else None)
+                        else (
+                            _curr_acc.get("auth_user")
+                            if _same_acc or not _acc_id
+                            else None
+                        )
                     )
                     set_attempt_account(
                         account_id=_bound_id,
@@ -2903,6 +3067,7 @@ def _build_gemini_streaming_response(
                         ):
                             continue
                         raise
+                    _, prev_stream_id = _request_account(request_ctx)
                     if await handle_attempt_exception(
                         exc,
                         attempt=ordinary_attempt,
@@ -2931,8 +3096,9 @@ def _build_gemini_streaming_response(
                             ordinary_attempt += 1
                         if isinstance(exc, SessionExpiredError):
                             auth_manager.force_recreate_signer = True
-                        auth_manager.current_prepared = None
-                        auth_manager.pinned_ctx = None
+                        _reset_auth_manager_after_retry(
+                            auth_manager, exc, prev_stream_id
+                        )
                         continue
                     raise
 
@@ -2949,11 +3115,15 @@ def _build_gemini_streaming_response(
                 recovered_resp = None
                 if budget_attempts > 1:
                     try:
-                        recovered_resp = await _do_generate_content(model_path, active_req, client)
+                        recovered_resp = await _do_generate_content(
+                            model_path, active_req, client
+                        )
                         recovered_via_complete = True
                     except Exception as rec_exc:
                         logger.warning(
-                            "流式空响应补偿失败: model=%s, error=%s", model_path, rec_exc
+                            "流式空响应补偿失败: model=%s, error=%s",
+                            model_path,
+                            rec_exc,
                         )
                         recovered_resp = None
                 if recovered_resp is not None:
@@ -2984,7 +3154,9 @@ def _build_gemini_streaming_response(
                         rec_payload["modelVersion"] = target_model
                     if latest_response_id:
                         rec_payload["responseId"] = latest_response_id
-                    yield "data: " + json.dumps(rec_payload, ensure_ascii=False) + "\n\n"
+                    yield (
+                        "data: " + json.dumps(rec_payload, ensure_ascii=False) + "\n\n"
+                    )
                     logger.info(
                         "流式空响应补偿成功: model=%s, parts=%d, 字符=%d",
                         target_model,
@@ -3009,12 +3181,12 @@ def _build_gemini_streaming_response(
                 final_finish_reason = "STOP"
                 has_yielded_data = True
 
-
             if str(final_finish_reason).upper() in _CLIENT_SUPPRESSED_FINISH_REASONS:
                 # 内容已经补发（或已走兜底提示），再把安全中止原因透给客户端只会
                 # 让客户端把整轮对话判成失败，这里统一收敛成 STOP。
                 logger.warning(
-                    "上游以 %s 结束且正文已补偿，客户端侧收敛为 STOP", final_finish_reason
+                    "上游以 %s 结束且正文已补偿，客户端侧收敛为 STOP",
+                    final_finish_reason,
                 )
                 final_finish_reason = "STOP"
 
@@ -3168,7 +3340,11 @@ async def handle_gemini_decisions(
     last_error: Exception | None = None
     auth_manager = Auth403RetryManager()
     budget_attempts = _effective_ordinary_max_attempts()
-    total_attempts = budget_attempts + AUTH_403_MAX_RETRIES + MAX_RETRIES
+    total_attempts = (
+        budget_attempts
+        + AUTH_403_MAX_RETRIES * (auth_manager.max_403_failovers + 1)
+        + MAX_RETRIES
+    )
     ordinary_attempt = 0
     failover_attempts = 0
     raw_model = req.model or "gemini-decision-1"
@@ -3296,6 +3472,7 @@ async def handle_gemini_decisions(
                 ):
                     continue
                 raise
+            _, prev_dec_id = _request_account(request_ctx)
             if await handle_attempt_exception(
                 exc,
                 attempt=ordinary_attempt,
@@ -3323,8 +3500,7 @@ async def handle_gemini_decisions(
                     ordinary_attempt += 1
                 if isinstance(exc, SessionExpiredError):
                     auth_manager.force_recreate_signer = True
-                auth_manager.current_prepared = None
-                auth_manager.pinned_ctx = None
+                _reset_auth_manager_after_retry(auth_manager, exc, prev_dec_id)
                 continue
             raise
 

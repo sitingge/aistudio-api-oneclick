@@ -42,6 +42,8 @@ const (
 	firefoxWindowUpdateThreshold = 4 << 20
 	// firefoxMaxPersistentConns 对应 network.http.max-persistent-connections-per-server
 	firefoxMaxPersistentConns = 6
+	// maxPreflightBodyBytes 限制 CORS 预检响应读取上限，防止异常代理响应体放大内存
+	maxPreflightBodyBytes = 64 << 10
 )
 
 // firefoxDirectDialer 是直连拨号器，按 Firefox network.http.connection-timeout 设置 90 秒上限
@@ -369,7 +371,7 @@ func (transport *browserRoundTripper) sendPreflight(ctx context.Context, request
 	if err != nil {
 		return fmt.Errorf("CORS 预检: %w", err)
 	}
-	_, _ = io.ReadAll(response.Body)
+	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, maxPreflightBodyBytes))
 	_ = response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode > 299 {
 		return fmt.Errorf("CORS 预检返回 HTTP %d", response.StatusCode)

@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "js/Conversions.h"
 #include "js/GlobalObject.h"
 #include "js/RealmOptions.h"
 
@@ -27,12 +28,13 @@ static const JSClassOps WindowClassOps = {
     .trace = JS_GlobalObjectTraceHook,
 };
 
-// WindowClass 在 JSCLASS_GLOBAL_SLOT_COUNT 之后保留 7 个宿主槽：
+// WindowClass 在 JSCLASS_GLOBAL_SLOT_COUNT 之后保留 8 个宿主槽：
 // - +0：惰性解析回调；+1：枚举回调；+2：堆分配的 LazyKeyFilter*（所有权归 Window 对象）
 // - +3：本 Realm 缓存的 performance 单例；+4：本 Realm 缓存的 document 单例；+5：Realm 起点 VM 时钟（ms）
-// - +6：快路径状态位掩码（WindowFastFlags，Int32Value）
+// - +6：快路径状态位掩码（WindowFastFlags，Int32Value，含 FAST_FLAG_NON_LIVE 停用标记）
+// - +7：所属 VM 编号（DoubleValue，0 表示分片锚点）
 // JSCLASS_FOREGROUND_FINALIZE 确保槽 +2 在主线程析构
-const JSClass WindowClass = {"Window", JSCLASS_GLOBAL_FLAGS_WITH_SLOTS(7) | JSCLASS_FOREGROUND_FINALIZE, &WindowClassOps};
+const JSClass WindowClass = {"Window", JSCLASS_GLOBAL_FLAGS_WITH_SLOTS(8) | JSCLASS_FOREGROUND_FINALIZE, &WindowClassOps};
 
 // ClearWindowCacheSlots 仅清空 Window 单例、起点时钟与快路径状态缓存槽，保留惰性解析回调与名称过滤器随窗口对象由 GC 回收
 void ClearWindowCacheSlots(JSObject* object) {
@@ -223,7 +225,7 @@ bool WindowResolve(JSContext* cx, JS::HandleObject object, JS::HandleId id, bool
   JS::RootedValue result(cx);
   bool ok = JS::Call(cx, JS::UndefinedHandleValue, callback, JS::HandleValueArray(argument), &result);
   mz->resolving = false;
-  *resolved = ok && result.toBoolean();
+  *resolved = ok && JS::ToBoolean(result);
   return ok;
 }
 
@@ -237,6 +239,9 @@ bool WindowEnumerate(JSContext* cx, JS::HandleObject object, JS::MutableHandleId
   JS::RootedValue result(cx);
   if (!JS::Call(cx, JS::UndefinedHandleValue, callback, JS::HandleValueArray(argument), &result)) {
     return false;
+  }
+  if (!result.isObject()) {
+    return true;
   }
   JS::RootedObject names(cx, &result.toObject());
   uint32_t count;

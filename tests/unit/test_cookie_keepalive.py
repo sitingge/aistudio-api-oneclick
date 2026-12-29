@@ -51,11 +51,12 @@ def test_keepalive_config_defaults_and_override(tmp_path, monkeypatch):
     monkeypatch.setattr("aistudio_api.config.settings", fake, raising=False)
     cfg = get_configured_cookie_keepalive()
     assert cfg["enabled"] is True
-    assert cfg["interval_minutes"] == 5.0
+    assert cfg["interval_minutes"] == 60.0
 
     path = tmp_path / "config.yaml"
     path.write_text(
-        "cookie_keepalive:\n  enabled: false\n  interval_minutes: 30\n", encoding="utf-8"
+        "cookie_keepalive:\n  enabled: false\n  interval_minutes: 30\n",
+        encoding="utf-8",
     )
     cfg2 = get_configured_cookie_keepalive(path)
     assert cfg2["enabled"] is False
@@ -74,9 +75,12 @@ def test_refresh_all_skips_when_already_running():
         cookie_keepalive._state["running"] = False
 
 
-def test_pool_import_dedupe_updates_all_siblings_and_clears_cooldown(tmp_path, monkeypatch):
+def test_pool_import_dedupe_updates_all_siblings_and_clears_cooldown(
+    tmp_path, monkeypatch
+):
     import asyncio
     from types import SimpleNamespace
+
     from aistudio_api.api.routes_system import PoolImportRequest, pool_import
     from aistudio_api.application.account_rotator import AccountRotator
     from aistudio_api.application.account_service import AccountService
@@ -88,7 +92,7 @@ def test_pool_import_dedupe_updates_all_siblings_and_clears_cooldown(tmp_path, m
     service = AccountService(store)
     rotator = AccountRotator(store)
 
-    a0 = store.save_account(
+    store.save_account(
         name="G0",
         email="u0@example.com",
         storage_state={

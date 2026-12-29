@@ -1,37 +1,50 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { onMounted, onUnmounted, ref } from 'vue'
 import { poolApi } from '@/api/pool.ts'
+import { useClipboard } from '@/composables/useClipboard.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import { usePolling } from '@/composables/usePolling.ts'
 import type {
   BrowsersOverviewResponse,
   CookieKeepalive,
+  ExtensionPairingTokenResponse,
   ExtensionSyncStatus,
 } from '@/types/pool.ts'
 import Button from '@/components/ui/Button.vue'
 import CookieImportModal from '@/components/modals/CookieImportModal.vue'
 import {
+  Check,
   CheckCircle2,
+  Copy,
   Download,
   ExternalLink,
+  Eye,
+  EyeOff,
   Globe,
   KeyRound,
   RefreshCw,
+  RotateCcw,
   Save,
   ShieldAlert,
   Upload,
 } from 'lucide-vue-next'
 
 const toast = useToastStore()
+const { copied, copy } = useClipboard()
 
 const cookieStatus = ref<CookieKeepalive | null>(null)
 const extensionStatus = ref<ExtensionSyncStatus | null>(null)
 const browsersData = ref<BrowsersOverviewResponse | null>(null)
+const pairingInfo = ref<ExtensionPairingTokenResponse | null>(null)
+const pairingTokenVisible = ref(false)
+const rotatingPairingToken = ref(false)
 const loading = ref(false)
 const saving = ref(false)
 const switchingConsent = ref(false)
 const importModalOpen = ref(false)
 const formInitialized = ref(false)
+const activeLoginPolls = new Map<string, AbortController>()
+let unmounted = false
 
 const form = ref({
   enabled: true,
@@ -57,16 +70,64 @@ function syncForm(force = false) {
   formInitialized.value = true
 }
 
+async function loadPairingToken() {
+  try {
+    pairingInfo.value = await poolApi.extensionPairingToken()
+  } catch {
+    // 后端暂不支持或离线时保留旧值
+  }
+}
+
+async function copyPairingToken() {
+  const tok = pairingInfo.value?.token
+  if (!tok) {
+    await loadPairingToken()
+  }
+  if (!pairingInfo.value?.token) {
+    toast.error('暂未获取到本机扩展配对令牌，请刷新页面后重试')
+    return
+  }
+  await copy(pairingInfo.value.token, 'ext-pairing-token', '已复制本机扩展配对令牌，请粘贴到浏览器扩展弹窗')
+}
+
+async function rotatePairingToken() {
+  if (rotatingPairingToken.value) return
+  if (
+    !confirm(
+      '重新生成本机扩展配对令牌后，当前已配对的所有本机 Chrome / Edge / Firefox 扩展需要填入新令牌才能继续同步。确定要轮换吗？',
+    )
+  ) {
+    return
+  }
+  rotatingPairingToken.value = true
+  try {
+    pairingInfo.value = await poolApi.rotateExtensionPairingToken()
+    toast.success('已生成新的本机扩展配对令牌，请复制并更新到浏览器扩展弹窗')
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '重新生成配对令牌失败')
+  } finally {
+    rotatingPairingToken.value = false
+  }
+}
+
+function maskedPairingToken(tok: string): string {
+  if (!tok) return '-'
+  if (tok.length <= 12) return '••••••••'
+  return `${tok.slice(0, 6)}••••••••••••••••${tok.slice(-6)}`
+}
+
 async function loadAll(forceSyncForm = false) {
   try {
-    const [cRes, extRes, brRes] = await Promise.all([
+    const [cRes, extRes, brRes, pairRes] = await Promise.all([
       poolApi.cookieStatus(),
       poolApi.extensionStatus().catch(() => null),
       poolApi.browsersOverview().catch(() => null),
+      poolApi.extensionPairingToken().catch(() => null),
     ])
     cookieStatus.value = cRes
     if (extRes) extensionStatus.value = extRes
     if (brRes) browsersData.value = brRes
+    if (pairRes) pairingInfo.value = pairRes
     syncForm(forceSyncForm)
   } catch {
     // 后端不可用时保留旧数据
@@ -175,7 +236,7 @@ async function toggleExtensionConsentMode() {
     const res = await poolApi.updateExtensionConsent(nextConsent)
     extensionStatus.value = res.status
     if (nextConsent === 'accepted') {
-      toast.success('已切换为「扩展同步模式」，本机浏览器安装扩展后将免密自动同步 Cookie')
+      toast.success('已切换为「扩展同步模式」，在本机扩展弹窗填入配对令牌后即可自动同步 Cookie')
     } else {
       toast.success('已切换为「手动导入模式」，将不再弹出扩展版本提醒；若日后安装扩展会自动重新启用')
     }
@@ -240,9 +301,31 @@ async function browserRefreshOne(accountId: string) {
   }
 }
 
+function abortableSleep(ms: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false)
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve(false)
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve(true)
+    }, ms)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 async function browserLoginOne(accountId: string) {
+  if (activeLoginPolls.has(accountId)) {
+    toast.info('该账号已在等待浏览器登录同步中，请勿重复点击')
+    return
+  }
+  const controller = new AbortController()
+  activeLoginPolls.set(accountId, controller)
   try {
     const res = await poolApi.browserLogin(accountId)
+    if (unmounted || controller.signal.aborted) return
     if (!res.started) {
       toast.error(res.error || '未能启动真实浏览器同步')
       return
@@ -252,8 +335,10 @@ async function browserLoginOne(accountId: string) {
       `已在 ${opened?.browser_label || '账号所属浏览器'} 打开 u/${opened?.auth_user || '0'} 的 Google PG，扩展会自动同步`,
     )
     for (let i = 0; i < 60; i += 1) {
-      await new Promise((r) => setTimeout(r, 2500))
-      const st = await poolApi.browserLoginStatus(accountId)
+      const okSleep = await abortableSleep(2500, controller.signal)
+      if (!okSleep || unmounted || controller.signal.aborted) return
+      const st = await poolApi.browserLoginStatus(accountId, controller.signal)
+      if (unmounted || controller.signal.aborted) return
       if (!st.running) {
         if (st.ok) {
           toast.success('同步成功，号池 Cookie 已更新')
@@ -264,8 +349,16 @@ async function browserLoginOne(accountId: string) {
         return
       }
     }
+    if (!unmounted && !controller.signal.aborted) {
+      toast.error('等待扩展同步超时，请确认浏览器已登录并已配对令牌')
+    }
   } catch (err) {
+    if (unmounted || controller.signal.aborted) return
     toast.error(err instanceof Error ? err.message : '打开浏览器失败')
+  } finally {
+    if (activeLoginPolls.get(accountId) === controller) {
+      activeLoginPolls.delete(accountId)
+    }
   }
 }
 
@@ -278,6 +371,13 @@ function cookieAgeText(minutes: number | null | undefined) {
 }
 
 onMounted(() => void loadAll(true))
+onUnmounted(() => {
+  unmounted = true
+  for (const ctrl of activeLoginPolls.values()) {
+    ctrl.abort()
+  }
+  activeLoginPolls.clear()
+})
 usePolling(() => void loadAll(false), 15000)
 </script>
 
@@ -363,6 +463,59 @@ usePolling(() => void loadAll(false), 15000)
         <span v-if="cookieStatus?.last_run_text" class="font-mono text-[11px] text-brand-700">
           上次批量续期：{{ cookieStatus.last_run_text }} · 成功 {{ cookieStatus.ok }} / 失败 {{ cookieStatus.failed }}
         </span>
+      </div>
+
+      <!-- 本机扩展配对令牌（X-Aistudio-Ext-Token） -->
+      <div class="rounded-xl border border-slate-200/90 bg-slate-50/80 px-3.5 py-3 space-y-2">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-2 text-xs">
+            <span class="font-semibold text-slate-800">本机扩展配对令牌</span>
+            <code class="rounded bg-white border border-slate-200 px-1.5 py-0.5 font-mono text-[11px] text-slate-600">X-Aistudio-Ext-Token</code>
+            <span
+              v-if="pairingInfo?.allowed_moz_origins?.length"
+              class="rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-medium text-emerald-700"
+            >
+              已配对 {{ pairingInfo.allowed_moz_origins.length }} 个 Firefox 扩展来源
+            </span>
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100 cursor-pointer"
+              @click="pairingTokenVisible = !pairingTokenVisible"
+            >
+              <EyeOff v-if="pairingTokenVisible" class="w-3 h-3" />
+              <Eye v-else class="w-3 h-3" />
+              <span>{{ pairingTokenVisible ? '隐藏' : '明文查看' }}</span>
+            </button>
+            <Button variant="primary" size="sm" @click="copyPairingToken">
+              <Check v-if="copied === 'ext-pairing-token'" class="w-3.5 h-3.5" />
+              <Copy v-else class="w-3.5 h-3.5" />
+              <span>{{ copied === 'ext-pairing-token' ? '已复制令牌' : '一键复制本机扩展配对令牌' }}</span>
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              :loading="rotatingPairingToken"
+              @click="rotatePairingToken"
+            >
+              <RotateCcw class="w-3.5 h-3.5" />
+              <span>重新生成令牌</span>
+            </Button>
+          </div>
+        </div>
+        <div class="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+          <code class="font-mono text-slate-700 bg-white border border-slate-200 rounded-lg px-2.5 py-1 break-all select-all">
+            {{
+              pairingInfo?.token
+                ? (pairingTokenVisible ? pairingInfo.token : maskedPairingToken(pairingInfo.token))
+                : '正在加载本机扩展配对令牌...'
+            }}
+          </code>
+          <span class="text-slate-500">
+            首次安装或重新生成后，复制上方令牌填入本机浏览器扩展弹窗的「本机扩展配对令牌」输入框即可自动恢复同步。
+          </span>
+        </div>
       </div>
 
       <!-- 续期策略参数 -->

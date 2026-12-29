@@ -130,7 +130,11 @@ class GatewaySession:
 
     async def ensure_ready(self) -> SessionContext:
         """Ensure session context is initialized and ready."""
-        if self.is_ready and self._active_context is not None:
+        if (
+            self.is_ready
+            and self._active_context is not None
+            and self.is_context_current(self._active_context)
+        ):
             return self._active_context
         return await self.transition_to_account(self._auth_file, force_refresh=False)
 
@@ -147,6 +151,7 @@ class GatewaySession:
             and self.is_ready
             and self._active_context is not None
             and self._active_context.auth_file == auth_file
+            and self.is_context_current(self._active_context)
         ):
             return self._active_context
 

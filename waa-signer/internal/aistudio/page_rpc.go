@@ -17,6 +17,8 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/waa"
 )
 
+const maxPageRPCBodyBytes = 4 << 20
+
 type pageRPC struct {
 	method string
 	body   string
@@ -71,9 +73,12 @@ func (runtime *goWAARuntime) loggingContextHeader(ctx context.Context, apiKey st
 		return "", nil, fmt.Errorf("读取官网日志上下文: %w", err)
 	}
 	defer response.Body.Close()
-	body, err := io.ReadAll(response.Body)
+	body, err := io.ReadAll(io.LimitReader(response.Body, maxPageRPCBodyBytes+1))
 	if err != nil {
 		return "", nil, err
+	}
+	if len(body) > maxPageRPCBodyBytes {
+		return "", nil, fmt.Errorf("官网日志上下文响应体超过大小限制 (%d bytes)", maxPageRPCBodyBytes)
 	}
 	if response.StatusCode != http.StatusOK {
 		rpcErr := DecodeRPCError("GetLoggingContext", response.StatusCode, body)
@@ -189,9 +194,12 @@ func (runtime *goWAARuntime) createChallenge(ctx context.Context, refresh []stri
 		return waa.Challenge{}, fmt.Errorf("调用 Waa/Create: %w", err)
 	}
 	defer response.Body.Close()
-	raw, err := io.ReadAll(response.Body)
+	raw, err := io.ReadAll(io.LimitReader(response.Body, maxPageRPCBodyBytes+1))
 	if err != nil {
 		return waa.Challenge{}, err
+	}
+	if len(raw) > maxPageRPCBodyBytes {
+		return waa.Challenge{}, fmt.Errorf("Waa/Create 响应体超过大小限制 (%d bytes)", maxPageRPCBodyBytes)
 	}
 	if response.StatusCode != http.StatusOK {
 		return waa.Challenge{}, fmt.Errorf("Waa/Create 返回 HTTP %d: %s", response.StatusCode, strings.TrimSpace(string(raw)))
@@ -200,7 +208,14 @@ func (runtime *goWAARuntime) createChallenge(ctx context.Context, refresh []stri
 }
 
 func (runtime *goWAARuntime) loadImage(address string) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	if !IsAllowedGoogleResourceURL(address) {
+		return false
+	}
+	baseCtx := runtime.lifecycleContext()
+	if baseCtx.Err() != nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(baseCtx, 30*time.Second)
 	defer cancel()
 	headers := http.Header{}
 	headers.Set("Accept", "image/avif,image/webp,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5")
@@ -219,7 +234,14 @@ func (runtime *goWAARuntime) loadImage(address string) bool {
 }
 
 func (runtime *goWAARuntime) loadFrame(address string) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	if !IsAllowedGoogleResourceURL(address) {
+		return false
+	}
+	baseCtx := runtime.lifecycleContext()
+	if baseCtx.Err() != nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(baseCtx, 30*time.Second)
 	defer cancel()
 	headers := http.Header{}
 	headers.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")

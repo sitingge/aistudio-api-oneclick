@@ -159,8 +159,15 @@ def _is_required_only_schema_branch(sub: object) -> bool:
     return "required" in sub and not any(k in sub for k in structural_keys)
 
 
+_MAX_SCHEMA_DEPTH = 32
+
+
 def _encode_schema_combiners(
-    schema: dict[str, object], wire: JspbArray, include_required: bool
+    schema: dict[str, object],
+    wire: JspbArray,
+    include_required: bool,
+    *,
+    _depth: int = 0,
 ) -> None:
     one_of = schema.get("oneOf") or schema.get("one_of")
     if isinstance(one_of, list) and one_of:
@@ -169,6 +176,7 @@ def _encode_schema_combiners(
                 sub if isinstance(sub, dict) else {},
                 include_required=include_required,
                 _refs_expanded=True,
+                _depth=_depth + 1,
             )
             for sub in one_of
             if (isinstance(sub, dict) and not _is_required_only_schema_branch(sub))
@@ -184,6 +192,7 @@ def _encode_schema_combiners(
                 sub if isinstance(sub, dict) else {},
                 include_required=include_required,
                 _refs_expanded=True,
+                _depth=_depth + 1,
             )
             for sub in any_of
             if (isinstance(sub, dict) and not _is_required_only_schema_branch(sub))
@@ -199,6 +208,7 @@ def _encode_schema_combiners(
                 sub if isinstance(sub, dict) else {},
                 include_required=include_required,
                 _refs_expanded=True,
+                _depth=_depth + 1,
             )
             for sub in all_of
             if (isinstance(sub, dict) and not _is_required_only_schema_branch(sub))
@@ -210,7 +220,10 @@ def _encode_schema_combiners(
     not_schema = schema.get("not") or schema.get("not_")
     if isinstance(not_schema, dict):
         wire[SchemaIndex.NOT] = encode_schema_to_wire(
-            not_schema, include_required=include_required, _refs_expanded=True
+            not_schema,
+            include_required=include_required,
+            _refs_expanded=True,
+            _depth=_depth + 1,
         )
 
 
@@ -244,10 +257,18 @@ def _expand_schema_refs(
     """递归展开 JSON Schema 中的 $ref / $defs / definitions（含循环引用、深度与节点上限保护）。"""
     if _budget is None:
         _budget = [_SCHEMA_REF_MAX_NODES]
-    if _budget[0] <= 0 or _depth > _SCHEMA_REF_MAX_DEPTH:
+    if _depth > _MAX_SCHEMA_DEPTH:
+        raise ValueError(
+            f"JSON Schema nesting depth exceeds maximum limit ({_MAX_SCHEMA_DEPTH})"
+        )
+    if _budget[0] <= 0:
         if isinstance(node, dict):
             fallback: dict[str, object] = {"type": "object"}
-            if not _in_properties_map and isinstance(node.get("description"), str) and node["description"]:
+            if (
+                not _in_properties_map
+                and isinstance(node.get("description"), str)
+                and node["description"]
+            ):
                 fallback["description"] = node["description"]
             return fallback
         if isinstance(node, list):
@@ -328,7 +349,7 @@ def _expand_schema_refs(
                 root,
                 seen_refs,
                 _budget=_budget,
-                _depth=_depth + 1,
+                _depth=_depth,
                 _in_properties_map=True,
             )
         else:
@@ -349,7 +370,9 @@ def _is_null_schema_branch(sub: object) -> bool:
         return False
     raw_type = sub.get("type")
     if isinstance(raw_type, list):
-        non_empty = [str(t).split(".")[-1].strip().lower() for t in raw_type if t is not None]
+        non_empty = [
+            str(t).split(".")[-1].strip().lower() for t in raw_type if t is not None
+        ]
         is_null_type = bool(non_empty) and all(t == "null" for t in non_empty)
     else:
         is_null_type = str(raw_type or "").split(".")[-1].strip().lower() == "null"
@@ -357,7 +380,18 @@ def _is_null_schema_branch(sub: object) -> bool:
         return False
     return not any(
         k in sub
-        for k in ("properties", "items", "prefixItems", "prefix_items", "anyOf", "any_of", "oneOf", "one_of", "allOf", "all_of")
+        for k in (
+            "properties",
+            "items",
+            "prefixItems",
+            "prefix_items",
+            "anyOf",
+            "any_of",
+            "oneOf",
+            "one_of",
+            "allOf",
+            "all_of",
+        )
     )
 
 
@@ -391,8 +425,16 @@ def _normalize_nullable_combiners(schema: dict[str, object]) -> dict[str, object
 
 
 def encode_schema_to_wire(
-    schema: dict[str, object], *, include_required: bool = True, _refs_expanded: bool = False
+    schema: dict[str, object],
+    *,
+    include_required: bool = True,
+    _refs_expanded: bool = False,
+    _depth: int = 0,
 ) -> list[object]:
+    if _depth > _MAX_SCHEMA_DEPTH:
+        raise ValueError(
+            f"JSON Schema nesting depth exceeds maximum limit ({_MAX_SCHEMA_DEPTH})"
+        )
     if not _refs_expanded and isinstance(schema, dict):
         expanded = _expand_schema_refs(schema, schema)
         if isinstance(expanded, dict):
@@ -428,11 +470,15 @@ def encode_schema_to_wire(
             wire[SchemaIndex.ITEMS] = encode_schema_to_wire(
                 items,
                 include_required=include_required,
+                _refs_expanded=True,
+                _depth=_depth + 1,
             )
         elif isinstance(items, list) and items and isinstance(items[0], dict):
             wire[SchemaIndex.ITEMS] = encode_schema_to_wire(
                 items[0],
                 include_required=include_required,
+                _refs_expanded=True,
+                _depth=_depth + 1,
             )
         elif items is True:
             wire[SchemaIndex.ITEMS] = [6]
@@ -448,6 +494,8 @@ def encode_schema_to_wire(
                 wire[SchemaIndex.ITEMS] = encode_schema_to_wire(
                     prefix_items[0],
                     include_required=include_required,
+                    _refs_expanded=True,
+                    _depth=_depth + 1,
                 )
             else:
                 wire[SchemaIndex.ITEMS] = [1]
@@ -460,6 +508,8 @@ def encode_schema_to_wire(
                 encode_schema_to_wire(
                     prop if isinstance(prop, dict) else {},
                     include_required=include_required,
+                    _refs_expanded=True,
+                    _depth=_depth + 1,
                 ),
             ]
             for name, prop in properties.items()
@@ -475,20 +525,18 @@ def encode_schema_to_wire(
                 for name, prop in properties.items()
                 if isinstance(prop, dict) or prop is True
             }
-            filtered_req = [
-                str(x) for x in required if str(x) in valid_prop_names
-            ]
+            filtered_req = [str(x) for x in required if str(x) in valid_prop_names]
         else:
             filtered_req = []
         if filtered_req:
             wire[SchemaIndex.REQUIRED] = filtered_req
 
     min_props = schema.get("minProperties", schema.get("min_properties"))
-    if isinstance(min_props, int):
+    if isinstance(min_props, int) and not isinstance(min_props, bool):
         wire[SchemaIndex.MIN_PROPERTIES] = min_props
 
     max_props = schema.get("maxProperties", schema.get("max_properties"))
-    if isinstance(max_props, int):
+    if isinstance(max_props, int) and not isinstance(max_props, bool):
         wire[SchemaIndex.MAX_PROPERTIES] = max_props
 
     minimum = schema.get("minimum")
@@ -500,25 +548,25 @@ def encode_schema_to_wire(
         wire[SchemaIndex.MAXIMUM] = maximum
 
     min_len = schema.get("minLength", schema.get("min_length"))
-    if isinstance(min_len, int):
+    if isinstance(min_len, int) and not isinstance(min_len, bool):
         wire[SchemaIndex.MIN_LENGTH] = min_len
 
     max_len = schema.get("maxLength", schema.get("max_length"))
-    if isinstance(max_len, int):
+    if isinstance(max_len, int) and not isinstance(max_len, bool):
         wire[SchemaIndex.MAX_LENGTH] = max_len
 
     pattern = schema.get("pattern")
     if isinstance(pattern, str) and pattern:
         wire[SchemaIndex.PATTERN] = pattern
 
-    _encode_schema_combiners(schema, wire, include_required)
+    _encode_schema_combiners(schema, wire, include_required, _depth=_depth)
 
     max_items = schema.get("maxItems", schema.get("max_items"))
-    if isinstance(max_items, int):
+    if isinstance(max_items, int) and not isinstance(max_items, bool):
         wire[SchemaIndex.MAX_ITEMS] = max_items
 
     min_items = schema.get("minItems", schema.get("min_items"))
-    if isinstance(min_items, int):
+    if isinstance(min_items, int) and not isinstance(min_items, bool):
         wire[SchemaIndex.MIN_ITEMS] = min_items
 
     property_ordering = schema.get("propertyOrdering") or schema.get(
@@ -882,7 +930,8 @@ def _normalize_gemini_image_config(
         stripped_ratio = aspect_ratio.strip()
         aspect_ratio = (
             None
-            if not stripped_ratio or stripped_ratio.lower() in ("auto", "default", "自动")
+            if not stripped_ratio
+            or stripped_ratio.lower() in ("auto", "default", "自动")
             else stripped_ratio
         )
     if isinstance(image_size, str):
@@ -931,7 +980,7 @@ def _normalize_gemini_tool_config(value: object) -> list[object] | None:
         "VALIDATED": 4,
     }
     raw_mode = fcc.get("mode", "AUTO")
-    if isinstance(raw_mode, int):
+    if isinstance(raw_mode, int) and not isinstance(raw_mode, bool):
         mode_code = raw_mode
     else:
         mode_code = mode_map.get(str(raw_mode).strip().upper(), 1)
@@ -1466,7 +1515,15 @@ def normalize_gemini_request(
         or is_tts_model
         or any(
             token in model.lower()
-            for token in ("veo", "lyria", "omni", "video", "image", "imagen", "nano-banana")
+            for token in (
+                "veo",
+                "lyria",
+                "omni",
+                "video",
+                "image",
+                "imagen",
+                "nano-banana",
+            )
         )
         or (
             generation_config_overrides is not None

@@ -2,7 +2,9 @@ package aistudio
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -186,33 +188,140 @@ func (s StorageState) CookieValue(name string, targetURL string, now time.Time) 
 	return selected, selectedPath >= 0
 }
 
-// MergeSetCookieHeaders 将响应轮换的 Cookie 合并到 storage state
+// IsAllowedGoogleRPCURL 校验目标 URL 是否为允许注入 SAPISIDHASH 与会话 Cookie 的受信任 HTTPS Google API 端点
+func IsAllowedGoogleRPCURL(rawURL string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || !strings.EqualFold(parsed.Scheme, "https") || parsed.User != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
+	if host == "" {
+		return false
+	}
+	return host == "aistudio.google.com" ||
+		host == "accounts.google.com" ||
+		host == "clients6.google.com" ||
+		strings.HasSuffix(host, ".clients6.google.com")
+}
+
+// IsAllowedGoogleResourceURL 校验宿主图片/iframe 加载地址是否属于受信任 HTTPS Google 资源域名白名单
+func IsAllowedGoogleResourceURL(rawURL string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || !strings.EqualFold(parsed.Scheme, "https") || parsed.User != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
+	if host == "" {
+		return false
+	}
+	for _, suffix := range []string{"google.com", "gstatic.com", "googleusercontent.com"} {
+		if host == suffix || strings.HasSuffix(host, "."+suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+var multiLabelPublicSuffixes = map[string]bool{
+	"co.uk": true, "org.uk": true, "ac.uk": true, "gov.uk": true,
+	"com.cn": true, "net.cn": true, "org.cn": true, "gov.cn": true, "edu.cn": true,
+	"co.jp": true, "ne.jp": true, "or.jp": true,
+	"com.au": true, "com.br": true, "com.tw": true, "com.hk": true, "com.sg": true, "co.kr": true,
+}
+
+func isPublicCookieSuffix(domain string) bool {
+	if domain == "" || !strings.Contains(domain, ".") {
+		return true
+	}
+	return multiLabelPublicSuffixes[domain]
+}
+
+func hasExplicitDomainAttribute(rawHeader string) bool {
+	parts := strings.Split(rawHeader, ";")
+	for _, attr := range parts[1:] {
+		k, _, _ := strings.Cut(strings.TrimSpace(attr), "=")
+		if strings.EqualFold(strings.TrimSpace(k), "domain") {
+			return true
+		}
+	}
+	return false
+}
+
+// MergeSetCookieHeaders 按 RFC 6265 域匹配与 __Host-/__Secure- 前缀约束校验后，将响应轮换的 Cookie 合并到 storage state
 func (s *StorageState) MergeSetCookieHeaders(headers []string, sourceURL string, now time.Time) error {
 	source, err := url.Parse(sourceURL)
 	if err != nil || source.Scheme == "" || source.Hostname() == "" {
 		return fmt.Errorf("来源 URL 无效")
 	}
+	sourceHost := strings.ToLower(strings.TrimSuffix(source.Hostname(), "."))
+	isHTTPS := strings.EqualFold(source.Scheme, "https")
+	var errs []error
+
 	for _, header := range headers {
 		response := http.Response{Header: http.Header{"Set-Cookie": []string{header}}}
 		cookies := response.Cookies()
-		if len(cookies) != 1 {
-			return fmt.Errorf("Set-Cookie 格式无效")
+		if len(cookies) != 1 || strings.TrimSpace(cookies[0].Name) == "" {
+			errs = append(errs, fmt.Errorf("Set-Cookie 格式无效"))
+			continue
 		}
 		incoming := cookies[0]
-		domain := strings.ToLower(incoming.Domain)
-		if domain == "" {
-			domain = strings.ToLower(source.Hostname())
+		lowerName := strings.ToLower(incoming.Name)
+		rawDomainAttr := strings.TrimSpace(incoming.Domain)
+		explicitDomain := rawDomainAttr != "" || hasExplicitDomainAttribute(header)
+
+		if strings.HasPrefix(lowerName, "__secure-") {
+			if !isHTTPS || !incoming.Secure {
+				errs = append(errs, fmt.Errorf("Set-Cookie %s 违反 __Secure- 前缀约束", incoming.Name))
+				continue
+			}
 		}
+		if strings.HasPrefix(lowerName, "__host-") {
+			if !isHTTPS || !incoming.Secure || explicitDomain || incoming.Path != "/" {
+				errs = append(errs, fmt.Errorf("Set-Cookie %s 违反 __Host- 前缀约束", incoming.Name))
+				continue
+			}
+		}
+
+		var domain string
+		if rawDomainAttr != "" {
+			normDomain := strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(rawDomainAttr, "."), "."))
+			if normDomain == "" || strings.ContainsAny(normDomain, " \t\r\n/;") || isPublicCookieSuffix(normDomain) {
+				errs = append(errs, fmt.Errorf("Set-Cookie %s 的 Domain 属性无效: %q", incoming.Name, rawDomainAttr))
+				continue
+			}
+			if net.ParseIP(sourceHost) != nil {
+				if sourceHost != normDomain {
+					errs = append(errs, fmt.Errorf("Set-Cookie %s 的 Domain %q 与来源 IP %q 不匹配", incoming.Name, rawDomainAttr, sourceHost))
+					continue
+				}
+			} else if sourceHost != normDomain && !strings.HasSuffix(sourceHost, "."+normDomain) {
+				errs = append(errs, fmt.Errorf("Set-Cookie %s 的 Domain %q 与来源主机 %q 不匹配", incoming.Name, rawDomainAttr, sourceHost))
+				continue
+			}
+			if strings.HasPrefix(rawDomainAttr, ".") {
+				domain = "." + normDomain
+			} else {
+				domain = normDomain
+			}
+		} else {
+			domain = sourceHost
+		}
+
 		cookiePath := incoming.Path
-		if cookiePath == "" {
+		if cookiePath == "" || cookiePath[0] != '/' {
 			cookiePath = defaultCookiePath(source.EscapedPath())
 		}
+
 		index := -1
 		for existingIndex, existing := range s.Cookies {
 			if existing.Name == incoming.Name && strings.EqualFold(existing.Domain, domain) && existing.Path == cookiePath && existing.PartitionKey == "" {
 				index = existingIndex
 				break
 			}
+		}
+		if !isHTTPS && index >= 0 && s.Cookies[index].Secure {
+			errs = append(errs, fmt.Errorf("非 HTTPS 来源不得覆盖 Secure Cookie %s", incoming.Name))
+			continue
 		}
 		if index >= 0 {
 			s.Cookies = append(s.Cookies[:index], s.Cookies[index+1:]...)
@@ -237,7 +346,7 @@ func (s *StorageState) MergeSetCookieHeaders(headers []string, sourceURL string,
 			SameSite: sameSiteText(incoming.SameSite),
 		})
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // MarshalJSON 保留 storage state 的扩展根字段
@@ -335,7 +444,7 @@ func atomicWriteFile(filePath string, data []byte, mode os.FileMode) error {
 	if err != nil {
 		return fmt.Errorf("解析文件路径: %w", err)
 	}
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 		return fmt.Errorf("创建文件目录: %w", err)
 	}
 	temporary, err := os.CreateTemp(filepath.Dir(target), "."+filepath.Base(target)+"-*.tmp")

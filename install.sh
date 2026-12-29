@@ -28,10 +28,18 @@ while [ "$#" -gt 0 ]; do
       shift
       ;;
     --port)
+      if [ "$#" -lt 2 ]; then
+        echo "错误: --port 需要参数" >&2
+        exit 1
+      fi
       PORT="$2"
       shift 2
       ;;
     --proxy)
+      if [ "$#" -lt 2 ]; then
+        echo "错误: --proxy 需要参数" >&2
+        exit 1
+      fi
       PROXY_ARG=(--proxy "$2")
       shift 2
       ;;
@@ -60,27 +68,31 @@ echo "=================================================================="
 echo ""
 
 echo "[1/3] 初始化 Python 与依赖环境..."
-bash "${PROJECT_ROOT}/scripts/setup-env.sh" "${PROXY_ARG[@]}"
+bash "${PROJECT_ROOT}/scripts/setup-env.sh" ${PROXY_ARG[@]+"${PROXY_ARG[@]}"}
 
 echo ""
 echo "[2/3] 构建本地 WAA IPC 签名引擎 (waa-signer)..."
-BUILD_ARGS=("${PROXY_ARG[@]}")
+BUILD_ARGS=()
+if [ "${#PROXY_ARG[@]}" -gt 0 ]; then
+  BUILD_ARGS+=("${PROXY_ARG[@]}")
+fi
 if [ "$FORCE_DEPS" -eq 1 ]; then
   BUILD_ARGS+=(--force-deps)
 fi
-bash "${PROJECT_ROOT}/waa-signer/build.sh" "${BUILD_ARGS[@]}"
+bash "${PROJECT_ROOT}/waa-signer/build.sh" ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"}
 
 echo ""
 echo "[3/3] 检查默认配置..."
 if [ ! -f "${PROJECT_ROOT}/config.yaml" ] && [ -f "${PROJECT_ROOT}/defaults/config.yaml" ]; then
   cp "${PROJECT_ROOT}/defaults/config.yaml" "${PROJECT_ROOT}/config.yaml"
+  chmod 600 "${PROJECT_ROOT}/config.yaml" 2>/dev/null || true
   echo "已初始化默认配置: config.yaml"
 fi
 
 if [ "$RUN_TESTS" -eq 1 ]; then
   echo ""
   echo "[验证] 运行 Go 与 Python 测试套件..."
-  bash "${PROJECT_ROOT}/waa-signer/build.sh" --test "${PROXY_ARG[@]}"
+  bash "${PROJECT_ROOT}/waa-signer/build.sh" --test ${PROXY_ARG[@]+"${PROXY_ARG[@]}"}
   uv run --no-sync --with pytest --with pytest-asyncio pytest
 fi
 

@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -53,6 +54,29 @@ func parseResolvNameservers(path string) []string {
 	return servers
 }
 
+// newFallbackDNSDialer 构造按次原子轮转并在单次拨号失败时依次切节点的 DNS Dial 函数。
+// UDP 拨号仅建本地 socket 恒成功，轮转起始下标确保 Go stub resolver 重试时能切换至备选 DNS 节点。
+func newFallbackDNSDialer(servers []string, dialFn func(context.Context, string, string) (net.Conn, error)) func(context.Context, string, string) (net.Conn, error) {
+	list := append([]string(nil), servers...)
+	if len(list) == 0 {
+		list = []string{"8.8.8.8:53", "1.1.1.1:53", "223.5.5.5:53"}
+	}
+	var counter atomic.Uint64
+	return func(ctx context.Context, network, _ string) (net.Conn, error) {
+		start := int((counter.Add(1) - 1) % uint64(len(list)))
+		var lastErr error
+		for offset := range list {
+			srv := list[(start+offset)%len(list)]
+			conn, err := dialFn(ctx, network, srv)
+			if err == nil {
+				return conn, nil
+			}
+			lastErr = err
+		}
+		return nil, lastErr
+	}
+}
+
 // EnsureFallbackDNS configures net.DefaultResolver for environments like Android Termux
 // where a GOOS=linux netgo binary lacks /etc/resolv.conf and would otherwise fail on [::1]:53.
 func EnsureFallbackDNS() {
@@ -80,23 +104,10 @@ func EnsureFallbackDNS() {
 			}
 		}
 
+		dialer := &net.Dialer{Timeout: 3 * time.Second}
 		net.DefaultResolver = &net.Resolver{
 			PreferGo: true,
-			Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-				dialer := &net.Dialer{Timeout: 3 * time.Second}
-				var lastErr error
-				for _, srv := range servers {
-					conn, err := dialer.DialContext(ctx, network, srv)
-					if err == nil {
-						return conn, nil
-					}
-					lastErr = err
-				}
-				if lastErr != nil {
-					return nil, lastErr
-				}
-				return dialer.DialContext(ctx, network, "8.8.8.8:53")
-			},
+			Dial:     newFallbackDNSDialer(servers, dialer.DialContext),
 		}
 	})
 }

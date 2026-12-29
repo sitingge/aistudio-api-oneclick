@@ -263,6 +263,11 @@ export interface ConnectedExtensionInstance {
   last_seen_age_seconds: number
 }
 
+export interface ExtensionPairingTokenResponse {
+  token: string
+  allowed_moz_origins: string[]
+}
+
 export interface ExtensionSyncStatus {
   connected: boolean
   connected_count?: number

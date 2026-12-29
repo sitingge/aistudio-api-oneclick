@@ -151,7 +151,7 @@ func buildSessionHeaders(ctx context.Context, worker poolWorker, protoHeaders ht
 	return out
 }
 
-func mergeSendHeaders(ctx context.Context, worker poolWorker, protoHeaders http.Header, callerHeaders map[string]string, g1Tier string) http.Header {
+func mergeSendHeaders(ctx context.Context, worker poolWorker, targetURL string, protoHeaders http.Header, callerHeaders map[string]string, g1Tier string) http.Header {
 	merged := make(http.Header, len(protoHeaders)+len(callerHeaders)+4)
 	for k, vals := range protoHeaders {
 		for _, v := range vals {
@@ -168,9 +168,11 @@ func mergeSendHeaders(ctx context.Context, worker poolWorker, protoHeaders http.
 	if tierVal := normalizeTierHeader(g1Tier); tierVal != "" {
 		merged.Set("X-AIStudio-G1-Tier", tierVal)
 	}
-	if state, err := worker.BrowserStorageState(ctx); err == nil {
-		if auth, err := aistudio.NewSigner().Authorization(state); err == nil && auth != "" {
-			merged.Set("Authorization", auth)
+	if aistudio.IsAllowedGoogleRPCURL(targetURL) {
+		if state, err := worker.BrowserStorageState(ctx); err == nil {
+			if auth, err := aistudio.NewSigner().Authorization(state); err == nil && auth != "" {
+				merged.Set("Authorization", auth)
+			}
 		}
 	}
 	return merged

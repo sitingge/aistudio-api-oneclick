@@ -331,7 +331,9 @@ def _defaults_from_mapping(raw: dict[str, object] | None) -> ModelDefaults:
         is_image_model=bool(raw_dict.get("is_image_model", False)),
         default_tools=tuple(str(x) for x in default_tools_list),
         generation_config_defaults=_coerce_generation_defaults(gen_defaults),
-        clear_generation_config_indexes=tuple(_coerce_clear_index(v) for v in clear_indexes_list),
+        clear_generation_config_indexes=tuple(
+            _coerce_clear_index(v) for v in clear_indexes_list
+        ),
         safety_settings=_coerce_safety_settings(raw_dict.get("safety_settings")),
         disable_safety_settings=bool(raw_dict.get("disable_safety_settings", False)),
         drop_unsupported_params=bool(raw_dict.get("drop_unsupported_params", False)),
@@ -756,16 +758,65 @@ def _default_config() -> dict[str, object]:
 
 
 CONFIG_FILE_LOCK = threading.RLock()
-_CONFIG_CACHE: dict[str, tuple[float, dict[str, object]]] = {}
+_CONFIG_CACHE: dict[str, tuple[tuple[int, int], dict[str, object]]] = {}
 _LAST_GOOD_CONFIG: dict[str, dict[str, object]] = {}
 _CONFIG_LOAD_ERROR: dict[str, str] = {}
-_API_KEYS_CACHE: dict[str, tuple[float, frozenset[str], list[dict[str, Any]]]] = {}
+_API_KEYS_CACHE: dict[
+    str, tuple[tuple[int, int], frozenset[str], list[dict[str, Any]]]
+] = {}
+
+
+def _file_cache_key(path: Path) -> tuple[int, int]:
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (0, 0)
+
+
+def _default_template_config_path() -> Path:
+    return Path(__file__).resolve().parents[4] / "defaults" / "config.yaml"
+
+
+def ensure_config_file_initialized(
+    config_path: str | os.PathLike[str] | None = None,
+) -> bool:
+    """若目标 config.yaml 不存在，从 defaults/config.yaml 原子初始化。"""
+    raw_target = (
+        Path(config_path)
+        if config_path is not None
+        else Path(
+            os.getenv("AISTUDIO_CONFIG_FILE")
+            or (Path(__file__).resolve().parents[4] / "config.yaml")
+        )
+    )
+    existed_before = raw_target.exists()
+    resolved = _resolve_config_path(config_path)
+    if resolved.exists():
+        return not existed_before
+    template = _default_template_config_path()
+    if not template.is_file():
+        return False
+    with CONFIG_FILE_LOCK:
+        if resolved.exists():
+            return not existed_before
+        try:
+            from aistudio_api.infrastructure.utils.common import atomic_write_text
+
+            content = template.read_text(encoding="utf-8")
+            resolved.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(resolved, content, mode=0o600)
+            return True
+        except OSError:
+            return False
 
 
 def describe_yaml_error(exc: Exception) -> str:
     """描述 YAML 解析错误的位置与原因；不带原文片段，因为出错的那一行可能正好是 API Key。"""
     mark = getattr(exc, "problem_mark", None) or getattr(exc, "context_mark", None)
-    problem = str(getattr(exc, "problem", None) or getattr(exc, "context", None) or "格式错误")
+    problem = str(
+        getattr(exc, "problem", None) or getattr(exc, "context", None) or "格式错误"
+    )
     if mark is None:
         return problem if isinstance(exc, yaml.YAMLError) else type(exc).__name__
     return f"第 {mark.line + 1} 行第 {mark.column + 1} 列: {problem}"
@@ -777,9 +828,10 @@ def is_config_corrupted(
     """检查 config.yaml 是否处于启动损坏且无有效回退配置的状态（用于防止 Fail-Open 免密）。"""
     resolved = _resolve_config_path(config_path)
     path_key = str(resolved.resolve())
-    _load_yaml_config(resolved)
-    err = _CONFIG_LOAD_ERROR.get(path_key)
-    return (True, err) if err else (False, None)
+    with CONFIG_FILE_LOCK:
+        _load_yaml_config(resolved)
+        err = _CONFIG_LOAD_ERROR.get(path_key)
+        return (True, err) if err else (False, None)
 
 
 def load_yaml_dict_for_write(
@@ -809,80 +861,94 @@ def load_yaml_dict_for_write(
 
 def invalidate_config_cache() -> None:
     """Clear in-memory configuration and API keys cache."""
-    _CONFIG_CACHE.clear()
-    _API_KEYS_CACHE.clear()
-    _CONFIG_LOAD_ERROR.clear()
-    _compiled_profiles.cache_clear()
-    _compiled_model_overrides.cache_clear()
+    with CONFIG_FILE_LOCK:
+        _CONFIG_CACHE.clear()
+        _API_KEYS_CACHE.clear()
+        _CONFIG_LOAD_ERROR.clear()
+        _compiled_profiles.cache_clear()
+        _compiled_model_overrides.cache_clear()
 
 
 def _load_yaml_config(config_path: Path) -> dict[str, object]:
     path_key = str(config_path.resolve())
-    if not config_path.exists():
+    with CONFIG_FILE_LOCK:
+        if not config_path.exists():
+            # 若正在加载当前生效的默认 config.yaml（且其文件名即 config.yaml），自动从 defaults/config.yaml 初始化
+            try:
+                default_target = _resolve_config_path().resolve()
+                if (
+                    config_path.name == "config.yaml"
+                    and config_path.resolve() == default_target
+                    and config_path.parent.exists()
+                ):
+                    ensure_config_file_initialized(config_path)
+            except Exception:
+                pass
+            if not config_path.exists():
+                _CONFIG_LOAD_ERROR.pop(path_key, None)
+                return _default_config()
+
+        cache_key = _file_cache_key(config_path)
+        cached = _CONFIG_CACHE.get(path_key)
+        if cached is not None and cached[0] == cache_key:
+            return cached[1]
+
+        try:
+            raw_text = config_path.read_text(encoding="utf-8")
+            loaded = yaml.safe_load(raw_text)
+        except Exception as exc:
+            import logging
+
+            logging.getLogger("aistudio.model_defaults").error(
+                "读取或解析 config.yaml 失败 (%s): %s，已回退使用上一份有效配置",
+                config_path,
+                describe_yaml_error(exc),
+            )
+            fallback = _LAST_GOOD_CONFIG.get(path_key)
+            if fallback is not None:
+                _CONFIG_LOAD_ERROR.pop(path_key, None)
+                return dict(fallback)
+            _CONFIG_LOAD_ERROR[path_key] = (
+                f"YAML 语法解析失败: {describe_yaml_error(exc)}"
+            )
+            return _default_config()
+
+        if loaded is None:
+            loaded = {}
+        elif not isinstance(loaded, dict):
+            import logging
+
+            logging.getLogger("aistudio.model_defaults").error(
+                "config.yaml 顶层结构非法 (%s: %s)，已回退使用上一份有效配置",
+                config_path,
+                type(loaded).__name__,
+            )
+            fallback = _LAST_GOOD_CONFIG.get(path_key)
+            if fallback is not None:
+                _CONFIG_LOAD_ERROR.pop(path_key, None)
+                return dict(fallback)
+            _CONFIG_LOAD_ERROR[path_key] = f"顶层结构非法: {type(loaded).__name__}"
+            return _default_config()
+
+        merged: dict[str, object] = _default_config()
+        merged.update(loaded)
+        raw_merged_defaults = merged.get("model_defaults")
+        raw_loaded_defaults = loaded.get("model_defaults")
+        if isinstance(raw_merged_defaults, dict) and isinstance(
+            raw_loaded_defaults, dict
+        ):
+            def_config = _default_config()
+            def_md = def_config.get("model_defaults")
+            merged_model_defaults = dict(def_md if isinstance(def_md, dict) else {})
+            merged_model_defaults.update(raw_loaded_defaults)
+            merged["model_defaults"] = merged_model_defaults
+        _CONFIG_CACHE[path_key] = (cache_key, merged)
+        _LAST_GOOD_CONFIG[path_key] = merged
         _CONFIG_LOAD_ERROR.pop(path_key, None)
-        return _default_config()
-
-    try:
-        mtime = config_path.stat().st_mtime
-    except OSError:
-        mtime = 0.0
-
-    cached = _CONFIG_CACHE.get(path_key)
-    if cached is not None and cached[0] == mtime:
-        return cached[1]
-
-    try:
-        raw_text = config_path.read_text(encoding="utf-8")
-        loaded = yaml.safe_load(raw_text)
-    except Exception as exc:
-        import logging
-
-        logging.getLogger("aistudio.model_defaults").error(
-            "读取或解析 config.yaml 失败 (%s): %s，已回退使用上一份有效配置",
-            config_path,
-            describe_yaml_error(exc),
-        )
-        fallback = _LAST_GOOD_CONFIG.get(path_key)
-        if fallback is not None:
-            _CONFIG_LOAD_ERROR.pop(path_key, None)
-            return dict(fallback)
-        _CONFIG_LOAD_ERROR[path_key] = f"YAML 语法解析失败: {describe_yaml_error(exc)}"
-        return _default_config()
-
-    if loaded is None:
-        loaded = {}
-    elif not isinstance(loaded, dict):
-        import logging
-
-        logging.getLogger("aistudio.model_defaults").error(
-            "config.yaml 顶层结构非法 (%s: %s)，已回退使用上一份有效配置",
-            config_path,
-            type(loaded).__name__,
-        )
-        fallback = _LAST_GOOD_CONFIG.get(path_key)
-        if fallback is not None:
-            _CONFIG_LOAD_ERROR.pop(path_key, None)
-            return dict(fallback)
-        _CONFIG_LOAD_ERROR[path_key] = f"顶层结构非法: {type(loaded).__name__}"
-        return _default_config()
-
-    merged: dict[str, object] = _default_config()
-    merged.update(loaded)
-    raw_merged_defaults = merged.get("model_defaults")
-    raw_loaded_defaults = loaded.get("model_defaults")
-    if isinstance(raw_merged_defaults, dict) and isinstance(raw_loaded_defaults, dict):
-        def_config = _default_config()
-        def_md = def_config.get("model_defaults")
-        merged_model_defaults = dict(def_md if isinstance(def_md, dict) else {})
-        merged_model_defaults.update(raw_loaded_defaults)
-        merged["model_defaults"] = merged_model_defaults
-    _CONFIG_CACHE[path_key] = (mtime, merged)
-    _LAST_GOOD_CONFIG[path_key] = merged
-    _CONFIG_LOAD_ERROR.pop(path_key, None)
-    # 文件 mtime 变更重载时同步清理已编译模型规则缓存，保证手工修改 config.yaml 立即热生效无需重启
-    _compiled_profiles.cache_clear()
-    _compiled_model_overrides.cache_clear()
-    return merged
+        # 文件 (mtime_ns, size) 变更重载时同步清理已编译模型规则缓存，保证手工修改 config.yaml 立即热生效无需重启
+        _compiled_profiles.cache_clear()
+        _compiled_model_overrides.cache_clear()
+        return merged
 
 
 @lru_cache(maxsize=8)
@@ -973,57 +1039,56 @@ def get_configured_api_key_items(
     config_path: str | os.PathLike[str] | None = None,
 ) -> list[dict[str, Any]]:
     """获取 config.yaml 中配置的结构化 API Key 列表（含备注名、创建时间及可选模型权限/限额规则）。"""
-    from aistudio_api.application.api_key_policy import normalize_api_key_record
+    from aistudio_api.application.api_key_policy import (
+        is_api_key_expired,
+        normalize_api_key_record,
+    )
 
     resolved_path = _resolve_config_path(config_path)
     path_key = str(resolved_path.resolve())
-    try:
-        mtime = resolved_path.stat().st_mtime if resolved_path.exists() else 0.0
-    except OSError:
-        mtime = 0.0
+    with CONFIG_FILE_LOCK:
+        cache_key = _file_cache_key(resolved_path) if resolved_path.exists() else (0, 0)
+        cached = _API_KEYS_CACHE.get(path_key)
+        if cached is not None and cached[0] == cache_key:
+            return list(cached[2])
 
-    cached = _API_KEYS_CACHE.get(path_key)
-    if cached is not None and cached[0] == mtime:
-        return list(cached[2])
-
-    config = _load_yaml_config(resolved_path)
-    raw_keys = config.get("api_keys")
-    items: list[dict[str, Any]] = []
-    if isinstance(raw_keys, list):
-        for idx, k in enumerate(raw_keys):
-            try:
-                norm = normalize_api_key_record(k)
-            except Exception as exc:
-                import logging
-
-                logging.getLogger("aistudio.model_defaults").warning(
-                    "跳过解析异常的 api_keys[%d]: %s", idx, exc
-                )
-                continue
-            if norm is not None:
-                items.append(norm)
-    elif isinstance(raw_keys, str):
-        for line in raw_keys.splitlines():
-            for part in line.split(","):
+        config = _load_yaml_config(resolved_path)
+        cache_key = _file_cache_key(resolved_path) if resolved_path.exists() else (0, 0)
+        raw_keys = config.get("api_keys")
+        items: list[dict[str, Any]] = []
+        if isinstance(raw_keys, list):
+            for idx, k in enumerate(raw_keys):
                 try:
-                    norm = normalize_api_key_record(part)
-                except Exception:
+                    norm = normalize_api_key_record(k)
+                except Exception as exc:
+                    import logging
+
+                    logging.getLogger("aistudio.model_defaults").warning(
+                        "跳过解析异常的 api_keys[%d]: %s", idx, exc
+                    )
                     continue
                 if norm is not None:
                     items.append(norm)
+        elif isinstance(raw_keys, str):
+            for line in raw_keys.splitlines():
+                for part in line.split(","):
+                    try:
+                        norm = normalize_api_key_record(part)
+                    except Exception:
+                        continue
+                    if norm is not None:
+                        items.append(norm)
 
-    from aistudio_api.application.api_key_policy import is_api_key_expired
-
-    keys_set = frozenset(
-        str(item["key"])
-        for item in items
-        if item.get("key")
-        and item.get("enabled", True) is not False
-        and not is_api_key_expired(item)
-    )
-    if not _CONFIG_LOAD_ERROR.get(path_key):
-        _API_KEYS_CACHE[path_key] = (mtime, keys_set, items)
-    return items
+        keys_set = frozenset(
+            str(item["key"])
+            for item in items
+            if item.get("key")
+            and item.get("enabled", True) is not False
+            and not is_api_key_expired(item)
+        )
+        if not _CONFIG_LOAD_ERROR.get(path_key):
+            _API_KEYS_CACHE[path_key] = (cache_key, keys_set, items)
+        return items
 
 
 def get_configured_api_keys(
@@ -1094,6 +1159,7 @@ def update_configured_logging_settings(
         atomic_write_text(
             resolved_path,
             yaml.dump(parsed, allow_unicode=True, sort_keys=False),
+            mode=0o600,
         )
         invalidate_config_cache()
         return logging_dict
@@ -1446,10 +1512,7 @@ def validate_config_sections(parsed: dict[str, object]) -> None:
             ):
                 if nk in net and not _is_nonneg_num(net[nk]):
                     raise ValueError(f"rotator.network.{nk} 必须是非负数字")
-        if (
-            "experimental_routing" in rot
-            and rot["experimental_routing"] is not None
-        ):
+        if "experimental_routing" in rot and rot["experimental_routing"] is not None:
             er = rot["experimental_routing"]
             if not isinstance(er, dict):
                 raise ValueError("rotator.experimental_routing 必须是字典结构")
@@ -1460,9 +1523,7 @@ def validate_config_sections(parsed: dict[str, object]) -> None:
                 "independent_model_quotas",
             ):
                 if bk in er and not isinstance(er[bk], bool):
-                    raise ValueError(
-                        f"rotator.experimental_routing.{bk} 必须是布尔值"
-                    )
+                    raise ValueError(f"rotator.experimental_routing.{bk} 必须是布尔值")
             raw_am = er.get("account_models")
             if raw_am is not None:
                 if not isinstance(raw_am, dict):
@@ -1564,13 +1625,23 @@ def validate_config_sections(parsed: dict[str, object]) -> None:
                 raise ValueError("enhancements.cache_replay.enabled 必须是布尔值")
             if "ttl_seconds" in cr:
                 ttl = cr["ttl_seconds"]
-                if not isinstance(ttl, int) or isinstance(ttl, bool) or ttl < 30 or ttl > 3600:
+                if (
+                    not isinstance(ttl, int)
+                    or isinstance(ttl, bool)
+                    or ttl < 30
+                    or ttl > 3600
+                ):
                     raise ValueError(
                         "enhancements.cache_replay.ttl_seconds 必须是 30~3600 的整数"
                     )
             if "max_entries" in cr:
                 me = cr["max_entries"]
-                if not isinstance(me, int) or isinstance(me, bool) or me < 1 or me > 100:
+                if (
+                    not isinstance(me, int)
+                    or isinstance(me, bool)
+                    or me < 1
+                    or me > 100
+                ):
                     raise ValueError(
                         "enhancements.cache_replay.max_entries 必须是 1~100 的整数"
                     )
@@ -1579,14 +1650,18 @@ def validate_config_sections(parsed: dict[str, object]) -> None:
             if not isinstance(hnt, dict):
                 raise ValueError("enhancements.hide_native_thinking 必须是字典结构")
             if "enabled" in hnt and not isinstance(hnt["enabled"], bool):
-                raise ValueError("enhancements.hide_native_thinking.enabled 必须是布尔值")
+                raise ValueError(
+                    "enhancements.hide_native_thinking.enabled 必须是布尔值"
+                )
         mc = enh.get("model_catalog")
         if mc is not None:
             if not isinstance(mc, dict):
                 raise ValueError("enhancements.model_catalog 必须是字典结构")
             for list_key in ("disabled_categories", "disabled_models"):
-                if list_key in mc and mc[list_key] is not None and not isinstance(
-                    mc[list_key], list
+                if (
+                    list_key in mc
+                    and mc[list_key] is not None
+                    and not isinstance(mc[list_key], list)
                 ):
                     raise ValueError(
                         f"enhancements.model_catalog.{list_key} 必须是列表"
@@ -1597,8 +1672,10 @@ def validate_config_sections(parsed: dict[str, object]) -> None:
                 "image_defaults",
                 "enabled_image_variants",
             ):
-                if dict_key in mc and mc[dict_key] is not None and not isinstance(
-                    mc[dict_key], dict
+                if (
+                    dict_key in mc
+                    and mc[dict_key] is not None
+                    and not isinstance(mc[dict_key], dict)
                 ):
                     raise ValueError(
                         f"enhancements.model_catalog.{dict_key} 必须是字典结构"
@@ -1615,11 +1692,15 @@ def validate_config_sections(parsed: dict[str, object]) -> None:
                 raise ValueError("model_defaults.profiles 必须是列表结构")
             for idx, item in enumerate(raw_profiles):
                 if not isinstance(item, dict):
-                    raise ValueError(f"model_defaults.profiles[{idx}] 必须是字典对象（不能留空）")
+                    raise ValueError(
+                        f"model_defaults.profiles[{idx}] 必须是字典对象（不能留空）"
+                    )
                 raw_match = item.get("match")
                 if raw_match is not None:
                     if not isinstance(raw_match, dict):
-                        raise ValueError(f"model_defaults.profiles[{idx}].match 必须是字典结构")
+                        raise ValueError(
+                            f"model_defaults.profiles[{idx}].match 必须是字典结构"
+                        )
                     for mk in ("contains", "prefixes", "exact"):
                         mv = raw_match.get(mk)
                         if mv is not None and (
@@ -1693,16 +1774,36 @@ def validate_config_sections(parsed: dict[str, object]) -> None:
         raw_ak = parsed["api_keys"]
         if not isinstance(raw_ak, (list, str)):
             raise ValueError("api_keys 必须是列表或字符串")
+        seen_api_keys: set[str] = set()
         if isinstance(raw_ak, list):
             for idx, entry in enumerate(raw_ak):
                 if isinstance(entry, str):
+                    clean_k = entry.strip()
+                    if clean_k:
+                        if clean_k in seen_api_keys:
+                            raise ValueError(
+                                f"api_keys[{idx}] 存在重复的 API Key，请去重后再保存"
+                            )
+                        seen_api_keys.add(clean_k)
                     continue
                 if not isinstance(entry, dict):
                     raise ValueError(f"api_keys[{idx}] 必须是字符串或字典对象")
+                raw_k = entry.get("key")
+                if isinstance(raw_k, str) and raw_k.strip():
+                    clean_k = raw_k.strip()
+                    if clean_k in seen_api_keys:
+                        raise ValueError(
+                            f"api_keys[{idx}] 存在重复的 API Key，请去重后再保存"
+                        )
+                    seen_api_keys.add(clean_k)
                 for lf in ("rpm_limit", "daily_limit", "total_limit"):
                     if lf in entry and entry[lf] is not None:
-                        validate_strict_non_negative_int(entry[lf], f"api_keys[{idx}].{lf}")
-                _validate_allowed_models(entry.get("allowed_models"), f"api_keys[{idx}]")
+                        validate_strict_non_negative_int(
+                            entry[lf], f"api_keys[{idx}].{lf}"
+                        )
+                _validate_allowed_models(
+                    entry.get("allowed_models"), f"api_keys[{idx}]"
+                )
                 if "model_limits" in entry and entry["model_limits"] is not None:
                     ml = entry["model_limits"]
                     if not isinstance(ml, dict):
@@ -1717,8 +1818,21 @@ def validate_config_sections(parsed: dict[str, object]) -> None:
                                 validate_strict_non_negative_int(
                                     mv[lf], f"api_keys[{idx}].model_limits.{mk}.{lf}"
                                 )
-                if "expires_at" in entry and entry["expires_at"] is not None and str(entry["expires_at"]).strip():
+                if (
+                    "expires_at" in entry
+                    and entry["expires_at"] is not None
+                    and str(entry["expires_at"]).strip()
+                ):
                     parse_expires_at(entry["expires_at"], strict=True)
+        elif isinstance(raw_ak, str):
+            for line in raw_ak.splitlines():
+                for part in line.split(","):
+                    clean_k = part.strip()
+                    if not clean_k:
+                        continue
+                    if clean_k in seen_api_keys:
+                        raise ValueError("api_keys 存在重复的 API Key，请去重后再保存")
+                    seen_api_keys.add(clean_k)
 
     if "api_key_templates" in parsed and parsed["api_key_templates"] is not None:
         raw_tpls = parsed["api_key_templates"]
@@ -1727,10 +1841,19 @@ def validate_config_sections(parsed: dict[str, object]) -> None:
         for idx, tpl in enumerate(raw_tpls):
             if not isinstance(tpl, dict):
                 raise ValueError(f"api_key_templates[{idx}] 必须是字典对象")
-            _validate_allowed_models(tpl.get("allowed_models"), f"api_key_templates[{idx}]")
-            for lf in ("rpm_limit", "daily_limit", "total_limit", "default_expire_value"):
+            _validate_allowed_models(
+                tpl.get("allowed_models"), f"api_key_templates[{idx}]"
+            )
+            for lf in (
+                "rpm_limit",
+                "daily_limit",
+                "total_limit",
+                "default_expire_value",
+            ):
                 if lf in tpl and tpl[lf] is not None:
-                    validate_strict_non_negative_int(tpl[lf], f"api_key_templates[{idx}].{lf}")
+                    validate_strict_non_negative_int(
+                        tpl[lf], f"api_key_templates[{idx}].{lf}"
+                    )
 
     # 校验 server 监听地址与端口
     if "server" in parsed and parsed["server"] is not None:
@@ -1912,9 +2035,7 @@ def get_configured_experimental_routing(
             raw_er.get("prefer_free_for_unassigned", True)
         ),
         "same_tier_failover": bool(raw_er.get("same_tier_failover", True)),
-        "independent_model_quotas": bool(
-            raw_er.get("independent_model_quotas", True)
-        ),
+        "independent_model_quotas": bool(raw_er.get("independent_model_quotas", True)),
         "account_models": normalized_am,
     }
 
@@ -1951,35 +2072,38 @@ def set_cookie_keepalive(
     payload: dict[str, object],
     config_path: str | os.PathLike[str] | None = None,
 ) -> dict[str, object]:
-    """把控制台改的保活参数落盘（独立 json，不动 config.yaml 的注释）。"""
-    current = get_configured_cookie_keepalive(config_path)
-    merged = dict(current)
-    if isinstance(payload.get("enabled"), bool):
-        merged["enabled"] = payload["enabled"]
-    if isinstance(payload.get("refresh_on_expired"), bool):
-        merged["refresh_on_expired"] = payload["refresh_on_expired"]
-    if isinstance(payload.get("allow_direct_rotate"), bool):
-        merged["allow_direct_rotate"] = payload["allow_direct_rotate"]
-    interval = payload.get("interval_minutes")
-    if isinstance(interval, (int, float)) and not isinstance(interval, bool):
-        merged["interval_minutes"] = max(1.0, min(240.0, float(interval)))
-    b_interval = payload.get("browser_interval_minutes")
-    if isinstance(b_interval, (int, float)) and not isinstance(b_interval, bool):
-        merged["browser_interval_minutes"] = max(3.0, min(720.0, float(b_interval)))
-    b_mode = payload.get("browser_mode")
-    if isinstance(b_mode, str) and b_mode.strip() in ("hidden", "headless", "off"):
-        merged["browser_mode"] = b_mode.strip()
-    e_interval = payload.get("extension_interval_minutes")
-    if isinstance(e_interval, (int, float)) and not isinstance(e_interval, bool):
-        merged["extension_interval_minutes"] = max(1.0, min(240.0, float(e_interval)))
-    path = _keepalive_override_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(
-        json.dumps(merged, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
-    tmp.replace(path)
-    return merged
+    """把控制台改的保活参数落盘（独立 json，持 CONFIG_FILE_LOCK 原子替换）。"""
+    from aistudio_api.infrastructure.utils.common import atomic_write_text
+
+    with CONFIG_FILE_LOCK:
+        current = get_configured_cookie_keepalive(config_path)
+        merged = dict(current)
+        if isinstance(payload.get("enabled"), bool):
+            merged["enabled"] = payload["enabled"]
+        if isinstance(payload.get("refresh_on_expired"), bool):
+            merged["refresh_on_expired"] = payload["refresh_on_expired"]
+        if isinstance(payload.get("allow_direct_rotate"), bool):
+            merged["allow_direct_rotate"] = payload["allow_direct_rotate"]
+        interval = payload.get("interval_minutes")
+        if isinstance(interval, (int, float)) and not isinstance(interval, bool):
+            merged["interval_minutes"] = max(1.0, min(240.0, float(interval)))
+        b_interval = payload.get("browser_interval_minutes")
+        if isinstance(b_interval, (int, float)) and not isinstance(b_interval, bool):
+            merged["browser_interval_minutes"] = max(3.0, min(720.0, float(b_interval)))
+        b_mode = payload.get("browser_mode")
+        if isinstance(b_mode, str) and b_mode.strip() in ("hidden", "headless", "off"):
+            merged["browser_mode"] = b_mode.strip()
+        e_interval = payload.get("extension_interval_minutes")
+        if isinstance(e_interval, (int, float)) and not isinstance(e_interval, bool):
+            merged["extension_interval_minutes"] = max(
+                1.0, min(240.0, float(e_interval))
+            )
+        path = _keepalive_override_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(
+            path, json.dumps(merged, ensure_ascii=False, indent=2) + "\n", mode=0o600
+        )
+        return merged
 
 
 def get_configured_cookie_keepalive(
@@ -2032,7 +2156,11 @@ def get_configured_cookie_keepalive(
         # PyYAML (YAML 1.1) 会把未加引号的 browser_mode: off 解析为布尔值 False
         if val is False:
             return "off"
-        if isinstance(val, str) and val.strip().lower() in ("hidden", "headless", "off"):
+        if isinstance(val, str) and val.strip().lower() in (
+            "hidden",
+            "headless",
+            "off",
+        ):
             return val.strip().lower()
         return default
 
@@ -2070,7 +2198,10 @@ def get_configured_cookie_keepalive(
         merged["allow_direct_rotate"] = override["allow_direct_rotate"]
     if "interval_minutes" in override:
         merged["interval_minutes"] = _safe_clamped_float(
-            override.get("interval_minutes"), float(merged["interval_minutes"]), 1.0, 240.0
+            override.get("interval_minutes"),
+            float(merged["interval_minutes"]),
+            1.0,
+            240.0,
         )
     if "browser_interval_minutes" in override:
         merged["browser_interval_minutes"] = _safe_clamped_float(
@@ -2091,6 +2222,7 @@ def get_configured_cookie_keepalive(
             240.0,
         )
     return merged
+
 
 def get_configured_enhancements(
     config_path: str | os.PathLike[str] | None = None,
@@ -2430,7 +2562,9 @@ def update_configured_model_catalog(
         from aistudio_api.infrastructure.utils.common import atomic_write_text
 
         atomic_write_text(
-            target, yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False)
+            target,
+            yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False),
+            mode=0o600,
         )
         invalidate_config_cache()
         return normalized
@@ -2498,7 +2632,9 @@ def update_configured_network_access(
         from aistudio_api.infrastructure.utils.common import atomic_write_text
 
         atomic_write_text(
-            target, yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False)
+            target,
+            yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False),
+            mode=0o600,
         )
         invalidate_config_cache()
         return normalized
@@ -2560,7 +2696,9 @@ def update_configured_server_settings(
         from aistudio_api.infrastructure.utils.common import atomic_write_text
 
         atomic_write_text(
-            target, yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False)
+            target,
+            yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False),
+            mode=0o600,
         )
         invalidate_config_cache()
         return normalized

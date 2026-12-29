@@ -25,6 +25,9 @@ double mz_clock_task(void);
 
 #include "js/RealmOptions.h"
 
+// mz_clock_init 在进程初始化阶段单次注册全局时间精度回调，避免多线程并发写全局回调指针
+void mz_clock_init(void);
+
 // mz_clock_realm 配置 options，使建出的 Realm 中 Date 经时间精度回调平移到本线程 VM 时钟
 void mz_clock_realm(JS::RealmOptions& options);
 #endif

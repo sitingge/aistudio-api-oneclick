@@ -59,7 +59,9 @@ def _mock_stream_client(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     return client
 
 
-def test_model_hints_and_image_defaults_include_nano_banana_and_media_families() -> None:
+def test_model_hints_and_image_defaults_include_nano_banana_and_media_families() -> (
+    None
+):
     for name in (
         "gemini-3.1-flash-image",
         "gemini-nano-banana-2.1",
@@ -85,7 +87,10 @@ def test_model_hints_and_image_defaults_include_nano_banana_and_media_families()
     )
 
     req = openai_request_to_gemini(
-        {"model": "gemini-nano-banana-2.1", "messages": [{"role": "user", "content": "draw cat"}]},
+        {
+            "model": "gemini-nano-banana-2.1",
+            "messages": [{"role": "user", "content": "draw cat"}],
+        },
         "gemini-nano-banana-2.1",
     )
     assert req.generationConfig is not None
@@ -100,9 +105,21 @@ def test_gemini_response_and_sse_preserve_image_audio_and_video_parts() -> None:
                     role="model",
                     parts=[
                         GeminiPartResponse(text="Here is your output:"),
-                        GeminiPartResponse(inlineData=GeminiInlineDataResponse(mimeType="image/png", data="SU1H")),
-                        GeminiPartResponse(inlineData=GeminiInlineDataResponse(mimeType="audio/wav", data="V0FW")),
-                        GeminiPartResponse(inlineData=GeminiInlineDataResponse(mimeType="video/mp4", data="TVA0")),
+                        GeminiPartResponse(
+                            inlineData=GeminiInlineDataResponse(
+                                mimeType="image/png", data="SU1H"
+                            )
+                        ),
+                        GeminiPartResponse(
+                            inlineData=GeminiInlineDataResponse(
+                                mimeType="audio/wav", data="V0FW"
+                            )
+                        ),
+                        GeminiPartResponse(
+                            inlineData=GeminiInlineDataResponse(
+                                mimeType="video/mp4", data="TVA0"
+                            )
+                        ),
                     ],
                 ),
                 finishReason="STOP",
@@ -168,7 +185,11 @@ async def test_openai_chat_completions_returns_image_and_audio_without_fallback(
     )
 
     async def fake_stream_generate_content(*args, **kwargs):
-        yield ("images", [{"mime_type": "image/png", "data": fake_png_b64}])
+        raw_png = base64.b64decode(fake_png_b64)
+        yield (
+            "images",
+            [GeneratedImage(mime="image/png", data=raw_png, size=len(raw_png))],
+        )
         yield ("finish_reason", "STOP")
 
     mock_client.stream_generate_content = MagicMock(
@@ -376,7 +397,12 @@ async def test_gemini_streaming_recovery_preserves_inline_image(
     expected_b64 = base64.b64encode(raw_img).decode("ascii")
     assert expected_b64 in joined
     assert gemini.EMPTY_RESPONSE_FALLBACK_TEXT not in joined
-    assert json.loads(chunks[0].removeprefix("data: ").strip())["candidates"][0]["content"]["parts"][0]["inlineData"]["mimeType"] == "image/png"
+    assert (
+        json.loads(chunks[0].removeprefix("data: ").strip())["candidates"][0][
+            "content"
+        ]["parts"][0]["inlineData"]["mimeType"]
+        == "image/png"
+    )
 
 
 @pytest.mark.asyncio
@@ -391,9 +417,7 @@ async def test_client_model_endpoints_exclude_base_names_and_keep_three_variants
         assert v1.status_code == 200
         v1_ids = [item["id"] for item in v1.json()["data"]]
         assert v1_ids
-        assert all(
-            mid.endswith(("-流式", "-假流式", "-抗截断")) for mid in v1_ids
-        )
+        assert all(mid.endswith(("-流式", "-假流式", "-抗截断")) for mid in v1_ids)
 
         v1beta = await client.get("/v1beta/models")
         assert v1beta.status_code == 200

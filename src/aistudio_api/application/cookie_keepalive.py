@@ -17,6 +17,8 @@ Google 下发的 ``Set-Cookie`` 就会把有效期往后推。
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import itertools
 import threading
 import time
 from typing import Any
@@ -31,6 +33,7 @@ _BROWSER_COOLDOWN = 600.0  # 同账号/会话 10 分钟内最多触发一次扩�
 _state: dict[str, Any] = {
     "running": False,
     "running_since": None,
+    "run_id": None,
     "last_run": None,
     "last_run_text": None,
     "last_duration_ms": None,
@@ -41,6 +44,7 @@ _state: dict[str, Any] = {
     "errors": [],
     "accounts": {},
 }
+_run_id_seq = itertools.count(1)
 _lock = threading.Lock()
 _keepalive_wake: tuple[asyncio.AbstractEventLoop, asyncio.Event] | None = None
 _silent_browser_wake: tuple[asyncio.AbstractEventLoop, asyncio.Event] | None = None
@@ -83,10 +87,8 @@ def _signal_event_entry(
     if running is loop:
         ev.set()
     else:
-        try:
+        with contextlib.suppress(RuntimeError):
             loop.call_soon_threadsafe(ev.set)
-        except RuntimeError:
-            pass
 
 
 def notify_config_changed() -> None:
@@ -132,7 +134,11 @@ def record_account(
             entry["error_at"] = time.time()
             entry["error_at_text"] = _now_text()
             _state["errors"].append(
-                {"account_id": account_id, "time": _now_text(), "error": error or "未知错误"}
+                {
+                    "account_id": account_id,
+                    "time": _now_text(),
+                    "error": error or "未知错误",
+                }
             )
             del _state["errors"][:-_MAX_ERRORS]
 
@@ -172,9 +178,7 @@ def snapshot(accounts: list[Any] | None = None) -> dict[str, Any]:
                 "email": getattr(acc, "email", None),
                 "auth_user": getattr(acc, "auth_user", "0"),
                 "enabled": getattr(acc, "enabled", True),
-                "needs_verification": bool(
-                    getattr(acc, "needs_verification", False)
-                ),
+                "needs_verification": bool(getattr(acc, "needs_verification", False)),
                 "rotated_at": last_rot,
                 "age_minutes": round((now - last_rot) / 60, 1) if last_rot else None,
                 "extension_bound": bool(bind.get("extension_bound", False)),
@@ -218,7 +222,7 @@ async def refresh_account(
     if not before:
         record_account(account_id, ok=False, error="Cookie 为空")
         return {"ok": False, "error": "Cookie 为空"}
-    expected_cookie_id = account.cookie_id or None
+    expected_cookie_id = account.cookie_id or ""
 
     session = runtime_state.client.session if runtime_state.client else None
     result = await account_service.rotate_account_cookies(account_id, session)
@@ -229,7 +233,12 @@ async def refresh_account(
             "续期过程中检测到账号凭据已重新导入（cookie_id 变化），放弃旧 Cookie 回写: account=%s",
             account_id,
         )
-        return {"ok": True, "stale": True, "changed": False, "note": "检测到新导入凭证，已跳过旧续期回写"}
+        return {
+            "ok": True,
+            "stale": True,
+            "changed": False,
+            "note": "检测到新导入凭证，已跳过旧续期回写",
+        }
     status = int(result.get("status") or 0)
     changed = bool(result.get("updated"))
     ok = bool(result.get("ok"))
@@ -248,7 +257,12 @@ async def refresh_account(
             "预热探活期间检测到账号凭据已重新导入，放弃旧 Cookie 合并回写: account=%s",
             account_id,
         )
-        return {"ok": True, "stale": True, "changed": False, "note": "检测到新导入凭证，已跳过旧续期回写"}
+        return {
+            "ok": True,
+            "stale": True,
+            "changed": False,
+            "note": "检测到新导入凭证，已跳过旧续期回写",
+        }
     warm_updated = list(warm.get("updated") or [])
     if warm_updated:
         account_service.update_account_cookies(
@@ -274,7 +288,9 @@ async def refresh_account(
             # 某些无 LSID 的导入格式 RotateCookies 会跳过，但 aistudio 会话本身依然存活
             ok = True
             status = int(warm.get("status") or 200)
-            note = f"轮换跳过/返回 {result.get('skipped') or status}，但页面会话探活正常"
+            note = (
+                f"轮换跳过/返回 {result.get('skipped') or status}，但页面会话探活正常"
+            )
         elif probe_failed_network:
             # 断网或代理不通时探活本身失败，绝不能误判成续期成功！
             ok = False
@@ -292,7 +308,7 @@ async def refresh_account(
             if extension_bridge.is_connected():
                 rec = await recover_session_on_401(
                     account_id=account_id,
-                    cookie_id=expected_cookie_id,
+                    cookie_id=expected_cookie_id or None,
                     local_reason=f"keepalive_{reason}",
                     tab_reason=f"keepalive_{reason}_tab",
                     allow_tab_fallback=bool(force or reason != "startup"),
@@ -302,9 +318,7 @@ async def refresh_account(
                     ok = True
                     changed = bool(rec.changed_count or rec.updated_count)
                     status = 200
-                    note = (
-                        f"归属浏览器扩展续票成功（{rec.stage}，更新 {rec.updated_count or rec.changed_count} 个号池账号）"
-                    )
+                    note = f"归属浏览器扩展续票成功（{rec.stage}，更新 {rec.updated_count or rec.changed_count} 个号池账号）"
                 elif rec.needs_login:
                     note = "真实浏览器里也是未登录，请在您自己的浏览器打开 Google PG 登录一次"
                 else:
@@ -317,14 +331,18 @@ async def refresh_account(
         st = runtime_state.rotator.get_account_stats(account_id)
         if st is not None and st.session_expired:
             runtime_state.rotator.clear_cooldown(account_id, preserve_drip=True)
-    if ok and account_service.is_cookie_generation_current(account_id, expected_cookie_id):
-        # 刷新账号的 last_rotated_at，避免 Age 显示一直变老（仅在代际未变更时回写）
-        account_service.update_account_cookies(
-            account_id=account_id,
-            new_cookies=load_cookies_from_auth_file(auth_path) or before,
-            rotated_at=time.time(),
-            expected_cookie_id=expected_cookie_id,
-        )
+    if ok and account_service.is_cookie_generation_current(
+        account_id, expected_cookie_id
+    ):
+        # 刷新账号的 last_rotated_at，避免 Age 显示一直变老（仅在代际未变更且读盘成功时回写，严禁回退旧 before）
+        latest_disk_cookies = load_cookies_from_auth_file(auth_path)
+        if latest_disk_cookies:
+            account_service.update_account_cookies(
+                account_id=account_id,
+                new_cookies=latest_disk_cookies,
+                rotated_at=time.time(),
+                expected_cookie_id=expected_cookie_id,
+            )
     # 如果账号停在被标记失效状态，续期成功时同时记入日志与解除冷却
     record_account(
         account_id,
@@ -371,8 +389,10 @@ async def refresh_all(
             if started_at is None or time.time() - started_at < 600:
                 return {"ok": False, "error": "上一轮续期还在进行中，请稍等"}
             logger.warning("上一轮 Cookie 续期疑似卡住，强制接管")
+        run_id = next(_run_id_seq)
         _state["running"] = True
         _state["running_since"] = time.time()
+        _state["run_id"] = run_id
         _state["ok"] = 0
         _state["skipped"] = 0
         _state["failed"] = 0
@@ -394,7 +414,8 @@ async def refresh_all(
         ext_online = extension_bridge.is_connected()
         # 如果本次仅针对外部手动导入（未绑定扩展）的单号/子集续期，跳过等待无关浏览器扩展，避免白等 18 秒超时
         has_bound_or_batch = (not only_ids) or any(
-            bool((bindings.get(t.id) or {}).get("extension_bound", False)) for t in targets
+            bool((bindings.get(t.id) or {}).get("extension_bound", False))
+            for t in targets
         )
         if targets and ext_online and has_bound_or_batch:
             ext_res = await extension_bridge.request_refresh(
@@ -427,15 +448,15 @@ async def refresh_all(
         allow_direct_rotate = bool(
             get_configured_cookie_keepalive().get("allow_direct_rotate", False)
         )
-        skip_direct_rotation = (not allow_direct_rotate) and (
-            not force or ext_online
-        )
+        skip_direct_rotation = (not allow_direct_rotate) and (not force or ext_online)
         if reason in ("keepalive", "startup") and not allow_direct_rotate:
             skip_direct_rotation = True
         for acc in targets:
             if acc.id in ext_covered_ids:
                 continue
-            is_ext_bound = bool((bindings.get(acc.id) or {}).get("extension_bound", False))
+            is_ext_bound = bool(
+                (bindings.get(acc.id) or {}).get("extension_bound", False)
+            )
             if skip_direct_rotation:
                 if not is_ext_bound:
                     note_text = "外部手动导入账号（未绑定本机扩展，无法使用扩展保活；可正常调用，过期后请手动重新导入）"
@@ -461,42 +482,49 @@ async def refresh_all(
                 results[acc.id] = {"ok": False, "error": str(exc)}
                 record_account(acc.id, ok=False, error=str(exc))
             await asyncio.sleep(0.3)
+        ok_count = sum(
+            1 for r in results.values() if r.get("ok") and not r.get("skipped")
+        )
+        skipped_count = sum(1 for r in results.values() if r.get("skipped"))
+        failed_count = sum(
+            1 for r in results.values() if not r.get("ok") and not r.get("skipped")
+        )
+        changed_count = sum(1 for r in results.values() if r.get("changed"))
+        duration_ms = round((time.perf_counter() - started) * 1000, 1)
+        run_text = _now_text()
         with _lock:
-            _state["skipped"] = sum(1 for r in results.values() if r.get("skipped"))
-            _state["ok"] = sum(
-                1 for r in results.values() if r.get("ok") and not r.get("skipped")
-            )
-            _state["failed"] = sum(
-                1 for r in results.values() if not r.get("ok") and not r.get("skipped")
-            )
-            _state["changed"] = sum(1 for r in results.values() if r.get("changed"))
-            _state["last_run"] = time.time()
-            _state["last_run_text"] = _now_text()
-            _state["last_duration_ms"] = round(
-                (time.perf_counter() - started) * 1000, 1
-            )
+            if _state.get("run_id") == run_id:
+                _state["skipped"] = skipped_count
+                _state["ok"] = ok_count
+                _state["failed"] = failed_count
+                _state["changed"] = changed_count
+                _state["last_run"] = time.time()
+                _state["last_run_text"] = run_text
+                _state["last_duration_ms"] = duration_ms
         logger.info(
             "Cookie 批量续期完成(%s): 成功=%d, 跳过=%d, 失败=%d, 有变化的=%d, 耗时=%.0fms",
             reason,
-            _state["ok"],
-            _state["skipped"],
-            _state["failed"],
-            _state["changed"],
-            _state["last_duration_ms"],
+            ok_count,
+            skipped_count,
+            failed_count,
+            changed_count,
+            duration_ms,
         )
-        overall_ok = not (_state["failed"] > 0 and _state["ok"] == 0)
+        overall_ok = not (failed_count > 0 and ok_count == 0)
         return {
             "ok": overall_ok,
-            "ok_count": _state["ok"],
-            "skipped_count": _state["skipped"],
-            "failed_count": _state["failed"],
+            "ok_count": ok_count,
+            "skipped_count": skipped_count,
+            "failed_count": failed_count,
             "results": results,
             "summary": snapshot()["last_run_text"],
         }
     finally:
         with _lock:
-            _state["running"] = False
-            _state["running_since"] = None
+            if _state.get("run_id") == run_id:
+                _state["running"] = False
+                _state["running_since"] = None
+                _state["run_id"] = None
 
 
 def allow_browser_attempt(account_id: str) -> bool:
@@ -539,7 +567,9 @@ async def silent_browser_keepalive_loop() -> None:
         cfg = get_configured_cookie_keepalive()
         raw_mode = cfg.get("browser_mode")
         mode = "off" if raw_mode is False else str(raw_mode or "off").strip().lower()
-        interval = _safe_interval_minutes(cfg.get("browser_interval_minutes"), 60.0, 3.0)
+        interval = _safe_interval_minutes(
+            cfg.get("browser_interval_minutes"), 60.0, 3.0
+        )
         if not cfg.get("enabled", True) or mode == "off":
             skip_next_refresh = False
             with contextlib.suppress(TimeoutError):

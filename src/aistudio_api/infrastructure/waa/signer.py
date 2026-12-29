@@ -33,6 +33,7 @@ from aistudio_api.infrastructure.utils.logger import get_logger
 from aistudio_api.infrastructure.waa.daemon import (
     LocalSignerProcess,
     get_signer_process,
+    redact_proxy_for_log,
 )
 
 logger = get_logger("waa.signer")
@@ -196,6 +197,7 @@ class LocalIpcProofSigner:
                 payload.pop("proxy", None)
             try:
                 t0 = time.perf_counter()
+                target_proc = getattr(self._process, "_proc", None)
                 data = await self._process.request(
                     "proof.mint",
                     payload,
@@ -230,38 +232,60 @@ class LocalIpcProofSigner:
                         if changed:
                             logger.warning(
                                 "WAA 签名网络异常，检测到代理切换 (%s -> %s)，自动切换代理并重试: %s",
-                                current_proxy or "直连/TUN",
-                                new_proxy or "直连/TUN",
+                                redact_proxy_for_log(current_proxy),
+                                redact_proxy_for_log(new_proxy),
                                 err_msg,
                             )
                             payload["forceRecreate"] = True
                             continue
                         # 代理端口未变更，但首次冷启动/代理冷节点握手可能卡死（不消耗模型额度）；
-                        # 若当前有其他在途请求，绝不重启整进程以免打断他人回复，仅重建当前账号 Worker 重试；
-                        # 完全空闲时才重启 waa-signer 清理半死连接。
-                        has_active_rpcs = bool(
-                            getattr(self._process, "has_active_rpcs", False)
-                        )
-                        if has_active_rpcs:
-                            logger.warning(
-                                "WAA 签名初始化网络超时/断连（代理 %s 未变更），当前存在其他在途请求，跳过重启整进程，仅重建当前账号 Worker 重试一次: %s",
-                                current_proxy or "直连/TUN",
-                                err_msg,
+                        # 统一通过 restart_if_idle 在 _start_lock 内原子核验空闲（含 _pending）并节流重启，
+                        # 避免 TOCTOU 误杀并发签名/流式请求或触发重启风暴。
+                        if isinstance(self._process, LocalSignerProcess):
+                            restarted = await self._process.restart_if_idle(
+                                target_proc, min_interval=5.0
                             )
+                            if restarted:
+                                logger.warning(
+                                    "WAA 签名初始化网络超时/断连（代理 %s 未变更，未消耗模型额度），已安全重启空闲签名进程并重试一次: %s",
+                                    redact_proxy_for_log(current_proxy),
+                                    err_msg,
+                                )
+                            else:
+                                logger.warning(
+                                    "WAA 签名初始化网络超时/断连（代理 %s 未变更），当前存在在途请求或处于重启冷却期，跳过重启整进程，仅重建当前账号 Worker 重试一次: %s",
+                                    redact_proxy_for_log(current_proxy),
+                                    err_msg,
+                                )
                         else:
-                            logger.warning(
-                                "WAA 签名初始化网络超时/断连（代理 %s 未变更，未消耗模型额度），重启签名进程并重试一次: %s",
-                                current_proxy or "直连/TUN",
-                                err_msg,
+                            has_active_raw = getattr(
+                                self._process, "has_active_rpcs", False
                             )
-                            stop_fn = getattr(self._process, "stop", None)
-                            if callable(stop_fn):
-                                try:
-                                    stop_res = stop_fn()
-                                    if inspect.isawaitable(stop_res):
-                                        await stop_res
-                                except Exception:
-                                    pass
+                            has_active_rpcs = (
+                                has_active_raw
+                                if isinstance(has_active_raw, bool)
+                                else False
+                            )
+                            if has_active_rpcs:
+                                logger.warning(
+                                    "WAA 签名初始化网络超时/断连（代理 %s 未变更），当前存在其他在途请求，跳过重启整进程，仅重建当前账号 Worker 重试一次: %s",
+                                    redact_proxy_for_log(current_proxy),
+                                    err_msg,
+                                )
+                            else:
+                                logger.warning(
+                                    "WAA 签名初始化网络超时/断连（代理 %s 未变更，未消耗模型额度），重启签名进程并重试一次: %s",
+                                    redact_proxy_for_log(current_proxy),
+                                    err_msg,
+                                )
+                                stop_fn = getattr(self._process, "stop", None)
+                                if callable(stop_fn):
+                                    try:
+                                        stop_res = stop_fn()
+                                        if inspect.isawaitable(stop_res):
+                                            await stop_res
+                                    except Exception:
+                                        pass
                         await asyncio.sleep(0.3)
                         payload["forceRecreate"] = True
                         continue

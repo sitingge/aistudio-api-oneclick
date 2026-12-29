@@ -132,8 +132,6 @@ func handleSendRPC(
 	pool *WorkerPool,
 	req SendRequest,
 	writeLine func(ipcResponse) error,
-	registerCancel func(uint64, context.CancelFunc),
-	unregisterCancel func(uint64),
 ) {
 	fail := func(msg string) {
 		var err error
@@ -153,6 +151,10 @@ func handleSendRPC(
 	}
 	if strings.TrimSpace(req.URL) == "" {
 		fail("url is required")
+		return
+	}
+	if !aistudio.IsAllowedGoogleRPCURL(req.URL) {
+		fail("url must be an allowed HTTPS Google API endpoint")
 		return
 	}
 
@@ -178,12 +180,10 @@ func handleSendRPC(
 	} else {
 		reqCtx, cancel = context.WithTimeout(ctx, timeout)
 	}
-	registerCancel(reqID, cancel)
 	defer func() {
 		if idleTimer != nil {
 			idleTimer.Stop()
 		}
-		unregisterCancel(reqID)
 		cancel()
 	}()
 
@@ -236,7 +236,7 @@ func handleSendRPC(
 
 	sendReq := aistudio.ProtectedRequest{
 		URL:        req.URL,
-		Headers:    mergeSendHeaders(reqCtx, worker, prepared.Headers, req.Headers, req.G1Tier),
+		Headers:    mergeSendHeaders(reqCtx, worker, req.URL, prepared.Headers, req.Headers, req.G1Tier),
 		Body:       prepared.Body,
 		Prompt:     bindingPrompt,
 		PagePrompt: prepared.PagePrompt,

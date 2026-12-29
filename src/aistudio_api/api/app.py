@@ -37,7 +37,7 @@ from aistudio_api.infrastructure.utils.logger import (
     setup_logging,
 )
 
-from .dependencies import require_api_key, require_web_auth
+from .dependencies import require_api_key, require_local_extension, require_web_auth
 from .routes_accounts import router as accounts_router
 from .routes_gemini import router as gemini_router
 from .routes_models import public_router as models_public_router
@@ -65,9 +65,11 @@ async def lifespan(_app: FastAPI):
     )
 
     proxy = get_proxy_status()
+    from aistudio_api.infrastructure.utils.common import redact_proxy_url
+
     logger.info(
         "上游网络出口: %s（来源：%s）",
-        proxy["url"] or "直连/TUN",
+        redact_proxy_url(str(proxy["url"])) if proxy["url"] else "直连/TUN",
         proxy["source_label"],
     )
 
@@ -110,7 +112,6 @@ async def lifespan(_app: FastAPI):
 
         from aistudio_api.infrastructure.account.cookie_parser import (
             load_cookies_from_auth_file,
-            probe_account_benefit_tier,
             probe_account_email,
         )
 
@@ -423,6 +424,10 @@ async def lifespan(_app: FastAPI):
     ):
         if bg_task and not bg_task.done():
             bg_task.cancel()
+    from aistudio_api.application.api_key_policy import api_key_usage_store
+
+    with contextlib.suppress(Exception):
+        api_key_usage_store.flush()
     if client:
         try:
             await client.close()
@@ -548,38 +553,57 @@ def _log_request_line(request: Request, path: str, response, elapsed_ms: float) 
 
 
 _OFFICIAL_CHROME_EXT_ORIGIN = "chrome-extension://pofkahaefknkpngnlamncaghpekkdola"
+_EXTENSION_SYNC_PATHS: frozenset[str] = frozenset(
+    {
+        "/pool/extension/sync",
+        "/pool/extension/import-all",
+        "/pool/extension/wait",
+        "/pool/extension/report",
+        "/pool/extension/config",
+    }
+)
+_EXTENSION_CORS_ALLOW_HEADERS = (
+    "Content-Type, Authorization, X-Aistudio-Ext-Token, x-goog-api-key, x-api-key"
+)
+
+
+def get_allowed_extension_origins() -> set[str]:
+    """返回已授权的精确浏览器扩展 Origin 集合（官方 Chrome/Edge + 环境变量白名单 + 已配对登记的 Firefox UUID）。"""
+    from aistudio_api.application.admin_access import get_allowed_moz_origins
+
+    allowed: set[str] = {_OFFICIAL_CHROME_EXT_ORIGIN}
+    extra_raw = (os.getenv("AISTUDIO_ALLOWED_EXTENSION_ORIGINS") or "").strip()
+    if extra_raw:
+        for item in extra_raw.split(","):
+            clean = item.strip().rstrip("/").lower()
+            if clean:
+                allowed.add(clean)
+    for moz_origin in get_allowed_moz_origins():
+        clean = str(moz_origin or "").strip().rstrip("/").lower()
+        if clean:
+            allowed.add(clean)
+    return allowed
 
 
 def _is_allowed_extension_origin(origin: str, path: str) -> bool:
-    """仅放行本项目官方 Chrome/Edge 扩展（按固定扩展 ID）及 Firefox 扩展（仅限 /pool/extension/*）。"""
-    if not origin:
+    """严格收窄扩展跨域放行范围：仅限 5 个精确扩展同步端点，且仅放行已登记的精确扩展 Origin（禁止通配 moz-extension://）。"""
+    if not origin or path not in _EXTENSION_SYNC_PATHS:
         return False
-    extra_raw = (os.getenv("AISTUDIO_ALLOWED_EXTENSION_ORIGINS") or "").strip()
-    allowed_exact = {_OFFICIAL_CHROME_EXT_ORIGIN}
-    if extra_raw:
-        for item in extra_raw.split(","):
-            clean = item.strip().rstrip("/")
-            if clean:
-                allowed_exact.add(clean)
-    norm_origin = origin.strip().rstrip("/")
-    if norm_origin in allowed_exact:
-        return path.startswith("/pool/")
-    # Firefox 每个安装实例生成随机 UUID，仅放行扩展专用同步路径 /pool/extension/*
-    if norm_origin.startswith("moz-extension://"):
-        return path.startswith("/pool/extension/")
-    return False
+    norm_origin = origin.strip().rstrip("/").lower()
+    return norm_origin in get_allowed_extension_origins()
 
 
 def _is_same_origin_request(request: Request, origin: str) -> bool:
-    """校验浏览器的 Origin 头是否与当前服务 Host 同源（用于管理接口 CSRF 防护）。"""
+    """严格比对 Origin 与当前服务 (scheme, hostname, port) 三元组（补齐默认端口 80/443，空 Host 一律拒绝）。"""
     from urllib.parse import urlparse
 
     try:
         parsed = urlparse(origin)
+        origin_scheme = (parsed.scheme or "").lower()
         origin_host = (parsed.hostname or "").lower()
-        origin_port = parsed.port
-        if not origin_host:
+        if origin_scheme not in ("http", "https") or not origin_host:
             return False
+        origin_port = parsed.port or (443 if origin_scheme == "https" else 80)
     except Exception:
         return False
 
@@ -592,49 +616,98 @@ def _is_same_origin_request(request: Request, origin: str) -> bool:
     peer_ip = normalize_client_ip(str(raw_peer)) if raw_peer else None
     trust_fwd = _is_trusted_proxy_ip(peer_ip)
     req_host_header = (
-        (request.headers.get("x-forwarded-host") if trust_fwd else None)
-        or request.headers.get("host")
-        or ""
-    ).split(",")[0].strip().lower()
+        (
+            (request.headers.get("x-forwarded-host") if trust_fwd else None)
+            or request.headers.get("host")
+            or ""
+        )
+        .split(",")[0]
+        .strip()
+        .lower()
+    )
     if not req_host_header:
-        return True
+        return False
+    req_scheme = (
+        (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+        if trust_fwd
+        else ""
+    ) or (request.url.scheme or "http").lower()
+    if req_scheme not in ("http", "https"):
+        return False
     try:
-        req_parsed = urlparse(f"http://{req_host_header}")
+        req_parsed = urlparse(f"{req_scheme}://{req_host_header}")
         req_host = (req_parsed.hostname or "").lower()
-        req_port = req_parsed.port
+        if not req_host:
+            return False
+        req_port = req_parsed.port or (443 if req_scheme == "https" else 80)
     except Exception:
         return False
-    if origin_host != req_host:
-        return False
-    # 若两者均显式带端口则必须一致；反代 HTTPS(443)/HTTP(80) 缺省端口视为同源
-    if origin_port and req_port and origin_port != req_port:
-        return False
-    return True
+    return (origin_scheme, origin_host, origin_port) == (
+        req_scheme,
+        req_host,
+        req_port,
+    )
 
 
 @app.middleware("http")
 async def _extension_cors(request: Request, call_next):
     """控制浏览器跨域策略与管理接口 CSRF 防护：
-    1. /pool/* 仅放行本项目官方扩展（固定 Chrome/Edge 扩展 ID，以及仅限 /pool/extension/* 的 Firefox 扩展）；
-    2. /v1/*、/v1beta/* 与 /health 放行标准跨域请求，便于局域网、公网或域名部署的 Web 客户端直接调用；
-    3. 非公开管理接口的非安全方法（POST/PUT/DELETE/PATCH）校验 Origin 与 Sec-Fetch-Site，阻断恶意网页 CSRF。
+    1. 仅对 5 个精确扩展同步路径放行已登记扩展 Origin（及 Firefox 首次配对携带 X-Aistudio-Ext-Token 的预检/握手）；
+    2. /v1/*、/v1beta/* 与 /health 放行标准跨域请求；
+    3. 非公开管理接口的写方法严格校验 Origin 同源三元组与 Sec-Fetch-Site（仅允许 same-origin/none）。
     """
+    from aistudio_api.application.admin_access import (
+        is_valid_moz_extension_origin,
+        verify_extension_pairing_token,
+    )
+    from aistudio_api.infrastructure.utils.activity_log import is_direct_local_request
+
     origin = (request.headers.get("origin") or "").strip()
     path = request.url.path
     is_allowed_ext = _is_allowed_extension_origin(origin, path)
     is_public_api = path == "/health" or path.startswith(("/v1/", "/v1beta/"))
+
+    is_moz_pairing_preflight = False
+    is_moz_pairing_request = False
+    if (
+        not is_allowed_ext
+        and origin
+        and path in _EXTENSION_SYNC_PATHS
+        and is_valid_moz_extension_origin(origin)
+    ):
+        if request.method == "OPTIONS":
+            req_hdrs = {
+                h.strip().lower()
+                for h in (
+                    request.headers.get("access-control-request-headers") or ""
+                ).split(",")
+                if h.strip()
+            }
+            if "x-aistudio-ext-token" in req_hdrs:
+                is_moz_pairing_preflight = True
+        elif is_direct_local_request(request) and verify_extension_pairing_token(
+            request.headers.get("x-aistudio-ext-token")
+        ):
+            is_moz_pairing_request = True
 
     default_public_headers = (
         "Content-Type, Authorization, x-goog-api-key, x-api-key, "
         "x-goog-api-client, x-stainless-os, x-stainless-lang, x-stainless-package-version, "
         "x-stainless-runtime, x-stainless-runtime-version, x-stainless-arch, x-stainless-retry-count"
     )
-    if request.method == "OPTIONS" and origin and (is_allowed_ext or is_public_api):
-        allow_origin = origin if is_allowed_ext else "*"
-        req_headers = (request.headers.get("access-control-request-headers") or "").strip()
+    if (
+        request.method == "OPTIONS"
+        and origin
+        and (is_allowed_ext or is_moz_pairing_preflight or is_public_api)
+    ):
+        is_ext_preflight = is_allowed_ext or is_moz_pairing_preflight
+        allow_origin = origin if is_ext_preflight else "*"
+        req_headers = (
+            request.headers.get("access-control-request-headers") or ""
+        ).strip()
         allow_headers = (
-            "Content-Type, Authorization, x-goog-api-key, x-api-key"
-            if is_allowed_ext and not is_public_api
+            _EXTENSION_CORS_ALLOW_HEADERS
+            if is_ext_preflight and not is_public_api
             else (req_headers or default_public_headers)
         )
         return Response(
@@ -648,12 +721,14 @@ async def _extension_cors(request: Request, call_next):
             },
         )
 
-    # CSRF 防护：拦截第三方网站对管理后台发起的跨站写操作
+    # CSRF 防护：拦截第三方网站与同站跨端口页面对管理后台发起的写操作
     is_mutating = request.method in ("POST", "PUT", "DELETE", "PATCH")
     if is_mutating and not is_public_api and path != "/auth/request-access":
         sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
-        if not is_allowed_ext:
-            from aistudio_api.infrastructure.utils.access_audit import record_access_event
+        if not (is_allowed_ext or is_moz_pairing_request):
+            from aistudio_api.infrastructure.utils.access_audit import (
+                record_access_event,
+            )
             from aistudio_api.infrastructure.utils.activity_log import resolve_access_ip
 
             if origin and not _is_same_origin_request(request, origin):
@@ -677,7 +752,7 @@ async def _extension_cors(request: Request, call_next):
                         }
                     },
                 )
-            if sec_fetch_site == "cross-site":
+            if sec_fetch_site and sec_fetch_site not in ("same-origin", "none"):
                 record_access_event(
                     decision="blocked",
                     scope="csrf",
@@ -686,14 +761,14 @@ async def _extension_cors(request: Request, call_next):
                     path=path,
                     status=403,
                     code="csrf_cross_site_blocked",
-                    reason="已拦截跨站管理请求 (Sec-Fetch-Site=cross-site)",
+                    reason=f"已拦截跨站管理请求 (Sec-Fetch-Site={sec_fetch_site})",
                     user_agent=request.headers.get("user-agent") or "",
                 )
                 return JSONResponse(
                     status_code=403,
                     content={
                         "detail": {
-                            "message": "已拦截跨站管理请求（CSRF 防护：Sec-Fetch-Site=cross-site）",
+                            "message": f"已拦截跨站管理请求（CSRF 防护：Sec-Fetch-Site={sec_fetch_site}）",
                             "code": "csrf_cross_site_blocked",
                         }
                     },
@@ -705,9 +780,12 @@ async def _extension_cors(request: Request, call_next):
     response.headers.setdefault("Referrer-Policy", "no-referrer")
     if not is_public_api:
         response.headers.setdefault("X-Frame-Options", "DENY")
-    if is_allowed_ext:
+    ext_cors_allowed = is_allowed_ext or (
+        is_moz_pairing_request and _is_allowed_extension_origin(origin, path)
+    )
+    if ext_cors_allowed:
         response.headers["Access-Control-Allow-Origin"] = origin
-        response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+        response.headers["Access-Control-Allow-Headers"] = _EXTENSION_CORS_ALLOW_HEADERS
         response.headers["Vary"] = "Origin"
     elif is_public_api and origin:
         response.headers.setdefault("Access-Control-Allow-Origin", "*")
@@ -780,22 +858,28 @@ async def http_exception_handler(_request: Request, exc: HTTPException) -> JSONR
             resolved_email = looked_up.email
             resolved_auth_user = resolved_auth_user or looked_up.auth_user
     noisy = _is_auth_noise(_request, code)
-    err_client_ip = str(getattr(_request.state, "activity_client_ip", None) or "") or None
-    record = {"id": f"err_{secrets.token_hex(6)}"} if noisy else record_error(
-        path=_request.url.path,
-        method=_request.method,
-        status=code,
-        message=msg,
-        code=status_str,
-        model=_request_model_from_path(_request.url.path)
-        or (attempt_acc.get("model") if generation_path else None),
-        account_id=resolved_id,
-        auth_user=resolved_auth_user,
-        account_email=resolved_email,
-        client_ip=err_client_ip,
-        detail=exc.detail,
-        exc=exc,
-        source="http",
+    err_client_ip = (
+        str(getattr(_request.state, "activity_client_ip", None) or "") or None
+    )
+    record = (
+        {"id": f"err_{secrets.token_hex(6)}"}
+        if noisy
+        else record_error(
+            path=_request.url.path,
+            method=_request.method,
+            status=code,
+            message=msg,
+            code=status_str,
+            model=_request_model_from_path(_request.url.path)
+            or (attempt_acc.get("model") if generation_path else None),
+            account_id=resolved_id,
+            auth_user=resolved_auth_user,
+            account_email=resolved_email,
+            client_ip=err_client_ip,
+            detail=exc.detail,
+            exc=exc,
+            source="http",
+        )
     )
     if code >= 500:
         logger.error(
@@ -863,13 +947,20 @@ async def http_exception_handler(_request: Request, exc: HTTPException) -> JSONR
 async def validation_exception_handler(
     _request: Request, exc: RequestValidationError
 ) -> JSONResponse:
-    # 仅输出校验失败的字段路径与原因，绝不把原始异常对象（可能含服务端文件路径或内部类型）直接暴露给客户端。
+    if _request.scope.get("_aistudio_body_too_large"):
+        return _make_body_too_large_response(
+            _request.url.path, int(_request.scope["_aistudio_body_too_large"])
+        )
+    # 仅提取不含 input/ctx 的字段路径与原因，绝不把原始请求体（可能含 Cookie/密码/Key）或 exc 写入 errors.jsonl 或返回给客户端。
     parts: list[str] = []
+    safe_errors: list[dict[str, object]] = []
     for err in exc.errors():
         loc_items = [str(x) for x in (err.get("loc") or ()) if str(x) != "body"]
         loc_str = ".".join(loc_items) if loc_items else "request"
         err_msg = str(err.get("msg") or "invalid value")
+        err_type = str(err.get("type") or "value_error")
         parts.append(f"{loc_str}: {err_msg}")
+        safe_errors.append({"loc": loc_items, "msg": err_msg, "type": err_type})
     code, msg, status_str = (
         400,
         "; ".join(parts) if parts else "Invalid request parameters",
@@ -881,9 +972,10 @@ async def validation_exception_handler(
         status=code,
         message=msg,
         code=status_str,
-        client_ip=str(getattr(_request.state, "activity_client_ip", None) or "") or None,
-        detail=exc.errors(),
-        exc=exc,
+        client_ip=str(getattr(_request.state, "activity_client_ip", None) or "")
+        or None,
+        detail=safe_errors,
+        exc=None,
         source="validation",
     )
     logger.warning(
@@ -967,6 +1059,8 @@ async def logging_and_dump_middleware(request, call_next):
         try:
             body_bytes = await request.body()
             body_text = body_bytes.decode("utf-8", errors="replace")
+        except _RequestBodyTooLargeError:
+            raise
         except Exception:
             body_text = "(failed to read request body)"
 
@@ -1014,7 +1108,7 @@ async def logging_and_dump_middleware(request, call_next):
         is_event_stream or response.headers.get("x-accel-buffering", "").lower() == "no"
     )
 
-    if dump_enabled:
+    if dump_enabled and response.status_code not in (401, 403):
         active_acc = (
             runtime_state.account_service.get_active_account()
             if runtime_state.account_service
@@ -1279,7 +1373,9 @@ async def auth_request_access(request: Request):
         path="/auth/request-access",
         status=403,
         code="approval_requested",
-        reason=f"未授权 IP 提交后台访问申请（备注: {note}）" if note else "未授权 IP 提交后台访问申请（待审批）",
+        reason=f"未授权 IP 提交后台访问申请（备注: {note}）"
+        if note
+        else "未授权 IP 提交后台访问申请（待审批）",
         user_agent=request.headers.get("user-agent") or "",
     )
     return {
@@ -1390,6 +1486,48 @@ class _RawDisconnectTrackerMiddleware:
         await self.app(scope, receive, send)
 
 
+class _RequestBodyTooLargeError(Exception):
+    """ASGI 层检测到请求体超过全局体积上限时抛出的内部异常。"""
+
+    def __init__(self, limit_bytes: int) -> None:
+        self.limit_bytes = limit_bytes
+        super().__init__(f"Request body exceeds limit of {limit_bytes} bytes")
+
+
+def _make_body_too_large_response(path: str, limit_bytes: int) -> JSONResponse:
+    limit_mb = round(limit_bytes / (1024 * 1024), 2)
+    msg = f"请求体超过最大允许上限 ({limit_mb} MiB)"
+    if _is_openai_path(path):
+        return JSONResponse(
+            status_code=413,
+            content={
+                "error": {
+                    "message": msg,
+                    "type": "invalid_request_error",
+                    "param": None,
+                    "code": 413,
+                }
+            },
+        )
+    return JSONResponse(
+        status_code=413,
+        content={
+            "error": {
+                "code": 413,
+                "message": msg,
+                "status": "PAYLOAD_TOO_LARGE",
+            }
+        },
+    )
+
+
+@app.exception_handler(_RequestBodyTooLargeError)
+async def body_too_large_exception_handler(
+    request: Request, exc: _RequestBodyTooLargeError
+) -> JSONResponse:
+    return _make_body_too_large_response(request.url.path, exc.limit_bytes)
+
+
 _SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
     # 禁止其它网站把后台页面嵌进 iframe 诱导点击
@@ -1397,15 +1535,48 @@ _SECURITY_HEADERS = {
     "Content-Security-Policy": "frame-ancestors 'self'",
     "Referrer-Policy": "same-origin",
 }
+# 非 API 前端页面基础 CSP（兼容 Vite 静态构建的脚本、内联主题初始化与样式，禁止外站脚本与外泄连接）
+_FRONTEND_CSP = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob:; "
+    "font-src 'self' data:; "
+    "connect-src 'self'; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "form-action 'self'; "
+    "frame-ancestors 'self'"
+)
+_API_CSP_EXEMPT_PREFIXES = (
+    "/api/",
+    "/v1/",
+    "/v1beta/",
+    "/pool/",
+    "/admin/",
+    "/config",
+    "/api-keys",
+    "/models",
+    "/auth/",
+    "/stats",
+    "/rotation",
+    "/system/",
+    "/health",
+)
 # 带附件的正常请求可以很大；没通过鉴权的请求没有理由让服务器先收下几百 MB 再拒绝
 _PRE_AUTH_BODY_LIMIT = 1024 * 1024
+_DEFAULT_MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024
+
+
+def _get_max_request_body_bytes() -> int:
+    raw = (os.getenv("AISTUDIO_MAX_REQUEST_BODY_BYTES") or "").strip()
+    if raw.isdigit():
+        return max(1024, int(raw))
+    return _DEFAULT_MAX_REQUEST_BODY_BYTES
 
 
 class _SecurityGateMiddleware:
-    """纯 ASGI 中间件（不影响流式输出）：补安全响应头；大请求体先鉴权再接收。
-
-    FastAPI 默认先读完整个 body 才执行鉴权依赖，没有 Key 的人也能借此耗尽服务器内存。
-    """
+    """纯 ASGI 中间件（不影响流式输出）：补安全响应头与前端 CSP；强制全局请求体上限 (413)；大请求体先鉴权再接收。"""
 
     def __init__(self, asgi_app):
         self.app = asgi_app
@@ -1415,18 +1586,83 @@ class _SecurityGateMiddleware:
             await self.app(scope, receive, send)
             return
 
-        async def send_with_headers(message):
+        raw_path = str(scope.get("path") or "/")
+        norm_path = re.sub(r"/{2,}", "/", raw_path)
+        is_api_path = norm_path.startswith(_API_CSP_EXEMPT_PREFIXES)
+        response_started = False
+        body_too_large_limit: int | None = None
+        overridden_413 = False
+
+        async def _send_raw_with_headers(message):
+            nonlocal response_started
             if message["type"] == "http.response.start":
+                response_started = True
                 headers = MutableHeaders(scope=message)
+                content_type = (headers.get("content-type") or "").lower()
+                if "text/html" in content_type or not is_api_path:
+                    headers["Content-Security-Policy"] = _FRONTEND_CSP
                 for name, value in _SECURITY_HEADERS.items():
                     headers.setdefault(name, value)
             await send(message)
 
-        rejected = await self._reject_large_unauthorized(Request(scope))
-        if rejected is not None:
-            await rejected(scope, receive, send_with_headers)
+        async def send_with_headers(message):
+            nonlocal overridden_413
+            if overridden_413:
+                return
+            if (
+                message["type"] == "http.response.start"
+                and body_too_large_limit is not None
+                and message.get("status") != 413
+            ):
+                overridden_413 = True
+                resp_413 = _make_body_too_large_response(
+                    norm_path, body_too_large_limit
+                )
+                await resp_413(scope, receive, _send_raw_with_headers)
+                return
+            await _send_raw_with_headers(message)
+
+        request = Request(scope)
+        max_body_bytes = _get_max_request_body_bytes()
+
+        # 1) 提前拒绝声明超过全局请求体硬上限的请求 (413)
+        content_length = (request.headers.get("content-length") or "").strip()
+        if content_length.isdigit() and int(content_length) > max_body_bytes:
+            resp_413 = _make_body_too_large_response(norm_path, max_body_bytes)
+            await resp_413(scope, receive, _send_raw_with_headers)
             return
-        await self.app(scope, receive, send_with_headers)
+
+        # 2) 超过 1 MiB 或分块传输的写请求先鉴权再收包
+        rejected = await self._reject_large_unauthorized(request)
+        if rejected is not None:
+            await rejected(scope, receive, _send_raw_with_headers)
+            return
+
+        # 3) 包装 ASGI receive，防止 chunked 或虚报 Content-Length 绕过全局请求体上限
+        received_bytes = 0
+
+        async def bounded_receive():
+            nonlocal received_bytes, body_too_large_limit
+            message = await receive()
+            if message.get("type") == "http.request":
+                chunk = message.get("body") or b""
+                received_bytes += len(chunk)
+                if received_bytes > max_body_bytes:
+                    body_too_large_limit = max_body_bytes
+                    scope["_aistudio_body_too_large"] = max_body_bytes
+                    raise _RequestBodyTooLargeError(max_body_bytes)
+            return message
+
+        try:
+            await self.app(scope, bounded_receive, send_with_headers)
+        except BaseException:
+            if body_too_large_limit is not None and not response_started:
+                resp_413 = _make_body_too_large_response(
+                    norm_path, body_too_large_limit
+                )
+                await resp_413(scope, receive, _send_raw_with_headers)
+                return
+            raise
 
     @staticmethod
     async def _reject_large_unauthorized(request: Request) -> Response | None:
@@ -1434,13 +1670,20 @@ class _SecurityGateMiddleware:
             return None
         length = request.headers.get("content-length") or ""
         chunked = "chunked" in (request.headers.get("transfer-encoding") or "").lower()
-        if not chunked and not (length.isdigit() and int(length) > _PRE_AUTH_BODY_LIMIT):
+        if not chunked and not (
+            length.isdigit() and int(length) > _PRE_AUTH_BODY_LIMIT
+        ):
             return None
-        is_model_api = re.sub(r"/{2,}", "/", request.url.path).startswith(("/v1/", "/v1beta/"))
+        norm_path = re.sub(r"/{2,}", "/", request.url.path)
+        is_model_api = norm_path.startswith(("/v1/", "/v1beta/"))
+        is_ext_sync = norm_path in _EXTENSION_SYNC_PATHS
         try:
             if is_model_api:
                 await run_in_threadpool(require_api_key, request)
                 request.state._preauth_api_key_verified = True
+            elif is_ext_sync:
+                await run_in_threadpool(require_local_extension, request)
+                request.state._preauth_local_ext_verified = True
             else:
                 await run_in_threadpool(require_web_auth, request)
                 request.state._preauth_web_auth_verified = True
@@ -1468,25 +1711,30 @@ def _announce_admin_password(port: int) -> None:
     try:
         password = ensure_initial_password()
     except (OSError, ValueError) as exc:
-        logger.error("自动生成后台初始密码失败，请设置环境变量 AISTUDIO_WEB_PASSWORD 后重启: %s", exc)
+        logger.error(
+            "自动生成后台初始密码失败，请设置环境变量 AISTUDIO_WEB_PASSWORD 后重启: %s",
+            exc,
+        )
         return
     if password:
-        # 直接打印而不走日志系统：避免密码进入 gateway.log 和控制台的「运行日志」页面
+        from aistudio_api.config import resolve_data_dir
+
+        pw_file = (resolve_data_dir() / INITIAL_PASSWORD_FILENAME).resolve()
+        # 出于安全考虑，绝不在 stdout 或容器日志中明文打印初始密码，仅提示 0600 文件路径
         notice = (
             "\n"
             "==================================================================\n"
             "  首次启动：已自动生成后台登录密码（请登录后尽快修改）\n"
             f"    登录地址: http://<服务器地址>:{port}\n"
-            f"    初始密码: {password}\n"
-            f"  密码同时保存在 data/{INITIAL_PASSWORD_FILENAME}，修改密码后该文件会自动删除\n"
-            "  本机浏览器扩展采用本机直连免密通信，无需填写管理密码\n"
+            f"    初始密码文件: {pw_file}（权限 0600）\n"
+            "  出于安全考虑，初始密码不再明文输出到标准输出，请读取上述文件获取；修改密码后该文件会自动删除\n"
+            "  本机浏览器扩展需在控制台复制配对令牌填入扩展弹窗完成配对\n"
             "==================================================================\n"
         )
         try:
             print(notice, flush=True)
         except (OSError, UnicodeEncodeError):
-            # 终端编码不支持中文或输出已关闭时不能影响启动；密码仍可在上述文件里查看
-            logger.warning("已自动生成后台初始密码，见 data/%s", INITIAL_PASSWORD_FILENAME)
+            logger.warning("已自动生成后台初始密码，见 %s", pw_file)
         return
     if (Path(settings.data_dir) / INITIAL_PASSWORD_FILENAME).is_file():
         logger.warning(
@@ -1495,18 +1743,28 @@ def _announce_admin_password(port: int) -> None:
         )
     elif not is_web_auth_enabled():
         logger.warning(
-            "尚未设置后台登录密码：现在只能在本机用 http://127.0.0.1:%d 打开后台，远程访问会被拒绝", port
+            "尚未设置后台登录密码：现在只能在本机用 http://127.0.0.1:%d 打开后台，远程访问会被拒绝",
+            port,
         )
     elif 0 < len((settings.web_password or "").strip()) < MIN_PASSWORD_LENGTH:
-        logger.warning("AISTUDIO_WEB_PASSWORD 太短，容易被猜中，建议至少 %d 位", MIN_PASSWORD_LENGTH)
+        logger.warning(
+            "AISTUDIO_WEB_PASSWORD 太短，容易被猜中，建议至少 %d 位",
+            MIN_PASSWORD_LENGTH,
+        )
 
 
 def main():
-    from aistudio_api.config import normalize_listen_host, normalize_listen_port, settings
+    from aistudio_api.config import (
+        normalize_listen_host,
+        normalize_listen_port,
+        resolve_server_host,
+        resolve_server_port,
+        settings,
+    )
 
     parser = argparse.ArgumentParser(description="AI Studio API Server")
-    parser.add_argument("--port", type=int, default=settings.port)
-    parser.add_argument("--host", type=str, default=settings.host)
+    parser.add_argument("--port", type=int, default=resolve_server_port())
+    parser.add_argument("--host", type=str, default=resolve_server_host())
     args = parser.parse_args()
 
     listen_host = normalize_listen_host(args.host, strict=False)

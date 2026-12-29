@@ -541,6 +541,7 @@ async def test_rotate_google_cookies_and_sibling_sync(tmp_path):
             SessionContext(
                 auth_user="1",
                 auth_file=str(u1_auth_path),
+                cookie_id="cid_shared",
                 cookies=load_cookies_from_auth_file(u1_auth_path),
             )
         )

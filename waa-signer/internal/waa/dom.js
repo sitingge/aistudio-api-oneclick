@@ -1585,7 +1585,7 @@
       const text = String(value);
       (brand.attrs || (brand.attrs = new R.E.Map())).set('src', text);
       const address = resolveURL(text, brand.document);
-      if (brand.contentWindow && connected(this) && /^https?:/i.test(address) && R.host.loadFrame) navigateFrame(this, brand, address);
+      if (brand.contentWindow && connected(this) && /^https:/i.test(address) && R.host.loadFrame) navigateFrame(this, brand, address);
     },
     'Element.id': (brand, value) => { (brand.attrs || (brand.attrs = new R.E.Map())).set('id', String(value)); },
     'CharacterData.data': (brand, value) => setCharacterData(brand, String(value)),
@@ -1757,7 +1757,7 @@
       R.host.queueTask(0, () => finish(decoded.ok, decoded.width, decoded.height));
       return;
     }
-    if (/^https?:/i.test(absolute) && R.host.loadImage) R.host.loadImage(absolute, loaded => finish(Boolean(loaded), loaded ? 1 : 0, loaded ? 1 : 0));
+    if (/^https:/i.test(absolute) && R.host.loadImage) R.host.loadImage(absolute, loaded => finish(Boolean(loaded), loaded ? 1 : 0, loaded ? 1 : 0));
     else R.host.queueTask(0, () => finish(false, 0, 0));
   };
   const trusted = (brand, method, iface, args) => {

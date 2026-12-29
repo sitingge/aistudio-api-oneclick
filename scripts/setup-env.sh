@@ -47,15 +47,28 @@ prepend_path_if_dir() {
     done
 }
 
-tcp_port_open() {
+http_proxy_connect_ok() {
     local host="$1"
     local port="$2"
     if command -v python3 >/dev/null 2>&1; then
-        python3 -c "import socket,sys; s=socket.socket(); s.settimeout(0.25); rc=s.connect_ex(('${host}', ${port})); s.close(); sys.exit(0 if rc==0 else 1)" 2>/dev/null
-        return $?
-    fi
-    if command -v nc >/dev/null 2>&1; then
-        nc -z -w 1 "$host" "$port" >/dev/null 2>&1
+        python3 -c '
+import re, socket, sys
+host = sys.argv[1]
+port = int(sys.argv[2])
+s = socket.socket()
+s.settimeout(0.5)
+try:
+    s.connect((host, port))
+    s.sendall(b"CONNECT www.google.com:443 HTTP/1.1\r\nHost: www.google.com:443\r\n\r\n")
+    data = s.recv(256)
+    first_line = data.split(b"\r\n", 1)[0].decode("ascii", "ignore")
+    ok = bool(re.match(r"^HTTP/1\.[01]\s+(200|407)\b", first_line))
+    sys.exit(0 if ok else 1)
+except Exception:
+    sys.exit(1)
+finally:
+    s.close()
+' "$host" "$port" 2>/dev/null
         return $?
     fi
     return 1
@@ -98,7 +111,7 @@ detect_proxy() {
     fi
     local p
     for p in 7897 7890 10808 10809 2080; do
-        if tcp_port_open "127.0.0.1" "$p"; then
+        if http_proxy_connect_ok "127.0.0.1" "$p"; then
             printf 'http://127.0.0.1:%s' "$p"
             return
         fi
@@ -232,14 +245,61 @@ else
     fi
 
     if ! command -v uv >/dev/null 2>&1 || ! uv --version >/dev/null 2>&1; then
-        log "未检测到 uv，正在安装 uv..."
-        if ! curl -LsSf --connect-timeout 15 --max-time 120 https://astral.sh/uv/install.sh | sh; then
-            # 安装脚本会直接执行，不能从第三方镜像获取；备用方案为 GitHub 官方地址与 pip
-            warn "官方源安装 uv 失败，尝试从 GitHub 官方发布页安装..."
-            if ! curl -LsSf --connect-timeout 15 --max-time 120 https://github.com/astral-sh/uv/releases/latest/download/uv-installer.sh | sh; then
-                warn "GitHub 安装 uv 失败，尝试通过 pip 安装..."
-                python3 -m pip install --user uv \
-                    || python3 -m pip install --user -i https://pypi.tuna.tsinghua.edu.cn/simple uv \
+        log "未检测到 uv，正在通过固定版本官方归档与 SHA-256 校验安装 uv..."
+        UV_VERSION="${AISTUDIO_UV_VERSION:-0.10.4}"
+        install_uv_verified() {
+            local os_name arch_name target_triple archive_name url sha_url tmp_dir expected_sha actual_sha
+            os_name="$(uname -s)"
+            arch_name="$(uname -m)"
+            case "${os_name}:${arch_name}" in
+                Linux:x86_64|Linux:amd64) target_triple="x86_64-unknown-linux-gnu" ;;
+                Linux:aarch64|Linux:arm64) target_triple="aarch64-unknown-linux-gnu" ;;
+                Darwin:x86_64|Darwin:amd64) target_triple="x86_64-apple-darwin" ;;
+                Darwin:arm64|Darwin:aarch64) target_triple="aarch64-apple-darwin" ;;
+                *) return 1 ;;
+            esac
+            archive_name="uv-${target_triple}.tar.gz"
+            url="https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/${archive_name}"
+            sha_url="${url}.sha256"
+            tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/aistudio_uv.XXXXXX")"
+            trap 'rm -rf "$tmp_dir"' RETURN
+            curl -fsSL --connect-timeout 15 --max-time 120 -o "${tmp_dir}/${archive_name}" "$url" || return 1
+            curl -fsSL --connect-timeout 15 --max-time 30 -o "${tmp_dir}/${archive_name}.sha256" "$sha_url" || return 1
+            expected_sha="$(awk '{print tolower($1)}' "${tmp_dir}/${archive_name}.sha256" | head -n 1 | tr -d '\r\n[:space:]')"
+            if ! [[ "$expected_sha" =~ ^[0-9a-f]{64}$ ]]; then
+                warn "uv SHA-256 摘要格式无效，已中止归档安装"
+                return 1
+            fi
+            if command -v sha256sum >/dev/null 2>&1; then
+                actual_sha="$(sha256sum "${tmp_dir}/${archive_name}" | awk '{print tolower($1)}')"
+            elif command -v shasum >/dev/null 2>&1; then
+                actual_sha="$(shasum -a 256 "${tmp_dir}/${archive_name}" | awk '{print tolower($1)}')"
+            else
+                warn "系统缺少 sha256sum/shasum，无法校验 uv 归档"
+                return 1
+            fi
+            if [[ "$actual_sha" != "$expected_sha" ]]; then
+                warn "uv 归档 SHA-256 校验失败: 期望 ${expected_sha}，实际 ${actual_sha}"
+                return 1
+            fi
+            tar -xzf "${tmp_dir}/${archive_name}" -C "$tmp_dir" || return 1
+            mkdir -p "${HOME}/.local/bin"
+            local uv_extracted
+            uv_extracted="$(find "$tmp_dir" -type f -name uv | head -n 1 || true)"
+            [[ -n "$uv_extracted" ]] || return 1
+            install -m 755 "$uv_extracted" "${HOME}/.local/bin/uv"
+            local uvx_extracted
+            uvx_extracted="$(find "$tmp_dir" -type f -name uvx | head -n 1 || true)"
+            if [[ -n "$uvx_extracted" ]]; then
+                install -m 755 "$uvx_extracted" "${HOME}/.local/bin/uvx"
+            fi
+            return 0
+        }
+        if ! install_uv_verified; then
+            warn "官方归档校验安装 uv 失败，尝试通过 pip 安装受约束版本..."
+            if command -v python3 >/dev/null 2>&1; then
+                python3 -m pip install --user "uv>=0.10.0,<1.0" \
+                    || python3 -m pip install --user -i https://pypi.tuna.tsinghua.edu.cn/simple "uv>=0.10.0,<1.0" \
                     || true
             fi
         fi

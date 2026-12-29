@@ -11,8 +11,10 @@ import json
 import os
 import time
 from collections.abc import AsyncGenerator
+from contextlib import aclosing, suppress
 
 import httpx
+from anyio import CancelScope
 
 from aistudio_api.config import refresh_proxy_on_network_error, settings
 from aistudio_api.domain.errors import (
@@ -35,17 +37,18 @@ from aistudio_api.infrastructure.account.cookie_parser import (
     get_tier_header_value,
     load_cookies_from_auth_file,
 )
-from aistudio_api.infrastructure.gateway.headers import (
-    merge_header_case_insensitive,
-)
 from aistudio_api.infrastructure.gateway.h2_keepalive import (
     _build_keepalive_socket_options,
     _install_http2_ping_keepalive,
+)
+from aistudio_api.infrastructure.gateway.headers import (
+    merge_header_case_insensitive,
 )
 from aistudio_api.infrastructure.utils.logger import get_logger
 from aistudio_api.infrastructure.waa.daemon import (
     LocalSignerProcess,
     get_signer_process,
+    redact_proxy_for_log,
 )
 
 logger = get_logger("transport")
@@ -329,8 +332,8 @@ async def _classify_ipc_rpc_error(
         if changed:
             logger.info(
                 "IPC rpc.send 网络异常后检测到代理切换: %s -> %s",
-                failed_proxy or "直连/TUN",
-                new_proxy or "直连/TUN",
+                redact_proxy_for_log(failed_proxy),
+                redact_proxy_for_log(new_proxy),
             )
             await _sync_signer_proxy_after_switch(new_proxy)
     return TransportError(f"HTTP request failed: {err_msg}")
@@ -423,6 +426,7 @@ class HTTPStreamTransport:
         )
         self._client: httpx.AsyncClient | None = None
         self._client_is_internal: bool = False
+        self._client_http2: bool = False
         self._client_proxy: object = _UNSET_PROXY
         self._httpx_refs: dict[int, tuple[httpx.AsyncClient, int]] = {}
         self._retired_httpx: dict[int, httpx.AsyncClient] = {}
@@ -487,7 +491,9 @@ class HTTPStreamTransport:
             effective_is_trial = (
                 bool(is_trial) if is_trial is not None else active_is_trial
             )
-        g1_tier = get_tier_header_value(effective_tier, is_trial=effective_is_trial) or ""
+        g1_tier = (
+            get_tier_header_value(effective_tier, is_trial=effective_is_trial) or ""
+        )
         embedded_proof = _extract_proof_from_body(url, body)
         caller_headers: dict[str, str] = {}
         for k, v in headers.items():
@@ -535,10 +541,8 @@ class HTTPStreamTransport:
                 return
         retired = self._retired_httpx.pop(cid, None)
         if retired is not None and not retired.is_closed:
-            try:
+            with suppress(Exception):
                 await retired.aclose()
-            except Exception:
-                pass
 
     async def close(self) -> None:
         client, self._client = self._client, None
@@ -550,10 +554,8 @@ class HTTPStreamTransport:
             to_close.append(client)
         for cli in to_close:
             if not cli.is_closed:
-                try:
+                with suppress(Exception):
                     await cli.aclose()
-                except Exception:
-                    pass
 
     async def _drop_client(self, reason: str) -> None:
         """TLS / 协议层异常后作废整条连接池，下一次请求重新握手。
@@ -570,13 +572,13 @@ class HTTPStreamTransport:
             self._retired_httpx[cid] = client
             logger.debug("连接池尚有在途并发流，已标记延后退役: %s", reason)
             return
-        try:
+        with suppress(Exception):
             await client.aclose()
-        except Exception:  # 关闭失败没有补救价值，也不能覆盖原始错误
-            pass
         logger.debug("已丢弃连接池: %s", reason)
 
-    async def _get_client(self, *, force_http1: bool = False) -> tuple[httpx.AsyncClient, bool]:
+    async def _get_client(
+        self, *, force_http1: bool = False
+    ) -> tuple[httpx.AsyncClient, bool]:
         effective_proxy = (
             self._explicit_proxy_url
             if self._explicit_proxy_url is not None
@@ -591,16 +593,29 @@ class HTTPStreamTransport:
         ):
             logger.info(
                 "检测到代理变更: %s -> %s，自动重建 HTTP 连接池",
-                self._client_proxy or "直连/TUN",
-                effective_proxy or "直连/TUN",
+                redact_proxy_for_log(
+                    self._client_proxy if isinstance(self._client_proxy, str) else None
+                ),
+                redact_proxy_for_log(effective_proxy),
             )
             await self._drop_client("proxy_changed")
-        if force_http1 and self._client is not None and not self._client.is_closed:
-            await self._drop_client("fallback_http1")
-        reused = self._client is not None and not self._client.is_closed
-        if not reused:
+        desired_http2 = _http2_enabled() and not force_http1
+        if (
+            self._client is not None
+            and not self._client.is_closed
+            and self._client_is_internal
+        ):
+            if force_http1 and self._client_http2:
+                await self._drop_client("fallback_http1")
+            elif not force_http1 and desired_http2 and not self._client_http2:
+                # 单次 SOCKS 回退 HTTP/1.1 后，下一次正常请求自动恢复 HTTP/2 连接池
+                await self._drop_client("restore_http2")
+        has_existing = self._client is not None and not self._client.is_closed
+        reused = has_existing and self._client_is_internal
+        if not has_existing:
             self._client_proxy = effective_proxy
-            use_http2 = _http2_enabled() and not force_http1
+            use_http2 = desired_http2
+            self._client_http2 = use_http2
             if use_http2:
                 _install_http2_ping_keepalive()
             limits = httpx.Limits(
@@ -796,8 +811,8 @@ class HTTPStreamTransport:
                     if proxy_changed:
                         logger.info(
                             "HTTP 连接异常后检测到代理切换: %s -> %s",
-                            failed_proxy or "直连/TUN",
-                            new_proxy or "直连/TUN",
+                            redact_proxy_for_log(failed_proxy),
+                            redact_proxy_for_log(new_proxy),
                         )
                         await _sync_signer_proxy_after_switch(new_proxy)
                 is_stale_h2_or_socks = isinstance(
@@ -815,7 +830,11 @@ class HTTPStreamTransport:
                     and attempt == 0
                     and (can_retry_proxy or can_retry_stale)
                 ):
-                    if is_stale_h2_or_socks and failed_proxy and failed_proxy.startswith("socks"):
+                    if (
+                        is_stale_h2_or_socks
+                        and failed_proxy
+                        and failed_proxy.startswith("socks")
+                    ):
                         force_http1 = True
                     logger.info(
                         "连接层断连（未收到响应，耗时=%.1fs），自动重建连接补发一次: reason=%s, force_http1=%s",
@@ -839,7 +858,8 @@ class HTTPStreamTransport:
                 logger.error("HTTP 请求失败: url=%s, error=%s", url, err_detail)
                 raise TransportError(f"HTTP request failed: {err_detail}") from exc
             finally:
-                await self._release_httpx_client(client)
+                with CancelScope(shield=True):
+                    await self._release_httpx_client(client)
         raise TransportError("HTTP request failed: retry exhausted")
 
     async def send_streaming_request(
@@ -879,38 +899,41 @@ class HTTPStreamTransport:
                 stream=True,
             )
             try:
-                async for ev in ipc_proc.stream_request(
-                    "rpc.send", ipc_params, timeout=self.timeout + 5.0
-                ):
-                    ev_type = str(ev.get("event") or "")
-                    if ev_type == "response":
-                        raw_sc = ev.get("setCookie")
-                        if isinstance(raw_sc, list):
-                            _sync_raw_set_cookies(
-                                [str(x) for x in raw_sc if x],
-                                auth_file=auth_file,
-                                cookies=request_cookies,
-                                expected_cookie_id=cookie_id,
+                async with aclosing(
+                    ipc_proc.stream_request(
+                        "rpc.send", ipc_params, timeout=self.timeout + 5.0
+                    )
+                ) as ipc_events:
+                    async for ev in ipc_events:
+                        ev_type = str(ev.get("event") or "")
+                        if ev_type == "response":
+                            raw_sc = ev.get("setCookie")
+                            if isinstance(raw_sc, list):
+                                _sync_raw_set_cookies(
+                                    [str(x) for x in raw_sc if x],
+                                    auth_file=auth_file,
+                                    cookies=request_cookies,
+                                    expected_cookie_id=cookie_id,
+                                )
+                            yield ("status", int(str(ev.get("status") or 200)))
+                        elif ev_type == "chunk":
+                            raw_chunk = ev.get("data")
+                            if isinstance(raw_chunk, str) and raw_chunk:
+                                if ev.get("encoding") == "utf8":
+                                    yield ("chunk", raw_chunk.encode("utf-8"))
+                                else:
+                                    yield ("chunk", base64.b64decode(raw_chunk))
+                        elif ev_type == "error" or not ev.get("ok", True):
+                            err_msg = str(ev.get("error") or "IPC stream failed")
+                            classified = await _classify_ipc_rpc_error(
+                                err_msg, failed_proxy=self._effective_proxy_url()
                             )
-                        yield ("status", int(str(ev.get("status") or 200)))
-                    elif ev_type == "chunk":
-                        raw_chunk = ev.get("data")
-                        if isinstance(raw_chunk, str) and raw_chunk:
-                            if ev.get("encoding") == "utf8":
-                                yield ("chunk", raw_chunk.encode("utf-8"))
-                            else:
-                                yield ("chunk", base64.b64decode(raw_chunk))
-                    elif ev_type == "error" or not ev.get("ok", True):
-                        err_msg = str(ev.get("error") or "IPC stream failed")
-                        classified = await _classify_ipc_rpc_error(
-                            err_msg, failed_proxy=self._effective_proxy_url()
-                        )
-                        if not isinstance(classified, TransportError):
-                            raise classified
-                        yield ("error", err_msg)
-                        return
-                    elif ev_type == "done":
-                        return
+                            if not isinstance(classified, TransportError):
+                                raise classified
+                            yield ("error", err_msg)
+                            return
+                        elif ev_type == "done":
+                            return
             except (
                 RequestError,
                 SessionExpiredError,
@@ -996,8 +1019,8 @@ class HTTPStreamTransport:
                     if proxy_changed:
                         logger.info(
                             "流式传输异常后检测到代理切换: %s -> %s",
-                            failed_proxy or "直连/TUN",
-                            new_proxy or "直连/TUN",
+                            redact_proxy_for_log(failed_proxy),
+                            redact_proxy_for_log(new_proxy),
                         )
                         await _sync_signer_proxy_after_switch(new_proxy)
                 is_stale_h2_or_socks = isinstance(
@@ -1015,7 +1038,11 @@ class HTTPStreamTransport:
                     and attempt == 0
                     and (can_retry_proxy or can_retry_stale)
                 ):
-                    if is_stale_h2_or_socks and failed_proxy and failed_proxy.startswith("socks"):
+                    if (
+                        is_stale_h2_or_socks
+                        and failed_proxy
+                        and failed_proxy.startswith("socks")
+                    ):
                         force_http1 = True
                     logger.info(
                         "流式握手阶段连接断连（尚未收到响应头，耗时=%.1fs），自动重建连接补发一次: reason=%s, force_http1=%s",
@@ -1024,8 +1051,10 @@ class HTTPStreamTransport:
                         force_http1,
                     )
                     continue
-                if not status_emitted and attempt == 0 and (
-                    proxy_changed or reused or is_stale_h2_or_socks
+                if (
+                    not status_emitted
+                    and attempt == 0
+                    and (proxy_changed or reused or is_stale_h2_or_socks)
                 ):
                     logger.warning(
                         "流式握手断连超过闪断补发阈值，不再自动重发: elapsed=%.1fs, proxy_changed=%s",
@@ -1042,9 +1071,10 @@ class HTTPStreamTransport:
                 yield ("error", err_detail)
                 return
             finally:
-                if resp is not None:
+                with CancelScope(shield=True):
                     try:
-                        await resp.aclose()
-                    except Exception:
-                        pass
-                await self._release_httpx_client(client)
+                        if resp is not None:
+                            with suppress(Exception):
+                                await resp.aclose()
+                    finally:
+                        await self._release_httpx_client(client)

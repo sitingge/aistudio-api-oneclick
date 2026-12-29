@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import io
 import json
+import os
+import secrets
 import sys
 import zipfile
 from pathlib import Path
@@ -44,7 +47,17 @@ def _pack(ext_dir: Path, out_file: Path, rel_files: list[str]) -> tuple[str, int
                 raise FileNotFoundError(f"缺少扩展文件: {src}")
             zf.write(src, arcname=rel)
     data = buf.getvalue()
-    out_file.write_bytes(data)
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp_file = out_file.with_name(
+        f".{out_file.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    )
+    try:
+        tmp_file.write_bytes(data)
+        tmp_file.replace(out_file)
+    except Exception:
+        with contextlib.suppress(OSError):
+            tmp_file.unlink()
+        raise
 
     with zipfile.ZipFile(out_file) as zf:
         mf = json.loads(zf.read("manifest.json").decode("utf-8"))
@@ -59,6 +72,12 @@ def _pack(ext_dir: Path, out_file: Path, rel_files: list[str]) -> tuple[str, int
 
 def main() -> int:
     target_root = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT
+    chrome_bg = (target_root / "extension" / "background.js").read_bytes()
+    firefox_bg = (target_root / "extension-firefox" / "background.js").read_bytes()
+    if chrome_bg != firefox_bg:
+        raise RuntimeError(
+            "extension/background.js 与 extension-firefox/background.js 内容不一致，请先同步后再打包"
+        )
     ver_c, size_c = _pack(
         target_root / "extension",
         target_root / "extension" / "extension.zip",
@@ -71,7 +90,9 @@ def main() -> int:
         target_root / "extension-firefox" / "aistudio-pg-cookie-sync.xpi",
         FIREFOX_FILES,
     )
-    print(f"OK extension-firefox/aistudio-pg-cookie-sync.xpi -> v{ver_f} ({size_f} bytes)")
+    print(
+        f"OK extension-firefox/aistudio-pg-cookie-sync.xpi -> v{ver_f} ({size_f} bytes)"
+    )
     return 0
 
 

@@ -4,10 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import time
+from typing import TYPE_CHECKING
 
 from aistudio_api.api.state import runtime_state
 from aistudio_api.infrastructure.gateway.session import GatewaySession, SessionContext
 from aistudio_api.infrastructure.utils.logger import get_logger
+
+if TYPE_CHECKING:
+    from aistudio_api.application.account_service import AccountService
+    from aistudio_api.infrastructure.account.account_store import AccountMeta
 
 logger = get_logger("orchestrator")
 MAX_RETRIES = 5
@@ -29,83 +34,163 @@ def _get_switch_lock() -> asyncio.Lock:
     return _switch_lock
 
 
-def _is_session_bound_to_account(account_id: str) -> bool:
-    """注册表目标、凭据路径、Cookie 代际、登录索引和权益一致时才能复用会话。"""
+def _get_bound_session_context(account_id: str) -> SessionContext | None:
+    """注册表目标、凭据路径、Cookie 代际、登录索引和权益一致时返回当前不可变会话快照。"""
     account_service = runtime_state.account_service
     client = runtime_state.client
     if account_service is None or client is None or client.session is None:
-        return False
+        return None
     account = account_service.get_active_account()
     context = client.session.active_context
     if (
         account is None
         or account.id != account_id
         or not account.enabled
+        or bool(getattr(account, "needs_verification", False))
         or not isinstance(context, SessionContext)
         or not client.session.is_ready
         or not context.cookies
     ):
-        return False
+        return None
     auth_path = account_service.get_account_auth_path(account_id)
     if auth_path is None or context.auth_file != str(auth_path):
-        return False
+        return None
+    is_current_fn = getattr(client.session, "is_context_current", None)
+    if callable(is_current_fn) and not is_current_fn(context):
+        return None
     from aistudio_api.infrastructure.account.cookie_parser import normalize_benefit_tier
 
-    return bool(
+    if (
         context.cookie_id == (account.cookie_id or "")
         and context.auth_user == (account.auth_user or "0")
         and normalize_benefit_tier(context.tier) == normalize_benefit_tier(account.tier)
-    )
+    ):
+        return context
+    return None
 
 
-def _clear_gateway_context() -> None:
+def _is_session_bound_to_account(account_id: str) -> bool:
+    """注册表目标、凭据路径、Cookie 代际、登录索引和权益一致时才能复用会话。"""
+    return _get_bound_session_context(account_id) is not None
+
+
+def _clear_gateway_context(session: GatewaySession | None = None) -> None:
     """无可用目标时清空内存凭据，禁止旧的禁用会话继续被新请求使用。"""
-    client = runtime_state.client
-    if client is not None and client.session is not None:
-        client.session.set_ready_context(SessionContext())
+    target_session = session
+    if target_session is None:
+        client = runtime_state.client
+        target_session = client.session if client is not None else None
+    if target_session is not None:
+        target_session.set_ready_context(SessionContext())
+
+
+async def activate_account_locked(
+    account_id: str,
+    *,
+    account_svc: AccountService,
+    session: GatewaySession,
+    require_enabled: bool = True,
+) -> AccountMeta:
+    """持有切号互斥锁激活目标账号，供管理接口与导入流程统一调用。"""
+    global _last_switch_time
+    async with _get_switch_lock():
+        account = account_svc.get_account(account_id)
+        if account is None:
+            raise ValueError(f"账号不存在: {account_id}")
+        if require_enabled:
+            if bool(getattr(account, "needs_verification", False)):
+                raise ValueError(f"账号 {account_id} 需要完成身份验证，无法激活")
+            if not account.enabled:
+                raise ValueError(f"账号 {account_id} 已被禁用，无法激活")
+        result = await account_svc.activate_account(
+            account_id, session, require_enabled=require_enabled
+        )
+        if result is None:
+            raise ValueError(f"账号目录不存在或无法激活: {account_id}")
+        _last_switch_time = time.time()
+        return result
+
+
+async def failover_after_delete_locked(
+    *,
+    account_svc: AccountService,
+    session: GatewaySession,
+) -> str | None:
+    """删号后持切号锁仅从健康候选（enabled 且非 needs_verification）切换活跃账号。"""
+    global _last_switch_time
+    async with _get_switch_lock():
+        healthy_candidates = [
+            acc
+            for acc in account_svc.list_accounts()
+            if acc.enabled and not bool(getattr(acc, "needs_verification", False))
+        ]
+        for cand in healthy_candidates:
+            try:
+                activated = await account_svc.activate_account(
+                    cand.id, session, require_enabled=True
+                )
+            except Exception as exc:
+                logger.warning("删号后切换候选账号 %s 失败: %s", cand.id, exc)
+                continue
+            if activated is not None:
+                _last_switch_time = time.time()
+                return activated.id
+        _clear_gateway_context(session)
+        clear_active_fn = getattr(account_svc, "clear_active_account", None)
+        if callable(clear_active_fn):
+            clear_active_fn()
+        _last_switch_time = time.time()
+        return None
 
 
 async def _ensure_bound_account(
     account_id: str, *, force_refresh: bool = False
-) -> bool:
-    """持有切号锁时完成实际会话交接，并验证激活结果。"""
+) -> SessionContext | None:
+    """持有切号锁时完成实际会话交接，验证激活结果并返回绑定好的 SessionContext 快照。"""
     global _last_switch_time
-    if not force_refresh and _is_session_bound_to_account(account_id):
-        return True
+    if not force_refresh:
+        existing = _get_bound_session_context(account_id)
+        if existing is not None:
+            return existing
     account_service = runtime_state.account_service
     client = runtime_state.client
     if account_service is None or client is None or client.session is None:
         _clear_gateway_context()
-        return False
+        return None
     account = account_service.get_account(account_id)
     if (
         account is None
         or not account.enabled
+        or bool(getattr(account, "needs_verification", False))
         or account_service.get_account_auth_path(account_id) is None
     ):
         _clear_gateway_context()
-        return False
+        return None
     try:
         result = await account_service.activate_account(account_id, client.session)
     except Exception:
         _clear_gateway_context()
         raise
-    if result is None or not _is_session_bound_to_account(account_id):
+    if result is None:
         _clear_gateway_context()
-        return False
+        return None
+    bound_ctx = _get_bound_session_context(account_id)
+    if bound_ctx is None:
+        _clear_gateway_context()
+        return None
     _last_switch_time = time.time()
-    return True
+    return bound_ctx
 
 
-async def try_switch_account(
+async def _try_switch_account_context(
     model: str | None = None,
     failed_account_id: str | None = None,
     required_tiers: tuple[str, ...] | list[str] | None = None,
     *,
     is_session_expired: bool = False,
     expected_cookie_id: str | None = None,
-) -> bool:
-    """尝试切换到下一个对目标 model 可用的账号。防止并发级联切号。"""
+) -> SessionContext | None:
+    """尝试切换到下一个对目标 model 可用的账号，并在持锁内直接返回绑定好的 SessionContext 快照。"""
     global _last_switch_time
     entry_time = time.time()
 
@@ -151,9 +236,10 @@ async def try_switch_account(
                     in allowed_tier_keys
                 )
                 and rotator.is_account_available(cur_active.id, model=model)
-                and _is_session_bound_to_account(cur_active.id)
             ):
-                return True
+                bound_ctx = _get_bound_session_context(cur_active.id)
+                if bound_ctx is not None:
+                    return bound_ctx
 
     async with _get_switch_lock():
         rotator = runtime_state.rotator
@@ -167,7 +253,7 @@ async def try_switch_account(
             or client.session is None
         ):
             _clear_gateway_context()
-            return False
+            return None
 
         current_active = account_service.get_active_account()
         current_id = current_active.id if current_active else None
@@ -266,18 +352,16 @@ async def try_switch_account(
                     failed_account_id,
                 )
             _clear_gateway_context()
-            return False
+            return None
 
         if (
             current_id is None
             or next_account.id != current_id
             or not _is_session_bound_to_account(next_account.id)
         ):
-            activated = await _ensure_bound_account(next_account.id, force_refresh=True)
-            if activated:
-                rotator.clear_cooldown(
-                    next_account.id, model=model, preserve_drip=True
-                )
+            bound_ctx = await _ensure_bound_account(next_account.id, force_refresh=True)
+            if bound_ctx is not None:
+                rotator.clear_cooldown(next_account.id, model=model, preserve_drip=True)
                 _last_switch_time = time.time()
                 logger.info(
                     "切换账号: %s -> %s (tier=%s), model=%s",
@@ -286,14 +370,14 @@ async def try_switch_account(
                     next_account.tier,
                     model,
                 )
-            return activated
+            return bound_ctx
         # 登录态失效严禁在原账号原地重试
         if is_session_expired and (
             failed_account_id == current_id or next_account.id == failed_account_id
         ):
             logger.error("账号 %s 登录态已失效，跳过原地重试", failed_account_id)
             _clear_gateway_context()
-            return False
+            return None
 
         # 单账号模式或所有其他账号均不可用时（非登录态失效，如偶发 403 鉴权波动），如果指定了 failed_account_id，强制刷新当前会话
         if failed_account_id and failed_account_id == current_id:
@@ -301,11 +385,11 @@ async def try_switch_account(
                 "无其他备用账号，重置当前会话: account=%s",
                 current_id,
             )
-            activated = await _ensure_bound_account(current_id, force_refresh=True)
-            if activated:
+            bound_ctx = await _ensure_bound_account(current_id, force_refresh=True)
+            if bound_ctx is not None:
                 rotator.clear_cooldown(current_id, model=model, preserve_drip=True)
                 _last_switch_time = time.time()
-            return activated
+            return bound_ctx
         if (
             current_id
             and (
@@ -320,33 +404,32 @@ async def try_switch_account(
         ):
             return await _ensure_bound_account(current_id)
         _clear_gateway_context()
-        return False
-
-
-async def _resolve_active_session_context() -> SessionContext | None:
-    """解析并返回当前活跃账号对应的内存 SessionContext 快照。"""
-    client = runtime_state.client
-    session = getattr(client, "session", None) if client is not None else None
-    if not isinstance(session, GatewaySession):
         return None
-    account_svc = runtime_state.account_service
-    if account_svc is not None:
-        active_acc = account_svc.get_active_account()
-        if active_acc is not None:
-            auth_path = account_svc.get_account_auth_path(active_acc.id)
-            if auth_path is not None:
-                return await session.transition_to_account(
-                    str(auth_path), force_refresh=False
-                )
-    if session.is_ready:
-        return session.active_context
-    return None
+
+
+async def try_switch_account(
+    model: str | None = None,
+    failed_account_id: str | None = None,
+    required_tiers: tuple[str, ...] | list[str] | None = None,
+    *,
+    is_session_expired: bool = False,
+    expected_cookie_id: str | None = None,
+) -> bool:
+    """尝试切换到下一个对目标 model 可用的账号。防止并发级联切号。"""
+    ctx = await _try_switch_account_context(
+        model=model,
+        failed_account_id=failed_account_id,
+        required_tiers=required_tiers,
+        is_session_expired=is_session_expired,
+        expected_cookie_id=expected_cookie_id,
+    )
+    return ctx is not None
 
 
 async def ensure_active_account(
     attempt: int, model: str | None = None
 ) -> SessionContext | None:
-    """每次尝试核对真实会话绑定并返回 SessionContext 快照，权益不足时抢切，无可用账号时立即拒绝。"""
+    """每次尝试核对真实会话绑定并在锁内返回 SessionContext 快照，消除锁外重读串号。"""
     from fastapi import HTTPException
 
     account_svc = runtime_state.account_service
@@ -387,11 +470,11 @@ async def ensure_active_account(
                     current.id if current else "none",
                     cur_tier,
                 )
-                switched = await try_switch_account(
+                switched_ctx = await _try_switch_account_context(
                     model=model,
                     required_tiers=required_tiers_for_model,
                 )
-                if not switched:
+                if switched_ctx is None:
                     logger.warning(
                         "模型 %s 要求 %s 订阅，当前无可用对应等级账号",
                         model,
@@ -404,7 +487,7 @@ async def ensure_active_account(
                             "type": "permission_denied",
                         },
                     )
-                return await _resolve_active_session_context()
+                return switched_ctx
 
     # 实验性智能切号路由：开启后每次请求按「专号 -> 同级备用 -> Free 优先 -> 兜底」选择最佳账号
     if model and rotator is not None:
@@ -423,9 +506,10 @@ async def ensure_active_account(
                     current is not None
                     and preferred.id == current.id
                     and rotator.is_account_available(current.id, model=model)
-                    and _is_session_bound_to_account(current.id)
                 ):
-                    return await _resolve_active_session_context()
+                    bound_ctx = _get_bound_session_context(current.id)
+                    if bound_ctx is not None:
+                        return bound_ctx
                 failed_preferred_id: str | None = None
                 async with _get_switch_lock():
                     latest_current = (
@@ -439,7 +523,8 @@ async def ensure_active_account(
                         required_tiers=required_tiers_for_model,
                     )
                     if preferred is not None:
-                        if await _ensure_bound_account(preferred.id):
+                        bound_ctx = await _ensure_bound_account(preferred.id)
+                        if bound_ctx is not None:
                             if (
                                 latest_current is None
                                 or preferred.id != latest_current.id
@@ -451,16 +536,17 @@ async def ensure_active_account(
                                     preferred.tier,
                                     model,
                                 )
-                            return await _resolve_active_session_context()
+                            return bound_ctx
                         # 首选账号凭据损坏时，先退出切号锁再调用标准切换（避免重入 _get_switch_lock 死锁）
                         failed_preferred_id = preferred.id
                 if failed_preferred_id is not None:
-                    if await try_switch_account(
+                    fallback_ctx = await _try_switch_account_context(
                         model=model,
                         failed_account_id=failed_preferred_id,
                         required_tiers=required_tiers_for_model,
-                    ):
-                        return await _resolve_active_session_context()
+                    )
+                    if fallback_ctx is not None:
+                        return fallback_ctx
                     raise HTTPException(
                         503, detail="No available accounts for this request."
                     )
@@ -470,8 +556,9 @@ async def ensure_active_account(
         and rotator is not None
         and rotator.is_account_available(current.id, model=model)
     ):
-        if _is_session_bound_to_account(current.id):
-            return await _resolve_active_session_context()
+        bound_ctx = _get_bound_session_context(current.id)
+        if bound_ctx is not None:
+            return bound_ctx
         async with _get_switch_lock():
             from aistudio_api.infrastructure.account.cookie_parser import (
                 normalize_benefit_tier,
@@ -492,17 +579,19 @@ async def ensure_active_account(
                     current.id,
                     attempt + 1,
                 )
-                if await _ensure_bound_account(current.id):
-                    return await _resolve_active_session_context()
+                bound_ctx = await _ensure_bound_account(current.id)
+                if bound_ctx is not None:
+                    return bound_ctx
                 # 当前账号凭据损坏时退出锁，继续尝试健康备用账号。
 
-    if not await try_switch_account(
+    switched_ctx = await _try_switch_account_context(
         model=model,
         failed_account_id=current.id if current else None,
         required_tiers=required_tiers_for_model,
-    ):
+    )
+    if switched_ctx is None:
         raise HTTPException(503, detail="No available accounts for this request.")
-    return await _resolve_active_session_context()
+    return switched_ctx
 
 
 def record_rotator_event(
@@ -550,7 +639,9 @@ def record_rotator_event(
 
 __all__ = [
     "MAX_RETRIES",
+    "activate_account_locked",
     "ensure_active_account",
+    "failover_after_delete_locked",
     "record_rotator_event",
     "try_switch_account",
 ]

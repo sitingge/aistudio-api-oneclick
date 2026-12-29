@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import time
@@ -20,6 +21,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar
 
+from anyio import CancelScope
 from fastapi import Request
 from fastapi.responses import StreamingResponse
 
@@ -29,8 +31,10 @@ logger = get_logger("cache_replay")
 
 T = TypeVar("T")
 
-# 单条缓存最大内存保护（16 MiB），避免超大媒体/多图响应撑爆内存
+# 单条缓存最大内存保护（16 MiB）与全局总缓冲上限（64 MiB），避免超大媒体/短连风暴撑爆内存
 _MAX_ENTRY_BYTES = 16 * 1024 * 1024
+_MAX_TOTAL_BYTES = 64 * 1024 * 1024
+_DEFAULT_MAX_ACTIVE_ENTRIES = 16
 
 
 def is_cache_replay_enabled() -> bool:
@@ -92,16 +96,26 @@ async def is_client_disconnected(request: Request | None) -> bool:
 
 
 def replay_scope_from_request(request: Request | None) -> str:
-    """提取调用方 API Key 隔离域，避免不同 Key 之间共享同一份缓存回放。"""
+    """提取调用方隔离域：API Key 使用完整 SHA-256；无 Token（如局域网免密）纳入 client_ip 防跨终端串读。"""
     if request is None:
         return "anonymous"
     req_state = getattr(request, "state", None)
     token = getattr(req_state, "api_key_token", None) if req_state is not None else None
     if token:
-        return "key:" + hashlib.sha256(str(token).encode("utf-8")).hexdigest()[:16]
+        return "key:" + hashlib.sha256(str(token).encode("utf-8")).hexdigest()
+    client_ip = ""
+    try:
+        from aistudio_api.infrastructure.utils.activity_log import extract_client_ip
+
+        client_ip = (extract_client_ip(request) or "").strip()
+    except Exception:
+        client_obj = getattr(request, "client", None)
+        client_ip = str(getattr(client_obj, "host", "") or "").strip()
     label = getattr(req_state, "api_key_label", None) if req_state is not None else None
     if label:
-        return "label:" + str(label)
+        return f"label:{label}|ip:{client_ip or 'unknown'}"
+    if client_ip:
+        return f"anonymous|ip:{client_ip}"
     return "anonymous"
 
 
@@ -197,14 +211,12 @@ def _part_has_meaningful_content(part: Any) -> bool:
         text = part.get("text")
         if isinstance(text, str) and text:
             return True
-        if (
+        return bool(
             part.get("inlineData") is not None
             or part.get("fileData") is not None
             or part.get("functionCall") is not None
             or part.get("executableCode") is not None
-        ):
-            return True
-        return False
+        )
     text_attr = getattr(part, "text", None)
     if isinstance(text_attr, str) and text_attr:
         return True
@@ -388,13 +400,20 @@ class ReplayStreamEntry:
     bg_task: asyncio.Task[None] | None = None
 
     def is_expired(self, now: float) -> bool:
-        if self.delivered or self.overflowed or self.failed or self.init_error is not None:
+        if (
+            self.delivered
+            or self.overflowed
+            or self.failed
+            or self.init_error is not None
+        ):
             return True
         if not self.done:
             return False
         if not self.has_content or not self.chunks:
             return True
-        done_ts = self.completed_at if self.completed_at is not None else self.created_at
+        done_ts = (
+            self.completed_at if self.completed_at is not None else self.created_at
+        )
         return (now - done_ts) > self.ttl_seconds
 
     def _trim_overflow_chunks(self) -> None:
@@ -419,8 +438,21 @@ class ReplayStreamEntry:
 class StreamReplayHub:
     """管理真流式（SSE）的后台续收与一次性缓存回放。"""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        max_active_entries: int | None = None,
+        max_total_bytes: int = _MAX_TOTAL_BYTES,
+    ) -> None:
         self._entries: dict[str, ReplayStreamEntry] = {}
+        self._max_active_entries = max_active_entries
+        self._max_total_bytes = max(1, int(max_total_bytes))
+
+    def _active_count(self) -> int:
+        return sum(1 for v in self._entries.values() if not v.done)
+
+    def _total_buffered_bytes(self) -> int:
+        return sum(v.total_bytes for v in self._entries.values() if not v.overflowed)
 
     def _prune(self, *, max_entries: int) -> None:
         now = time.monotonic()
@@ -514,6 +546,28 @@ class StreamReplayHub:
             )
         else:
             hit = False
+            active_limit = (
+                self._max_active_entries
+                if self._max_active_entries is not None
+                else max(1, min(max_entries, _DEFAULT_MAX_ACTIVE_ENTRIES))
+            )
+            if (
+                self._active_count() >= active_limit
+                or self._total_buffered_bytes() >= self._max_total_bytes
+            ):
+                logger.warning(
+                    "流式缓存回放达到容量保护上限（active=%d/%d, bytes=%d/%d），本次退化为直连透传: model=%s",
+                    self._active_count(),
+                    active_limit,
+                    self._total_buffered_bytes(),
+                    self._max_total_bytes,
+                    model_id,
+                )
+                if on_miss is not None:
+                    on_miss()
+                direct_response = await upstream_factory()
+                direct_response.headers["X-Cache-Replay"] = "bypass"
+                return direct_response, False
             if on_miss is not None:
                 on_miss()
             # 先同步占位再 await upstream_factory()，彻底消除并发重发竞态空窗
@@ -537,6 +591,26 @@ class StreamReplayHub:
             entry.bg_task = asyncio.create_task(
                 self._pump_upstream(entry, upstream_response)
             )
+
+            def _ensure_notified_on_exit(
+                _done_task: asyncio.Task[None], _entry: ReplayStreamEntry = entry
+            ) -> None:
+                if _entry.done:
+                    return
+                _entry.failed = True
+                _entry.done = True
+                _entry.completed_at = time.monotonic()
+                if self._entries.get(_entry.key) is _entry:
+                    self._entries.pop(_entry.key, None)
+
+                async def _wake_waiters() -> None:
+                    async with _entry.condition:
+                        _entry.condition.notify_all()
+
+                with contextlib.suppress(RuntimeError):
+                    asyncio.get_running_loop().create_task(_wake_waiters())
+
+            entry.bg_task.add_done_callback(_ensure_notified_on_exit)
             entry.ready_event.set()
 
         async def subscriber_stream() -> AsyncGenerator[bytes, None]:
@@ -553,7 +627,9 @@ class StreamReplayHub:
                         if idx < entry.base_idx:
                             idx = entry.base_idx
                         entry.sub_offsets[sub_id] = idx
-                        while idx >= entry.base_idx + len(entry.chunks) and not entry.done:
+                        while (
+                            idx >= entry.base_idx + len(entry.chunks) and not entry.done
+                        ):
                             await entry.condition.wait()
                         if idx < entry.base_idx:
                             idx = entry.base_idx
@@ -665,16 +741,20 @@ class StreamReplayHub:
 
                 async with entry.condition:
                     if not entry.overflowed:
-                        if entry.total_bytes + len(chunk) <= _MAX_ENTRY_BYTES:
+                        if (
+                            entry.total_bytes + len(chunk) <= _MAX_ENTRY_BYTES
+                            and self._total_buffered_bytes() + len(chunk)
+                            <= self._max_total_bytes
+                        ):
                             entry.chunks.append(chunk)
                             entry.total_bytes += len(chunk)
                         else:
                             entry.overflowed = True
+                            entry.total_bytes = 0
                             if self._entries.get(entry.key) is entry:
                                 self._entries.pop(entry.key, None)
                             logger.warning(
-                                "流式缓存超出单条上限(%d MiB)，停止缓存保留并即时释放历史分片: key=%s, model=%s",
-                                _MAX_ENTRY_BYTES // (1024 * 1024),
+                                "流式缓存超出内存上限，停止缓存保留并即时释放历史分片: key=%s, model=%s",
                                 entry.key[:10],
                                 entry.model_id,
                             )
@@ -695,43 +775,42 @@ class StreamReplayHub:
             entry.error = exc
             entry.failed = True
         finally:
-            if hasattr(body_iter, "aclose"):
-                try:
-                    await body_iter.aclose()
-                except Exception:
-                    pass
-            entry.done = True
-            entry.completed_at = time.monotonic()
-            async with entry.condition:
-                entry.condition.notify_all()
-            # 让出一次调度，让同轮在线订阅者先完成消费与 mark_delivered，避免正常请求误打“已暂存等待回放”
-            await asyncio.sleep(0)
-            should_evict = (
-                entry.failed
-                or entry.overflowed
-                or not entry.has_content
-                or not entry.chunks
-                or entry.delivered
-                or not is_cache_replay_enabled()
-            )
-            if should_evict:
-                if self._entries.get(entry.key) is entry:
-                    self._entries.pop(entry.key, None)
-            elif entry.subscribers == 0:
-                logger.info(
-                    "后台续收完成并已暂存等待回放: key=%s, model=%s, 分片=%d, 字节=%d",
-                    entry.key[:10],
-                    entry.model_id,
-                    len(entry.chunks),
-                    entry.total_bytes,
+            with CancelScope(shield=True):
+                if hasattr(body_iter, "aclose"):
+                    with contextlib.suppress(Exception):
+                        await body_iter.aclose()
+                entry.done = True
+                entry.completed_at = time.monotonic()
+                async with entry.condition:
+                    entry.condition.notify_all()
+                # 让出一次调度，让同轮在线订阅者先完成消费与 mark_delivered，避免正常请求误打“已暂存等待回放”
+                await asyncio.sleep(0)
+                should_evict = (
+                    entry.failed
+                    or entry.overflowed
+                    or not entry.has_content
+                    or not entry.chunks
+                    or entry.delivered
+                    or not is_cache_replay_enabled()
                 )
-            else:
-                logger.debug(
-                    "流式上游已完成（客户端在线交付中）: key=%s, model=%s, 分片=%d",
-                    entry.key[:10],
-                    entry.model_id,
-                    len(entry.chunks),
-                )
+                if should_evict:
+                    if self._entries.get(entry.key) is entry:
+                        self._entries.pop(entry.key, None)
+                elif entry.subscribers == 0:
+                    logger.info(
+                        "后台续收完成并已暂存等待回放: key=%s, model=%s, 分片=%d, 字节=%d",
+                        entry.key[:10],
+                        entry.model_id,
+                        len(entry.chunks),
+                        entry.total_bytes,
+                    )
+                else:
+                    logger.debug(
+                        "流式上游已完成（客户端在线交付中）: key=%s, model=%s, 分片=%d",
+                        entry.key[:10],
+                        entry.model_id,
+                        len(entry.chunks),
+                    )
 
 
 @dataclass
@@ -746,23 +825,40 @@ class ReplayCompleteEntry(Generic[T]):
     failed: bool = False
     uncacheable: bool = False
     delivered: bool = False
+    bypassed: bool = False
+    estimated_bytes: int = 0
     waiters: int = 0
     usage_meta: dict[str, Any] = field(default_factory=dict)
 
     def is_expired(self, now: float) -> bool:
-        if self.delivered or self.failed or self.uncacheable:
+        if self.delivered or self.failed or self.uncacheable or self.bypassed:
             return True
         if not self.done:
             return False
-        done_ts = self.completed_at if self.completed_at is not None else self.created_at
+        done_ts = (
+            self.completed_at if self.completed_at is not None else self.created_at
+        )
         return (now - done_ts) > self.ttl_seconds
 
 
 class CompleteReplayHub:
     """管理非流式 / 假流式 / 抗截断的后台续收与一次性缓存回放。"""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        max_active_entries: int | None = None,
+        max_total_bytes: int = _MAX_TOTAL_BYTES,
+    ) -> None:
         self._entries: dict[str, ReplayCompleteEntry[Any]] = {}
+        self._max_active_entries = max_active_entries
+        self._max_total_bytes = max(1, int(max_total_bytes))
+
+    def _active_count(self) -> int:
+        return sum(1 for v in self._entries.values() if not v.done)
+
+    def _total_buffered_bytes(self) -> int:
+        return sum(v.estimated_bytes for v in self._entries.values())
 
     def _prune(self, *, max_entries: int) -> None:
         now = time.monotonic()
@@ -841,6 +937,25 @@ class CompleteReplayHub:
         if on_miss is not None:
             on_miss()
 
+        active_limit = (
+            self._max_active_entries
+            if self._max_active_entries is not None
+            else max(1, min(max_entries, _DEFAULT_MAX_ACTIVE_ENTRIES))
+        )
+        bypassed = (
+            self._active_count() >= active_limit
+            or self._total_buffered_bytes() >= self._max_total_bytes
+        )
+        if bypassed:
+            logger.warning(
+                "完整响应缓存回放达到容量保护上限（active=%d/%d, bytes=%d/%d），本次退化为直连透传: model=%s",
+                self._active_count(),
+                active_limit,
+                self._total_buffered_bytes(),
+                self._max_total_bytes,
+                model_id,
+            )
+
         async def _runner() -> T:
             return await producer()
 
@@ -850,9 +965,12 @@ class CompleteReplayHub:
             model_id=model_id,
             ttl_seconds=float(max(30, ttl_seconds)),
             bg_task=task,
+            uncacheable=bypassed,
+            bypassed=bypassed,
         )
-        self._entries[key] = entry
-        self._prune(max_entries=max_entries)
+        if not bypassed:
+            self._entries[key] = entry
+            self._prune(max_entries=max_entries)
 
         def _on_done(done_task: asyncio.Task[T]) -> None:
             entry.done = True
@@ -866,26 +984,33 @@ class CompleteReplayHub:
                     exc = RuntimeError("task inspection failed")
                 if exc is not None:
                     entry.failed = True
-                else:
+                elif not entry.bypassed:
                     try:
                         res = done_task.result()
                         entry.usage_meta.update(_extract_usage_from_response(res))
+                        est_bytes = _estimate_complete_bytes(res)
                         if not _response_has_meaningful_content(res):
                             entry.uncacheable = True
-                        elif _estimate_complete_bytes(res) > _MAX_ENTRY_BYTES:
+                        elif (
+                            est_bytes > _MAX_ENTRY_BYTES
+                            or self._total_buffered_bytes() + est_bytes
+                            > self._max_total_bytes
+                        ):
                             entry.uncacheable = True
                             logger.warning(
-                                "非流式缓存超出单条上限(%d MiB)，跳过缓存保留: key=%s, model=%s",
-                                _MAX_ENTRY_BYTES // (1024 * 1024),
+                                "非流式缓存超出内存上限，跳过缓存保留: key=%s, model=%s",
                                 entry.key[:10],
                                 entry.model_id,
                             )
+                        else:
+                            entry.estimated_bytes = est_bytes
                     except Exception:
                         entry.uncacheable = True
             if (
                 entry.failed
                 or entry.uncacheable
                 or entry.delivered
+                or entry.bypassed
                 or not is_cache_replay_enabled()
             ):
                 if self._entries.get(entry.key) is entry:
@@ -919,16 +1044,22 @@ class CompleteReplayHub:
         try:
             while not entry.bg_task.done():
                 await asyncio.wait({entry.bg_task}, timeout=poll_interval)
-                if not entry.bg_task.done() and request is not None:
-                    if await is_client_disconnected(request):
+                if (
+                    not entry.bg_task.done()
+                    and request is not None
+                    and await is_client_disconnected(request)
+                ):
+                    if entry.bypassed:
+                        entry.bg_task.cancel()
+                    else:
                         logger.info(
                             "客户端已断开，保留后台非流式续收任务等待回放: key=%s, model=%s",
                             entry.key[:10],
                             entry.model_id,
                         )
-                        raise asyncio.CancelledError(
-                            "client disconnected during replay wait"
-                        )
+                    raise asyncio.CancelledError(
+                        "client disconnected during replay wait"
+                    )
             # 关键：任务刚结束时再核验一次客户端连接，防止 1 秒间隙内断连却提前销毁缓存
             if request is not None and await is_client_disconnected(request):
                 logger.info(

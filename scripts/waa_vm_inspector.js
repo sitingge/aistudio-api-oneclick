@@ -12,16 +12,69 @@
  */
 
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
 const crypto = require("crypto");
+const vm = require("vm");
+
+const MINIMAL_COOKIE_WHITELIST = new Set([
+  "SID",
+  "HSID",
+  "SSID",
+  "APISID",
+  "SAPISID",
+  "SIDCC",
+  "__Secure-1PSID",
+  "__Secure-3PSID",
+  "__Secure-1PAPISID",
+  "__Secure-3PAPISID",
+  "__Secure-1PSIDTS",
+  "__Secure-3PSIDTS",
+  "__Secure-1PSIDCC",
+  "__Secure-3PSIDCC",
+]);
+
+function safeEvalInSandbox(code, extraBindings = {}) {
+  const sandbox = Object.assign(Object.create(null), {
+    Array,
+    Boolean,
+    Date,
+    Error,
+    Int32Array,
+    JSON,
+    Math,
+    Number,
+    Object,
+    RegExp,
+    String,
+    Uint8Array,
+    parseInt,
+    parseFloat,
+    isNaN,
+    isFinite,
+    process: undefined,
+    require: undefined,
+    module: undefined,
+    exports: undefined,
+    global: undefined,
+    globalThis: undefined,
+    Buffer: undefined,
+    ...extraBindings,
+  });
+  const ctx = vm.createContext(sandbox);
+  return vm.runInContext(String(code), ctx, { timeout: 2000 });
+}
 
 // ---------------------------------------------------------------------------
 // 1. Dependency Resolution
 // ---------------------------------------------------------------------------
 function resolveBabel() {
+  const customRoot = process.env.AISTUDIO_BABEL_PATH || "";
+  const webNodeModules = path.join(__dirname, "..", "web", "node_modules");
   const tryParser = [
     "@babel/parser",
-    "/data/data/com.termux/files/home/.bun/install/cache/@babel/parser@8.1.0@@@1/lib/index.js",
+    path.join(webNodeModules, "@babel", "parser"),
+    ...(customRoot ? [path.join(customRoot, "@babel", "parser")] : []),
   ];
   let parser = null, generator = null;
   for (const p of tryParser) {
@@ -29,13 +82,14 @@ function resolveBabel() {
   }
   const tryGen = [
     "@babel/generator",
-    "/data/data/com.termux/files/home/.bun/install/cache/@babel/generator@8.1.0@@@1/lib/index.js",
+    path.join(webNodeModules, "@babel", "generator"),
+    ...(customRoot ? [path.join(customRoot, "@babel", "generator")] : []),
   ];
   for (const p of tryGen) {
     try { const g = require(p); generator = g.default || g; break; } catch {}
   }
   if (!parser || !generator) {
-    console.error("Error: Failed to resolve @babel/parser or @babel/generator.");
+    console.error("Error: Failed to resolve @babel/parser or @babel/generator. Install them or set AISTUDIO_BABEL_PATH.");
     process.exit(1);
   }
   return { parser, generator };
@@ -643,7 +697,7 @@ function disassembleChallenge(spec, ch, maxSteps = 20000) {
   for (const hKey of ["wC", "S_", "un"]) {
     const hName = spec.helpers[hKey];
     if (hName && spec.fnDecls.has(hName)) {
-      const realFn = eval("(" + spec.fnDecls.get(hName).verbatim + ")");
+      const realFn = safeEvalInSandbox("(" + spec.fnDecls.get(hName).verbatim + ")");
       toStringMap.set(realFn, spec.fnDecls.get(hName).verbatim);
       closureScope[hName] = realFn;
     }
@@ -687,7 +741,7 @@ function disassembleChallenge(spec, ch, maxSteps = 20000) {
     hasFocus: () => true,
   };
 
-  const mockWin = Object.create(globalThis);
+  const mockWin = Object.create(null);
   Object.assign(mockWin, {
     String: { prototype: { replace: String.prototype.replace }, fromCharCode: String.fromCharCode },
     Function: { prototype: { toString: customToString } },
@@ -1119,7 +1173,7 @@ function disassembleChallenge(spec, ch, maxSteps = 20000) {
             fnObj = closureScope[name] || function () {};
           } else {
             try {
-              fnObj = (function(R) { const document = mockDoc, window = mockWin; return eval(R); })(jsCode);
+              fnObj = safeEvalInSandbox(jsCode, { document: mockDoc, window: mockWin });
             } catch {
               fnObj = function () {};
             }
@@ -1380,7 +1434,12 @@ async function runCli() {
             ["SAPISID1PHASH", "__Secure-1PAPISID"],
             ["SAPISID3PHASH", "__Secure-3PAPISID"],
           ].map(([label, name]) => `${label} ${ts}_${crypto.createHash("sha1").update(`${ts} ${cookiesMap[name] || fallback} ${origin}`).digest("hex")}`).join(" ");
-          const resp = await fetch(waaCreateURL, {
+          const filteredCookies = Object.entries(cookiesMap).filter(([k]) =>
+            MINIMAL_COOKIE_WHITELIST.has(k)
+          );
+          const proxyArg = args.find(a => a.startsWith("--proxy="))?.slice("--proxy=".length);
+          const proxyUrl = proxyArg || process.env.HTTPS_PROXY || process.env.AISTUDIO_PROXY || "";
+          const fetchOpts = {
             method: "POST",
             headers: {
               "Accept": "*/*", "Referer": origin + "/", "Origin": origin,
@@ -1388,19 +1447,25 @@ async function runCli() {
               "X-Goog-Api-Key": waaAPIKey, "X-Goog-AuthUser": "0",
               "X-User-Agent": "grpc-web-javascript/0.1",
               "Authorization": authHdr,
-              "Cookie": Object.entries(cookiesMap).map(([k, v]) => `${k}=${v}`).join("; "),
+              "Cookie": filteredCookies.map(([k, v]) => `${k}=${v}`).join("; "),
               "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:152.0) Gecko/20100101 Firefox/152.0",
             },
             body: JSON.stringify([waaRequestKey]),
-            proxy: process.env.HTTPS_PROXY || process.env.AISTUDIO_PROXY || "http://127.0.0.1:7890",
-          });
+          };
+          if (proxyUrl) {
+            fetchOpts.proxy = proxyUrl;
+          }
+          const resp = await fetch(waaCreateURL, fetchOpts);
           if (resp.status === 200) {
             const chCandidate = parseChallengeInput(await resp.text());
             if (!interpFile || interpFile.startsWith("--") || chCandidate.interpreterHash.includes(path.basename(interpFile, ".js"))) {
               ch = chCandidate;
               if (!interpFile || interpFile.startsWith("--")) {
-                const defaultDir = "/data/data/com.termux/files/usr/tmp/aistudio_waa_workers/.waa-interpreters";
-                interpFile = `${defaultDir}/${ch.interpreterHash}.js`;
+                const interpDirArg = args.find(a => a.startsWith("--interpreters-dir="))?.slice("--interpreters-dir=".length);
+                const defaultDir = interpDirArg
+                  || process.env.AISTUDIO_WAA_INTERPRETERS_DIR
+                  || path.join(process.env.AISTUDIO_TMP_DIR || os.tmpdir(), "aistudio_waa_workers", ".waa-interpreters");
+                interpFile = path.join(defaultDir, `${ch.interpreterHash}.js`);
               }
               if (fs.existsSync(interpFile)) break;
             }

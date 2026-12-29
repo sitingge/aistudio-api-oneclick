@@ -95,7 +95,9 @@ def test_record_takes_account_from_attempt_context():
 
     clear_attempt_account()
     assert current_attempt_account() is None
-    anonymous = error_log.record_error(path="/v1/chat/completions", status=401, message="no key")
+    anonymous = error_log.record_error(
+        path="/v1/chat/completions", status=401, message="no key"
+    )
     assert anonymous["account_id"] is None
 
 

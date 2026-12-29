@@ -6,12 +6,20 @@ import contextlib
 import json
 from typing import TYPE_CHECKING
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Path as FastApiPath
+from fastapi import (
+    APIRouter,
+    Body,
+    Depends,
+    HTTPException,
+    Path as FastApiPath,
+    Request,
+)
 from pydantic import BaseModel, Field
 
 from aistudio_api.api.dependencies import (
     get_account_service,
     get_runtime_state,
+    require_direct_local_admin,
 )
 from aistudio_api.infrastructure.account.account_store import AccountMeta
 from aistudio_api.infrastructure.account.cookie_parser import (
@@ -200,13 +208,26 @@ async def activate_account(
     account_service: AccountService = Depends(get_account_service),
     runtime_state: RuntimeState = Depends(get_runtime_state),
 ) -> AccountResponse:
-    """切换到指定账号。"""
+    """切换到指定账号（持 _switch_lock 互斥，禁止激活已停用或需验证账号）。"""
+    from aistudio_api.application.account_orchestrator import activate_account_locked
+
     gateway_session = runtime_state.client.session if runtime_state.client else None
 
     if gateway_session is None:
         raise HTTPException(status_code=503, detail="服务未就绪")
 
-    account = await account_service.activate_account(account_id, gateway_session)
+    if account_service.get_account(account_id) is None:
+        raise HTTPException(status_code=404, detail="账号不存在")
+
+    try:
+        account = await activate_account_locked(
+            account_id,
+            account_svc=account_service,
+            session=gateway_session,
+            require_enabled=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if account is None:
         raise HTTPException(status_code=404, detail="账号不存在或切换失败")
     if runtime_state.rotator:
@@ -362,19 +383,27 @@ async def delete_account(
     if runtime_state.rotator:
         runtime_state.rotator.remove_account(account_id)
     if is_active:
-        remaining_accounts = account_service.list_accounts()
-        new_active = remaining_accounts[0] if remaining_accounts else None
         gateway_session = runtime_state.client.session if runtime_state.client else None
-        if new_active is not None:
-            account_service.set_active_account(new_active.id)
-            if gateway_session is not None:
-                new_auth_path = account_service.get_account_auth_path(new_active.id)
-                await gateway_session.switch_auth(
-                    str(new_auth_path) if new_auth_path else None
-                )
+        if gateway_session is not None:
+            from aistudio_api.application.account_orchestrator import (
+                failover_after_delete_locked,
+            )
+
+            await failover_after_delete_locked(
+                account_svc=account_service,
+                session=gateway_session,
+            )
         else:
-            if gateway_session is not None:
-                await gateway_session.switch_auth(None)
+            healthy = next(
+                (
+                    a
+                    for a in account_service.list_accounts()
+                    if a.enabled and not getattr(a, "needs_verification", False)
+                ),
+                None,
+            )
+            if healthy is not None:
+                account_service.set_active_account(healthy.id)
 
     log.info("已删除账号: id=%s", account_id)
     return {"ok": True}
@@ -406,19 +435,27 @@ async def delete_cookie_group(
                 log.info("已删除子账号: cookie_id=%s, id=%s", cookie_id, a.id)
 
     if active_deleted:
-        remaining_accounts = account_service.list_accounts()
-        new_active = remaining_accounts[0] if remaining_accounts else None
         gateway_session = runtime_state.client.session if runtime_state.client else None
-        if new_active is not None:
-            account_service.set_active_account(new_active.id)
-            if gateway_session is not None:
-                new_auth_path = account_service.get_account_auth_path(new_active.id)
-                await gateway_session.switch_auth(
-                    str(new_auth_path) if new_auth_path else None
-                )
+        if gateway_session is not None:
+            from aistudio_api.application.account_orchestrator import (
+                failover_after_delete_locked,
+            )
+
+            await failover_after_delete_locked(
+                account_svc=account_service,
+                session=gateway_session,
+            )
         else:
-            if gateway_session is not None:
-                await gateway_session.switch_auth(None)
+            healthy = next(
+                (
+                    a
+                    for a in account_service.list_accounts()
+                    if a.enabled and not getattr(a, "needs_verification", False)
+                ),
+                None,
+            )
+            if healthy is not None:
+                account_service.set_active_account(healthy.id)
 
     return {"deleted": deleted_count}
 
@@ -459,14 +496,25 @@ _REAL_LOGIN_TASKS: dict[str, dict[str, object]] = {}
 _REAL_LOGIN_WATCHERS: set[object] = set()
 
 
-@router.post("/{account_id}/open-browser")
+@router.post(
+    "/{account_id}/open-browser",
+    dependencies=[Depends(require_direct_local_admin)],
+)
 async def open_account_browser(
+    request: Request,
     account_id: str = FastApiPath(..., pattern=r"^[a-zA-Z0-9_\-\.@]+$"),
     account_service: AccountService = Depends(get_account_service),
     runtime_state: RuntimeState = Depends(get_runtime_state),
 ) -> dict[str, object]:
-    """在账号绑定的浏览器配置中打开它自己的 u/索引页面。"""
+    """仅限本机：在账号绑定的浏览器配置中打开它自己的 u/索引页面。"""
     from aistudio_api.infrastructure.browser import extension_bridge
+    from aistudio_api.infrastructure.utils.activity_log import is_direct_local_request
+
+    if not is_direct_local_request(request):
+        raise HTTPException(
+            status_code=403,
+            detail="仅允许在本机（127.0.0.1）控制台拉起宿主机浏览器",
+        )
 
     account = account_service.get_account(account_id)
     if account is None:
@@ -492,19 +540,31 @@ async def open_account_browser(
     return opened
 
 
-@router.post("/{account_id}/browser-login")
+@router.post(
+    "/{account_id}/browser-login",
+    dependencies=[Depends(require_direct_local_admin)],
+)
 async def browser_login(
+    request: Request,
     account_id: str = FastApiPath(..., pattern=r"^[a-zA-Z0-9_\-\.@]+$"),
     wait_seconds: float = 240.0,
     account_service: AccountService = Depends(get_account_service),
     runtime_state: RuntimeState = Depends(get_runtime_state),
 ) -> dict[str, object]:
-    """在所属浏览器打开该账号 PG 页面，登录后由扩展无感知回传 Cookie。"""
+    """仅限本机：在所属浏览器打开该账号 PG 页面，登录后由扩展无感知回传 Cookie。"""
     import asyncio
     import time
 
     from aistudio_api.infrastructure.browser import extension_bridge
+    from aistudio_api.infrastructure.utils.activity_log import is_direct_local_request
 
+    if not is_direct_local_request(request):
+        raise HTTPException(
+            status_code=403,
+            detail="仅允许在本机（127.0.0.1）控制台触发宿主机浏览器登录",
+        )
+
+    wait_seconds = max(15.0, min(300.0, float(wait_seconds)))
     account = account_service.get_account(account_id)
     if account is None:
         raise HTTPException(status_code=404, detail="账号不存在")
@@ -561,7 +621,10 @@ async def browser_login(
             if last_sync > baseline_sync and last_res.get("ok"):
                 matched = last_res.get("matched_accounts") or []
                 matched_ids = {str(m.get("id")) for m in matched if isinstance(m, dict)}
-                if account_id in matched_ids or not matched_ids:
+                if (
+                    int(last_res.get("updated_count") or 0) > 0
+                    and account_id in matched_ids
+                ):
                     _REAL_LOGIN_TASKS[account_id] = {
                         "running": False,
                         "kind": "real_browser_login",
@@ -619,11 +682,12 @@ async def browser_refresh(
     account = account_service.get_account(account_id)
     if account is None:
         raise HTTPException(status_code=404, detail="账号不存在")
+    clamped_wait = max(1.0, min(60.0, float(wait_seconds)))
     result = await extension_bridge.request_refresh(
         account_id=account_id,
         force_tab=True,
         reason="account_browser_refresh",
-        timeout=wait_seconds,
+        timeout=clamped_wait,
     )
     return {
         "ok": bool(result.get("ok")),
@@ -922,7 +986,11 @@ async def import_cookies(
                     and req.auth_user == "0"
                 ):
                     req.auth_user = _clean_auth_user(parsed_json["authUser"])
-                if "g1Tier" in parsed_json and parsed_json["g1Tier"] is not None and not req.tier:
+                if (
+                    "g1Tier" in parsed_json
+                    and parsed_json["g1Tier"] is not None
+                    and not req.tier
+                ):
                     tm_tier = str(parsed_json["g1Tier"]).upper()
                     if ":TRIAL" in tm_tier:
                         imported_is_trial = True
@@ -1010,7 +1078,17 @@ async def import_cookies(
     if gateway_session is not None and (
         not had_active_account or (active_acc and active_acc.id == account.id)
     ):
-        await account_service.activate_account(account.id, gateway_session)
+        from aistudio_api.application.account_orchestrator import (
+            activate_account_locked,
+        )
+
+        with contextlib.suppress(ValueError):
+            await activate_account_locked(
+                account.id,
+                account_svc=account_service,
+                session=gateway_session,
+                require_enabled=True,
+            )
     return ImportCookiesResponse(
         account_id=account.id,
         name=account.name,
@@ -1073,7 +1151,17 @@ async def probe_and_import(
     if reload_id is not None and client_obj is not None:
         gateway_session = client_obj.session
         if gateway_session is not None:
-            await account_service.activate_account(reload_id, gateway_session)
+            from aistudio_api.application.account_orchestrator import (
+                activate_account_locked,
+            )
+
+            with contextlib.suppress(ValueError):
+                await activate_account_locked(
+                    reload_id,
+                    account_svc=account_service,
+                    session=gateway_session,
+                    require_enabled=True,
+                )
     log.info("Cookie 探活完成: 导入账号数=%d", len(imported_accounts))
     return ProbeAndImportResponse(
         imported_count=len(imported_accounts),
@@ -1264,10 +1352,21 @@ async def import_bundle(
         else None
     )
     if reload_id is not None:
-        account_service.set_active_account(reload_id)
         client_obj = getattr(runtime_state, "client", None)
         if client_obj is not None and client_obj.session is not None:
-            await account_service.activate_account(reload_id, client_obj.session)
+            from aistudio_api.application.account_orchestrator import (
+                activate_account_locked,
+            )
+
+            with contextlib.suppress(ValueError):
+                await activate_account_locked(
+                    reload_id,
+                    account_svc=account_service,
+                    session=client_obj.session,
+                    require_enabled=True,
+                )
+        else:
+            account_service.set_active_account(reload_id)
     log.info("批量导入完成: 导入账号数=%d", len(imported_accounts))
     return ImportBundleResponse(
         imported_count=len(imported_accounts),

@@ -117,7 +117,9 @@ async def test_fake_stream_response_waits_for_upstream_and_notifies_on_upstream_
 
     async def upstream_disconnect(*_args, **_kwargs):
         await asyncio.sleep(0.06)
-        raise TransportError("HTTP request failed: RemoteProtocolError: Server disconnected")
+        raise TransportError(
+            "HTTP request failed: RemoteProtocolError: Server disconnected"
+        )
 
     monkeypatch.setattr(
         "aistudio_api.application.api_service_gemini.generate_complete",

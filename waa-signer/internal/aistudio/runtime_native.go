@@ -33,7 +33,11 @@ func (worker *NativeWorker) Prepare(ctx context.Context, request ProtectedReques
 	var err error
 	if proof == "" {
 		if request.ProofField <= 0 {
-			headers, err = worker.runtime.ProtocolHeaders(ctx)
+			rt := worker.currentRuntime()
+			if rt == nil {
+				return PreparedProtectedRequest{}, fmt.Errorf("SpiderMonkey WAA runtime 已关闭")
+			}
+			headers, err = rt.ProtocolHeaders(ctx)
 			if err != nil {
 				return PreparedProtectedRequest{}, err
 			}
@@ -44,7 +48,11 @@ func (worker *NativeWorker) Prepare(ctx context.Context, request ProtectedReques
 			return PreparedProtectedRequest{}, err
 		}
 	} else {
-		headers, err = worker.runtime.ProtocolHeaders(ctx)
+		rt := worker.currentRuntime()
+		if rt == nil {
+			return PreparedProtectedRequest{}, fmt.Errorf("SpiderMonkey WAA runtime 已关闭")
+		}
+		headers, err = rt.ProtocolHeaders(ctx)
 		if err != nil {
 			return PreparedProtectedRequest{}, err
 		}
@@ -52,7 +60,10 @@ func (worker *NativeWorker) Prepare(ctx context.Context, request ProtectedReques
 	body := request.Body
 	if request.ProofField > 0 {
 		start, end, spanErr := arrayElementSpan(request.Body, request.ProofField-1)
-		if spanErr != nil {
+		if spanErr != nil || start < 0 || end < start || end > len(request.Body) {
+			if spanErr == nil {
+				spanErr = fmt.Errorf("元素边界无效 [%d:%d]", start, end)
+			}
 			return PreparedProtectedRequest{}, fmt.Errorf("受保护请求缺少 WAA field %d: %w", request.ProofField, spanErr)
 		}
 		encoded, _ := json.Marshal(proof)
@@ -68,6 +79,10 @@ func (worker *NativeWorker) prepareProof(ctx context.Context, request ProtectedR
 	digestHex := fmt.Sprintf("%x", digest)
 	worker.operationMu.Lock()
 	defer worker.operationMu.Unlock()
+	rt := worker.currentRuntime()
+	if rt == nil {
+		return "", nil, fmt.Errorf("SpiderMonkey WAA runtime 已关闭")
+	}
 	worker.setPhase(WorkerBusy)
 
 	var proof string
@@ -75,18 +90,18 @@ func (worker *NativeWorker) prepareProof(ctx context.Context, request ProtectedR
 	switch {
 	case request.FunctionResult != "":
 		rounds := max(1, request.SubmitRounds)
-		proof, err = worker.runtime.SubmitProof(ctx, digestHex, request.FunctionResult, rounds)
+		proof, err = rt.SubmitProof(ctx, digestHex, request.FunctionResult, rounds)
 	case request.Rerun:
 		rounds := max(1, request.RerunRounds)
-		proof, err = worker.runtime.RerunProof(ctx, digestHex, rounds)
+		proof, err = rt.RerunProof(ctx, digestHex, rounds)
 	case strings.HasSuffix(request.URL, "/GenerateContent") && request.PagePrompt != "":
-		proof, err = worker.runtime.RunProof(ctx, digestHex, request.PagePrompt)
+		proof, err = rt.RunProof(ctx, digestHex, request.PagePrompt)
 	default:
-		proof, err = worker.runtime.Proof(ctx, digestHex, request.PagePrompt)
+		proof, err = rt.Proof(ctx, digestHex, request.PagePrompt)
 	}
 	var headers http.Header
 	if err == nil {
-		headers, err = worker.runtime.ProtocolHeaders(ctx)
+		headers, err = rt.ProtocolHeaders(ctx)
 	}
 	if err != nil {
 		if ctx.Err() != nil {
@@ -104,11 +119,15 @@ func (worker *NativeWorker) prepareProof(ctx context.Context, request ProtectedR
 func (worker *NativeWorker) ProofByDigest(ctx context.Context, digest, page string) (string, http.Header, error) {
 	worker.operationMu.Lock()
 	defer worker.operationMu.Unlock()
+	rt := worker.currentRuntime()
+	if rt == nil {
+		return "", nil, fmt.Errorf("SpiderMonkey WAA runtime 已关闭")
+	}
 	worker.setPhase(WorkerBusy)
-	proof, err := worker.runtime.Proof(ctx, digest, page)
+	proof, err := rt.Proof(ctx, digest, page)
 	var headers http.Header
 	if err == nil {
-		headers, err = worker.runtime.ProtocolHeaders(ctx)
+		headers, err = rt.ProtocolHeaders(ctx)
 	}
 	if err != nil {
 		if ctx.Err() != nil {
@@ -124,8 +143,11 @@ func (worker *NativeWorker) ProofByDigest(ctx context.Context, digest, page stri
 
 // arrayElementSpan 返回紧凑 JSON 顶层数组第 index 个元素的字节范围
 func arrayElementSpan(body []byte, index int) (int, int, error) {
+	if index < 0 {
+		return 0, 0, fmt.Errorf("无效的元素索引 %d", index)
+	}
 	depth, element, start := 0, 0, -1
-	inString, escaped := false, false
+	inString, escaped, seenRoot := false, false, false
 	for position, char := range body {
 		if inString {
 			switch {
@@ -139,29 +161,58 @@ func arrayElementSpan(body []byte, index int) (int, int, error) {
 			continue
 		}
 		switch char {
+		case ' ', '\t', '\r', '\n':
+			continue
 		case '"':
+			if !seenRoot {
+				return 0, 0, fmt.Errorf("JSON 顶层不是数组")
+			}
 			inString = true
-		case '[', '{':
+		case '[':
+			if !seenRoot {
+				seenRoot = true
+			}
 			depth++
 			if depth == 1 {
 				continue
 			}
+		case '{':
+			if !seenRoot {
+				return 0, 0, fmt.Errorf("JSON 顶层不是数组")
+			}
+			depth++
 		case ']', '}':
+			if depth == 0 {
+				return 0, 0, fmt.Errorf("JSON 顶层数组语法无效")
+			}
 			depth--
 			if depth == 0 {
+				if char != ']' {
+					return 0, 0, fmt.Errorf("JSON 顶层不是数组")
+				}
 				if element == index && start >= 0 {
 					return start, position, nil
+				}
+				if element == index {
+					return 0, 0, fmt.Errorf("顶层数组第 %d 个元素为空槽", index)
 				}
 				return 0, 0, fmt.Errorf("顶层数组只有 %d 个元素", element+1)
 			}
 		case ',':
 			if depth == 1 {
 				if element == index {
+					if start < 0 {
+						return 0, 0, fmt.Errorf("顶层数组第 %d 个元素为空槽", index)
+					}
 					return start, position, nil
 				}
 				element++
 				start = -1
 				continue
+			}
+		default:
+			if !seenRoot {
+				return 0, 0, fmt.Errorf("JSON 顶层不是数组")
 			}
 		}
 		if depth >= 1 && element == index && start < 0 {
@@ -191,6 +242,9 @@ func (worker *NativeWorker) SendProtected(ctx context.Context, request Protected
 		headers.Set("Priority", "u=0")
 	}
 	rt := worker.currentRuntime()
+	if rt == nil {
+		return nil, fmt.Errorf("SpiderMonkey WAA runtime 已关闭")
+	}
 	response, err := rt.SendProtected(ctx, request.URL, headers, request.Body)
 	if err != nil {
 		if ctx.Err() == nil {
@@ -226,10 +280,14 @@ func countTokensBody(generate ProtectedRequest) ([]byte, time.Duration, bool) {
 
 // BrowserStorageState 返回账户 WAA runtime 当前 Cookie 状态
 func (worker *NativeWorker) BrowserStorageState(ctx context.Context) (StorageState, error) {
-	if state, err := worker.runtime.StorageState(ctx); err == nil {
+	rt := worker.currentRuntime()
+	if rt == nil {
+		return StorageState{}, fmt.Errorf("SpiderMonkey WAA runtime 已关闭")
+	}
+	if state, err := rt.StorageState(ctx); err == nil {
 		return state, nil
 	}
-	encoded, err := worker.runtime.StorageCookies(ctx)
+	encoded, err := rt.StorageCookies(ctx)
 	if err != nil {
 		return StorageState{}, err
 	}
@@ -246,24 +304,40 @@ func (worker *NativeWorker) BrowserStorageState(ctx context.Context) (StorageSta
 
 // ProtocolHeaders 返回当前账户官网请求的动态公共头
 func (worker *NativeWorker) ProtocolHeaders(ctx context.Context, _ string) (http.Header, error) {
-	return worker.runtime.ProtocolHeaders(ctx)
+	rt := worker.currentRuntime()
+	if rt == nil {
+		return nil, fmt.Errorf("SpiderMonkey WAA runtime 已关闭")
+	}
+	return rt.ProtocolHeaders(ctx)
 }
 
 // PageCatalog 返回账户当前页面载入时目录与标志数据
 func (worker *NativeWorker) PageCatalog() camoufoxnative.PageCatalog {
-	return worker.runtime.PageCatalog()
+	rt := worker.currentRuntime()
+	if rt == nil {
+		return camoufoxnative.PageCatalog{}
+	}
+	return rt.PageCatalog()
 }
 
 // MergeSetCookieHeaders 合并外部响应 Set-Cookie
 func (worker *NativeWorker) MergeSetCookieHeaders(ctx context.Context, headers []string, requestURL string) error {
-	return worker.runtime.MergeSetCookieHeaders(ctx, headers, requestURL)
+	rt := worker.currentRuntime()
+	if rt == nil {
+		return fmt.Errorf("SpiderMonkey WAA runtime 已关闭")
+	}
+	return rt.MergeSetCookieHeaders(ctx, headers, requestURL)
 }
 
 // Reload 重新载入页面
 func (worker *NativeWorker) Reload(ctx context.Context) error {
 	worker.operationMu.Lock()
 	defer worker.operationMu.Unlock()
-	next, err := worker.runtime.Reload(ctx)
+	current := worker.currentRuntime()
+	if current == nil {
+		return fmt.Errorf("SpiderMonkey WAA runtime 已关闭")
+	}
+	next, err := current.Reload(ctx)
 	if err != nil {
 		return err
 	}
@@ -290,7 +364,12 @@ func (worker *NativeWorker) Close() error {
 	worker.operationMu.Lock()
 	defer worker.operationMu.Unlock()
 	worker.setPhase(WorkerClosing)
-	err := worker.runtime.Close()
+	rt := worker.currentRuntime()
+	if rt == nil {
+		worker.setPhase(WorkerClosed)
+		return nil
+	}
+	err := rt.Close()
 	if err == nil {
 		worker.setPhase(WorkerClosed)
 	}

@@ -12,6 +12,7 @@ import re
 import struct
 
 from aistudio_api.domain.errors import TransportError
+from aistudio_api.domain.jspb_utils import normalize_sparse_jspb
 from aistudio_api.domain.models import Candidate, GeneratedImage, ModelOutput
 from aistudio_api.infrastructure.gateway.wire_spec import (
     DECISION_USAGE_MODALITY_NAMES,
@@ -549,22 +550,47 @@ def _decode_wire_value(value: object) -> object:
         return None
     if (
         len(value) >= 2
+        and value[0] is None
         and isinstance(value[1], (int, float))
         and not isinstance(value[1], bool)
     ):
         return value[1]
-    if len(value) >= 3 and isinstance(value[2], str):
+    if (
+        len(value) >= 3
+        and value[0] is None
+        and value[1] is None
+        and isinstance(value[2], str)
+    ):
         return value[2]
-    if len(value) >= 4 and value[3] is not None:
+    if (
+        len(value) >= 4
+        and value[0] is None
+        and value[1] is None
+        and value[2] is None
+        and value[3] is not None
+    ):
         if isinstance(value[3], bool):
             return value[3]
         if value[3] in (0, 1):
             return bool(value[3])
-    if len(value) >= 5 and value[4] is not None:
+    if (
+        len(value) >= 5
+        and all(slot is None for slot in value[:4])
+        and value[4] is not None
+    ):
         return _decode_wire_struct(value[4])
-    if len(value) >= 6 and value[5] is not None:
+    if (
+        len(value) >= 6
+        and all(slot is None for slot in value[:5])
+        and value[5] is not None
+    ):
         return _decode_wire_list(value[5])
-    if len(value) >= 3 and value[2] is not None:
+    if (
+        len(value) >= 3
+        and value[0] is None
+        and value[1] is None
+        and value[2] is not None
+    ):
         return value[2]
     return [_decode_wire_value(item) for item in value]
 
@@ -912,10 +938,8 @@ def parse_text_output(raw: str) -> ModelOutput:
 
 
 def _parse_auxiliary_rpc_array(raw_text: str, rpc_name: str) -> list[object]:
-    """读取辅助 RPC 的完整 JSON 数组，并保留标准 XSSI 前缀支持。"""
-    payload = raw_text.strip()
-    if payload.startswith(")]}'"):
-        payload = payload[4:].lstrip()
+    """读取辅助 RPC 的完整 JSON 数组，并保留标准 XSSI 前缀与稀疏 JSPB 支持。"""
+    payload = normalize_sparse_jspb(raw_text)
     try:
         outer: object = json.loads(payload)
     except json.JSONDecodeError:

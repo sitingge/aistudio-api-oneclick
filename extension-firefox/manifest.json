@@ -16,7 +16,10 @@
     "tabs"
   ],
   "host_permissions": [
-    "*://*.google.com/*",
+    "https://aistudio.google.com/*",
+    "https://accounts.google.com/*",
+    "https://alkalimakersuite-pa.clients6.google.com/*",
+    "https://ogs.google.com/*",
     "http://127.0.0.1/*",
     "http://localhost/*"
   ],

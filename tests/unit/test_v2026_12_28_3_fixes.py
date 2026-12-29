@@ -8,7 +8,7 @@ import shutil
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -53,7 +53,9 @@ async def test_streaming_fails_over_on_model_unavailable_when_auto_retry_disable
     from aistudio_api.api.state import runtime_state
     from aistudio_api.infrastructure.gateway.session import SessionContext
 
-    monkeypatch.setattr(api_service_gemini, "_effective_ordinary_max_attempts", lambda: 1)
+    monkeypatch.setattr(
+        api_service_gemini, "_effective_ordinary_max_attempts", lambda: 1
+    )
 
     ctx1 = SessionContext(auth_user="0", auth_file="auth1.json", cookie_id="ck-1")
     ctx2 = SessionContext(auth_user="0", auth_file="auth2.json", cookie_id="ck-2")
@@ -69,16 +71,24 @@ async def test_streaming_fails_over_on_model_unavailable_when_auto_retry_disable
             return True
         return False
 
-    monkeypatch.setattr(api_service_gemini, "ensure_active_account", fake_ensure_active_account)
-    monkeypatch.setattr(api_service_gemini, "try_switch_account", fake_try_switch_account)
-    monkeypatch.setattr(api_service_gemini, "_is_pinned_ctx_usable", lambda ctx, m: True)
+    monkeypatch.setattr(
+        api_service_gemini, "ensure_active_account", fake_ensure_active_account
+    )
+    monkeypatch.setattr(
+        api_service_gemini, "try_switch_account", fake_try_switch_account
+    )
+    monkeypatch.setattr(
+        api_service_gemini, "_is_pinned_ctx_usable", lambda ctx, m: True
+    )
     monkeypatch.setattr(
         api_service_gemini,
         "_request_account",
         lambda ctx: (
             SimpleNamespace(
                 id="acc-1" if (ctx and ctx.auth_file == "auth1.json") else "acc-2",
-                email="free@example.com" if (ctx and ctx.auth_file == "auth1.json") else "paid@example.com",
+                email="free@example.com"
+                if (ctx and ctx.auth_file == "auth1.json")
+                else "paid@example.com",
                 auth_user="0",
             ),
             "acc-1" if (ctx and ctx.auth_file == "auth1.json") else "acc-2",
@@ -92,10 +102,12 @@ async def test_streaming_fails_over_on_model_unavailable_when_auto_retry_disable
     fake_acc_service.get_active_account.side_effect = lambda: SimpleNamespace(
         id=current["acc_id"], email=f"{current['acc_id']}@example.com", auth_user="0"
     )
-    fake_acc_service.resolve_account_for_auth_file.side_effect = lambda af: SimpleNamespace(
-        id="acc-1" if af == "auth1.json" else "acc-2",
-        email="free@example.com" if af == "auth1.json" else "paid@example.com",
-        auth_user="0",
+    fake_acc_service.resolve_account_for_auth_file.side_effect = lambda af: (
+        SimpleNamespace(
+            id="acc-1" if af == "auth1.json" else "acc-2",
+            email="free@example.com" if af == "auth1.json" else "paid@example.com",
+            auth_user="0",
+        )
     )
     monkeypatch.setattr(runtime_state, "account_service", fake_acc_service)
 
@@ -211,9 +223,13 @@ async def test_keepalive_dual_loops_no_spin_on_config_change(
         t_silent = asyncio.create_task(
             cookie_keepalive.silent_browser_keepalive_loop(), name="silent"
         )
-        t_keep = asyncio.create_task(cookie_keepalive.keepalive_loop(), name="keepalive")
+        t_keep = asyncio.create_task(
+            cookie_keepalive.keepalive_loop(), name="keepalive"
+        )
     else:
-        t_keep = asyncio.create_task(cookie_keepalive.keepalive_loop(), name="keepalive")
+        t_keep = asyncio.create_task(
+            cookie_keepalive.keepalive_loop(), name="keepalive"
+        )
         t_silent = asyncio.create_task(
             cookie_keepalive.silent_browser_keepalive_loop(), name="silent"
         )
@@ -254,7 +270,7 @@ def test_docker_entrypoint_and_uvicorn_graceful_timeout():
     entrypoint = (REPO_ROOT / "docker-entrypoint.sh").read_text(encoding="utf-8")
     assert 'kill -0 "$CHILD_PID"' in entrypoint
     assert "STOP_REQUESTED" in entrypoint
-    assert 'RESTART_EXIT_CODE' in entrypoint
+    assert "RESTART_EXIT_CODE" in entrypoint
 
     app_py = (REPO_ROOT / "src" / "aistudio_api" / "api" / "app.py").read_text(
         encoding="utf-8"
@@ -265,7 +281,7 @@ def test_docker_entrypoint_and_uvicorn_graceful_timeout():
 
 def test_start_sh_does_not_force_default_host_port_over_dotenv():
     script = (REPO_ROOT / "start.sh").read_text(encoding="utf-8")
-    assert 'SERVER_ARGS=()' in script
+    assert "SERVER_ARGS=()" in script
     assert 'SERVER_ARGS+=(--host "$HOST")' in script
     assert 'SERVER_ARGS+=(--port "$PORT")' in script
     # Must NOT unconditionally pass --host "${HOST}" --port "${PORT}"
@@ -836,7 +852,9 @@ async def test_responses_true_stream_empty_emits_fallback_text():
     )
     raw_chunks: list[str] = []
     async for chunk in resp.body_iterator:
-        raw_chunks.append(chunk.decode("utf-8") if isinstance(chunk, bytes) else str(chunk))
+        raw_chunks.append(
+            chunk.decode("utf-8") if isinstance(chunk, bytes) else str(chunk)
+        )
     full_sse = "".join(raw_chunks)
 
     assert "event: response.output_text.delta" in full_sse
@@ -892,7 +910,9 @@ async def test_responses_fake_stream_empty_emits_fallback_text(
     )
     raw_chunks: list[str] = []
     async for chunk in resp.body_iterator:
-        raw_chunks.append(chunk.decode("utf-8") if isinstance(chunk, bytes) else str(chunk))
+        raw_chunks.append(
+            chunk.decode("utf-8") if isinstance(chunk, bytes) else str(chunk)
+        )
     full_sse = "".join(raw_chunks)
     assert EMPTY_FALLBACK_TEXT in full_sse
     assert "event: response.completed" in full_sse

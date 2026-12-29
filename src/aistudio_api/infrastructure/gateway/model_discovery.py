@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
@@ -147,7 +148,13 @@ def infer_thinking_levels_for_model(model_id: str) -> tuple[list[str], str | Non
         )
     ):
         return [], None
-    if "live" in lowered and "extended-thinking" not in lowered and "3.1-flash-live" not in lowered and "live-duplex" not in lowered and lowered not in ("gemini-live-1", "gemini-4-live"):
+    if (
+        "live" in lowered
+        and "extended-thinking" not in lowered
+        and "3.1-flash-live" not in lowered
+        and "live-duplex" not in lowered
+        and lowered not in ("gemini-live-1", "gemini-4-live")
+    ):
         return [], None
 
     # 已知支持思考档位的生图模型
@@ -161,7 +168,11 @@ def infer_thinking_levels_for_model(model_id: str) -> tuple[list[str], str | Non
         return ["minimal", "low", "medium", "high", "xhigh"], "high"
     if "gemini-4-neon" in lowered or "gemini-4-hydrogen" in lowered:
         return ["low", "medium", "high", "xhigh"], "high"
-    if "gemini-4-carbon" in lowered or "gemini-4-argon" in lowered or "gemini-4" in lowered:
+    if (
+        "gemini-4-carbon" in lowered
+        or "gemini-4-argon" in lowered
+        or "gemini-4" in lowered
+    ):
         return ["low", "medium", "high"], "medium"
 
     # Gemma 4 系列（上游仅支持 minimal 与 high）
@@ -182,7 +193,11 @@ def infer_thinking_levels_for_model(model_id: str) -> tuple[list[str], str | Non
             "gemini-robotics-er-2",
         )
     ):
-        default_lvl = "minimal" if "lite" in lowered else ("high" if "3-flash" in lowered or "robotics" in lowered else "medium")
+        default_lvl = (
+            "minimal"
+            if "lite" in lowered
+            else ("high" if "3-flash" in lowered or "robotics" in lowered else "medium")
+        )
         return ["minimal", "low", "medium", "high"], default_lvl
     if "gemini-3-pro" in lowered and "3.1" not in lowered:
         return ["low", "high"], "high"
@@ -491,6 +506,7 @@ class ModelDiscoveryService:
         self._quota_family_map: dict[str, str] = {}
         self._quota_family_members: dict[str, list[str]] = {}
         self._lock = asyncio.Lock()
+        self._cache_epoch: int = 0
         self._bg_refresh_task: asyncio.Task[None] | None = None
         self._bg_refresh_min_interval: float = 60.0
         self._last_bg_refresh_at: float = 0.0
@@ -537,6 +553,7 @@ class ModelDiscoveryService:
         else:
             # 账号增删/等级变更/启停/解除验证：重置冷却，确保下次立即刷新
             self._last_bg_refresh_at = 0.0
+        self._cache_epoch += 1
         self._last_fetched_at = 0.0
         self._is_fallback = False
         self._last_error = None
@@ -568,7 +585,9 @@ class ModelDiscoveryService:
                 old_aliases = existing.get("aliases")
                 new_aliases = item.get("aliases")
                 if isinstance(new_aliases, list) and new_aliases:
-                    combined = list(old_aliases) if isinstance(old_aliases, list) else []
+                    combined = (
+                        list(old_aliases) if isinstance(old_aliases, list) else []
+                    )
                     for alias in new_aliases:
                         if alias not in combined:
                             combined.append(alias)
@@ -589,7 +608,10 @@ class ModelDiscoveryService:
                     and item["supportedThinkingLevels"]
                 ):
                     merged_lvls = decode_list_models_thinking_levels(
-                        [*existing["supportedThinkingLevels"], *item["supportedThinkingLevels"]]
+                        [
+                            *existing["supportedThinkingLevels"],
+                            *item["supportedThinkingLevels"],
+                        ]
                     )
                     if merged_lvls:
                         existing["supportedThinkingLevels"] = merged_lvls
@@ -598,11 +620,12 @@ class ModelDiscoveryService:
                     and item.get("defaultThinkingLevel") is not None
                 ):
                     existing["defaultThinkingLevel"] = item["defaultThinkingLevel"]
-                if (
-                    not existing.get("defaultThinkingLevelName")
-                    and item.get("defaultThinkingLevelName")
+                if not existing.get("defaultThinkingLevelName") and item.get(
+                    "defaultThinkingLevelName"
                 ):
-                    existing["defaultThinkingLevelName"] = item["defaultThinkingLevelName"]
+                    existing["defaultThinkingLevelName"] = item[
+                        "defaultThinkingLevelName"
+                    ]
                 if not existing.get("thinkingLevelMetadataKnown") and item.get(
                     "thinkingLevelMetadataKnown"
                 ):
@@ -710,11 +733,10 @@ class ModelDiscoveryService:
             acc_tier = str(getattr(acc, "tier", "Free") or "Free")
             _add(acc_tier, acc_cookies, str(acc.auth_user or "0"), acc.id)
 
-        ordered_groups = sorted(
+        return sorted(
             grouped.items(),
             key=lambda item: -tier_rank.get(item[0], 0),
         )
-        return ordered_groups
 
     def _collect_discovery_credentials(
         self, session: GatewaySession | None
@@ -815,7 +837,9 @@ class ModelDiscoveryService:
 
     async def _run_tier_discovery(
         self,
-        tier_groups: list[tuple[str, list[tuple[dict[str, str], str, str, str | None]]]],
+        tier_groups: list[
+            tuple[str, list[tuple[dict[str, str], str, str, str | None]]]
+        ],
     ) -> tuple[
         list[list[dict[str, object]]],
         tuple[dict[str, str], str, str] | None,
@@ -834,12 +858,17 @@ class ModelDiscoveryService:
         failed_401_sessions: set[str] = set()
 
         for t_key, cands in tier_groups:
-            _, res, ok_cred, err, saw_401, acc_401_ids = (
-                await self._fetch_tier_with_failover(
-                    t_key,
-                    cands,
-                    failed_401_sessions=failed_401_sessions,
-                )
+            (
+                _,
+                res,
+                ok_cred,
+                err,
+                saw_401,
+                acc_401_ids,
+            ) = await self._fetch_tier_with_failover(
+                t_key,
+                cands,
+                failed_401_sessions=failed_401_sessions,
             )
             if res:
                 batches.append(res)
@@ -854,7 +883,14 @@ class ModelDiscoveryService:
                     for aid in acc_401_ids:
                         if aid not in failed_401_ids:
                             failed_401_ids.append(aid)
-        return batches, first_ok_cred, failed_tiers, tier_errors, any_401, failed_401_ids
+        return (
+            batches,
+            first_ok_cred,
+            failed_tiers,
+            tier_errors,
+            any_401,
+            failed_401_ids,
+        )
 
     def _schedule_background_refresh(
         self, *, session: GatewaySession | None = None
@@ -903,11 +939,7 @@ class ModelDiscoveryService:
             and (now - self._last_bg_refresh_at) < self._bg_refresh_min_interval
         ):
             return self._cached_models
-        if (
-            not force_refresh
-            and not self._is_fallback
-            and self._cached_models
-        ):
+        if not force_refresh and not self._is_fallback and self._cached_models:
             if now - self._last_fetched_at < self._cache_ttl:
                 return self._cached_models
             # Stale-While-Revalidate: 已有真实上游模型缓存且非显式强制刷新时，
@@ -925,7 +957,8 @@ class ModelDiscoveryService:
                 and self._cached_models
                 and cookies is None
                 and self._last_bg_refresh_at > 0
-                and (now_locked - self._last_bg_refresh_at) < self._bg_refresh_min_interval
+                and (now_locked - self._last_bg_refresh_at)
+                < self._bg_refresh_min_interval
             ):
                 return self._cached_models
             if (
@@ -937,6 +970,7 @@ class ModelDiscoveryService:
                 return self._cached_models
 
             # 1. 按订阅等级分组拉取，每档内首个账号失效自动顺延尝试同档其他账号
+            fetch_epoch = self._cache_epoch
             self._last_error = None
             self._last_status_code = None
             self._failed_tiers = []
@@ -962,9 +996,11 @@ class ModelDiscoveryService:
                 # 复用统一的防风控 401 自动续票协调器（最多两轮：纯本地同步 -> 若仍 401 则解耦升级至静默刷新/新建 PG 标签页）
                 if not cookies and any_401 and (not batches or failed_tiers):
                     for _recovery_round in range(2):
-                        recovered, needs_login, stage = (
-                            await self._try_recover_401_via_extension(failed_401_ids)
-                        )
+                        (
+                            recovered,
+                            needs_login,
+                            stage,
+                        ) = await self._try_recover_401_via_extension(failed_401_ids)
                         if not recovered:
                             break
                         reloaded_groups = self._collect_discovery_credentials_by_tier(
@@ -1034,9 +1070,16 @@ class ModelDiscoveryService:
                             )
                     self._cached_models = models
                     now_done = time.time()
-                    self._last_fetched_at = now_done
-                    if cookies is None:
-                        self._last_bg_refresh_at = now_done
+                    if self._cache_epoch != fetch_epoch:
+                        # 拉取期间发生了并发 invalidate_cache（如导入了新 Pro 账号），
+                        # 保留结果供本次返回，但清零时间戳确保下一次请求立即重新发现最新模型列表。
+                        self._last_fetched_at = 0.0
+                        if cookies is None:
+                            self._last_bg_refresh_at = 0.0
+                    else:
+                        self._last_fetched_at = now_done
+                        if cookies is None:
+                            self._last_bg_refresh_at = now_done
                     self._is_fallback = False
                     logger.info(
                         "已更新上游模型列表: count=%d (sources=%d, failed_tiers=%s)",
@@ -1055,10 +1098,14 @@ class ModelDiscoveryService:
                             logger.debug("拉取配额分组列表失败: %s", qe)
                     return models
             if cookies is None:
-                self._last_bg_refresh_at = time.time()
+                self._last_bg_refresh_at = (
+                    0.0 if self._cache_epoch != fetch_epoch else time.time()
+                )
             if not self._cached_models or self._is_fallback:
                 self._cached_models = [dict(m) for m in _FALLBACK_MODELS]
-                self._last_fetched_at = time.time()
+                self._last_fetched_at = (
+                    0.0 if self._cache_epoch != fetch_epoch else time.time()
+                )
                 self._is_fallback = True
 
             return self._cached_models
@@ -1207,7 +1254,9 @@ class ModelDiscoveryService:
         if not bucket:
             return set()
         now = time.time()
-        expired = [k for k, ts in bucket.items() if (now - ts) > self._rejected_thinking_ttl]
+        expired = [
+            k for k, ts in bucket.items() if (now - ts) > self._rejected_thinking_ttl
+        ]
         for k in expired:
             bucket.pop(k, None)
         if not bucket:
@@ -1239,7 +1288,11 @@ class ModelDiscoveryService:
         - 最后剔除运行期被动观察到被上游 400 拒绝的思考档位。
         """
         clean = (model_id or "").strip().removeprefix("models/")
-        info = model_info if isinstance(model_info, Mapping) else self.get_cached_model_info(clean)
+        info = (
+            model_info
+            if isinstance(model_info, Mapping)
+            else self.get_cached_model_info(clean)
+        )
 
         levels: list[str] = []
         default_lvl: str | None = None
@@ -1255,17 +1308,15 @@ class ModelDiscoveryService:
 
             if isinstance(raw_supported, (list, tuple)):
                 levels = decode_list_models_thinking_levels(raw_supported)
-                default_lvl = (
-                    decode_list_models_thinking_level(raw_def_name)
-                    or decode_list_models_thinking_level(raw_def_int)
-                )
+                default_lvl = decode_list_models_thinking_level(
+                    raw_def_name
+                ) or decode_list_models_thinking_level(raw_def_int)
                 source = "upstream" if meta_known else "fallback"
             elif isinstance(raw_ints, (list, tuple)) and raw_ints:
                 levels = decode_list_models_thinking_levels(raw_ints)
-                default_lvl = (
-                    decode_list_models_thinking_level(raw_def_name)
-                    or decode_list_models_thinking_level(raw_def_int)
-                )
+                default_lvl = decode_list_models_thinking_level(
+                    raw_def_name
+                ) or decode_list_models_thinking_level(raw_def_int)
                 source = "upstream" if meta_known else "fallback"
             elif meta_known:
                 if 35 in cap_codes and 52 not in cap_codes:
@@ -1273,10 +1324,9 @@ class ModelDiscoveryService:
                     levels = ["low", "medium", "high"]
                 else:
                     levels = []
-                default_lvl = (
-                    decode_list_models_thinking_level(raw_def_name)
-                    or decode_list_models_thinking_level(raw_def_int)
-                )
+                default_lvl = decode_list_models_thinking_level(
+                    raw_def_name
+                ) or decode_list_models_thinking_level(raw_def_int)
                 source = "upstream"
             else:
                 levels, default_lvl = infer_thinking_levels_for_model(clean)
@@ -1524,16 +1574,17 @@ class ModelDiscoveryService:
                 failed_proxy=current_proxy
             )
             if changed:
+                from aistudio_api.infrastructure.waa.daemon import (
+                    redact_proxy_for_log,
+                    sync_signer_proxy,
+                )
+
                 logger.info(
                     "ListModels 网络异常，检测到代理变更(%s)，自动重试一次",
-                    new_proxy or "直连/TUN",
+                    redact_proxy_for_log(new_proxy),
                 )
-                try:
-                    from aistudio_api.infrastructure.waa.daemon import sync_signer_proxy
-
+                with contextlib.suppress(Exception):
                     await sync_signer_proxy(new_proxy)
-                except Exception:
-                    pass
                 return await _run_with_proxy(new_proxy)
             raise first_err
 
@@ -1554,7 +1605,6 @@ class ModelDiscoveryService:
             include_visit_id=True,
         )
         from aistudio_api.config import settings
-
         from aistudio_api.infrastructure.gateway.ssl_context import (
             get_shared_ssl_context,
         )
@@ -1691,8 +1741,14 @@ class ModelDiscoveryService:
                     default_thinking_level = t_cfg[5]
                 if len(t_cfg) > 6:
                     thinking_levels = _extract_int_list(t_cfg[6])
-            supported_thinking_levels = decode_list_models_thinking_levels(thinking_levels)
-            if not supported_thinking_levels and 35 in capability_codes and 52 not in capability_codes:
+            supported_thinking_levels = decode_list_models_thinking_levels(
+                thinking_levels
+            )
+            if (
+                not supported_thinking_levels
+                and 35 in capability_codes
+                and 52 not in capability_codes
+            ):
                 supported_thinking_levels = ["low", "medium", "high"]
             default_thinking_level_name = decode_list_models_thinking_level(
                 default_thinking_level
@@ -1771,11 +1827,23 @@ class ModelDiscoveryService:
             )
 
             default_in_limit, default_out_limit = resolve_model_token_limits(model_id)
-            norm_in_limit = int(input_token_limit) if int(input_token_limit) > 0 else default_in_limit
-            if is_image and "nano-banana-2.1" not in model_id.lower() and norm_in_limit > default_in_limit:
+            norm_in_limit = (
+                int(input_token_limit)
+                if int(input_token_limit) > 0
+                else default_in_limit
+            )
+            if (
+                is_image
+                and "nano-banana-2.1" not in model_id.lower()
+                and norm_in_limit > default_in_limit
+            ):
                 # MakerSuite 对生图模型强制限制输入上限（例如 65,536），同步对齐以避免客户端超限报 400
                 norm_in_limit = default_in_limit
-            norm_out_limit = int(output_token_limit) if int(output_token_limit) > 0 else default_out_limit
+            norm_out_limit = (
+                int(output_token_limit)
+                if int(output_token_limit) > 0
+                else default_out_limit
+            )
             category = "flagship"
             if "createDecision" in supported_methods or "decision" in model_id:
                 category = "decision"

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 
 #include "js/Date.h"
 
@@ -59,10 +60,23 @@ static double CyclesPerMillisecond() {
     if (!waited) {
       Sleep(2);
     }
-    unsigned long long elapsed = __rdtsc() - counter;
+    unsigned long long ended = __rdtsc();
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
-    if (ms <= 0) ms = 2.0;
-    return double(elapsed) / ms;
+    double rate = 0.0;
+    if (ended > counter && ms > 0.0) {
+      unsigned long long elapsed = ended - counter;
+      rate = double(elapsed) / ms;
+    }
+    if (!(rate > 0.0) || !std::isfinite(rate)) {
+      LARGE_INTEGER freq{};
+      if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
+        rate = double(freq.QuadPart) / 1000.0;
+      }
+      if (!(rate > 0.0) || !std::isfinite(rate)) {
+        rate = 1000000.0;
+      }
+    }
+    return rate;
   }();
   return value;
 }
@@ -85,8 +99,12 @@ static double ShiftedTime(double microseconds, JS::RTPCallerTypeToken, JSContext
   return microseconds + (mz_clock() - mz_now()) * 1000;
 }
 
-// mz_clock_realm 注册全局时间精度回调并为目标 Realm 设置调用方标记以启用 Date 时钟平移
-void mz_clock_realm(JS::RealmOptions& options) {
+// mz_clock_init 在 mz_init 单次初始化期间注册全局时间精度回调
+void mz_clock_init(void) {
   JS::SetReduceMicrosecondTimePrecisionCallback(ShiftedTime);
+}
+
+// mz_clock_realm 为目标 Realm 设置调用方标记以启用 Date 时钟平移
+void mz_clock_realm(JS::RealmOptions& options) {
   options.behaviors().setReduceTimerPrecisionCallerType(JS::RTPCallerTypeToken{0});
 }

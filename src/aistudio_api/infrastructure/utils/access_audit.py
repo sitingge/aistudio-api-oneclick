@@ -20,9 +20,13 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any, Literal
 
+from aistudio_api.infrastructure.utils.common import atomic_write_text
+
 Decision = Literal["blocked", "allowed"]
 
-_CAPACITY = max(50, min(5000, int(os.getenv("AISTUDIO_ACCESS_AUDIT_BUFFER", "500") or 500)))
+_CAPACITY = max(
+    50, min(5000, int(os.getenv("AISTUDIO_ACCESS_AUDIT_BUFFER", "500") or 500))
+)
 _SESSION_AUDIT_WINDOW_SECONDS = 1800.0
 _BLOCKED_BURST_SECONDS = 2.0
 
@@ -135,7 +139,9 @@ def _ensure_loaded_locked() -> None:
     if path is None or not path.is_file():
         return
     try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[-_CAPACITY:]
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[
+            -_CAPACITY:
+        ]
     except Exception:
         return
     for line in lines:
@@ -153,18 +159,27 @@ def _ensure_loaded_locked() -> None:
                 _totals[dec] += 1
 
 
-def _append_persisted(record: dict[str, Any]) -> None:
+def _append_persisted_locked(record: dict[str, Any]) -> None:
     path = _resolve_persist_path()
     if path is None:
         return
     try:
         raw_line = json.dumps(record, ensure_ascii=False, default=str)
         safe_line = _safe_utf8(raw_line)
-        with path.open("a", encoding="utf-8", errors="replace") as fh:
-            fh.write(safe_line + "\n")
+        if os.name != "nt":
+            fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8", errors="replace") as fh:
+                fh.write(safe_line + "\n")
+            with suppress(OSError):
+                path.chmod(0o600)
+        else:
+            with path.open("a", encoding="utf-8", errors="replace") as fh:
+                fh.write(safe_line + "\n")
         if path.stat().st_size > 8 * 1024 * 1024:
-            keep = path.read_text(encoding="utf-8", errors="replace").splitlines()[-_CAPACITY:]
-            path.write_text("\n".join(keep) + "\n", encoding="utf-8", errors="replace")
+            keep = path.read_text(encoding="utf-8", errors="replace").splitlines()[
+                -_CAPACITY:
+            ]
+            atomic_write_text(path, "\n".join(keep) + "\n", mode=0o600)
     except Exception:
         return
 
@@ -212,7 +227,9 @@ def record_access_event(
     norm_decision: Decision = "blocked" if decision == "blocked" else "allowed"
 
     # 0) 扩展长轮询心跳（GET /pool/extension/wait）正常通过时不写入审计日志，彻底避免后台心跳刷屏
-    if norm_decision == "allowed" and _is_silent_allowed_admin_path(clean_scope, clean_method, clean_path):
+    if norm_decision == "allowed" and _is_silent_allowed_admin_path(
+        clean_scope, clean_method, clean_path
+    ):
         return {
             "id": "",
             "ts": now_ts,
@@ -237,10 +254,16 @@ def record_access_event(
 
         # 1) 后台只读轮询（GET /stats、/pool/*、/system/update/check 等）在同一 IP+身份的 30 分钟会话窗口内
         #    仅保留首次通过记录，不反复新增行也不刷出 ×20 / ×200 计数；写操作、API 调用与拦截永远立即完整记录。
-        if norm_decision == "allowed" and _is_quiet_admin_poll(clean_scope, clean_method, clean_path):
+        if norm_decision == "allowed" and _is_quiet_admin_poll(
+            clean_scope, clean_method, clean_path
+        ):
             poll_key = (clean_ip, clean_identity, clean_scope)
             prev = _last_poll_entry.get(poll_key)
-            if prev is not None and (now_ts - float(prev.get("ts") or 0.0)) < _SESSION_AUDIT_WINDOW_SECONDS:
+            if (
+                prev is not None
+                and (now_ts - float(prev.get("ts") or 0.0))
+                < _SESSION_AUDIT_WINDOW_SECONDS
+            ):
                 prev["last_path"] = clean_path
                 return dict(prev)
 
@@ -248,7 +271,10 @@ def record_access_event(
         if norm_decision == "blocked":
             burst_key = (clean_ip, clean_path, clean_code, int(status))
             prev_b = _last_blocked_burst.get(burst_key)
-            if prev_b is not None and (now_ts - float(prev_b.get("ts") or 0.0)) < _BLOCKED_BURST_SECONDS:
+            if (
+                prev_b is not None
+                and (now_ts - float(prev_b.get("ts") or 0.0)) < _BLOCKED_BURST_SECONDS
+            ):
                 prev_b["ts"] = now_ts
                 prev_b["time"] = now_str
                 prev_b["repeat_count"] = int(prev_b.get("repeat_count") or 1) + 1
@@ -274,16 +300,20 @@ def record_access_event(
         _buffer.append(record)
         _totals[norm_decision] = _totals.get(norm_decision, 0) + 1
 
-        if norm_decision == "allowed" and _is_quiet_admin_poll(clean_scope, clean_method, clean_path):
+        if norm_decision == "allowed" and _is_quiet_admin_poll(
+            clean_scope, clean_method, clean_path
+        ):
             if len(_last_poll_entry) > 500:
                 _last_poll_entry.clear()
             _last_poll_entry[(clean_ip, clean_identity, clean_scope)] = record
         elif norm_decision == "blocked":
             if len(_last_blocked_burst) > 500:
                 _last_blocked_burst.clear()
-            _last_blocked_burst[(clean_ip, clean_path, clean_code, int(status))] = record
+            _last_blocked_burst[(clean_ip, clean_path, clean_code, int(status))] = (
+                record
+            )
 
-    _append_persisted(record)
+        _append_persisted_locked(record)
     return dict(record)
 
 
@@ -305,7 +335,9 @@ def list_access_events(
 
     scope_filter = (scope or "").strip().lower()
     if scope_filter and scope_filter != "all":
-        items = [it for it in items if str(it.get("scope") or "").lower() == scope_filter]
+        items = [
+            it for it in items if str(it.get("scope") or "").lower() == scope_filter
+        ]
 
     kw = (query or "").strip().lower()
     if kw:
@@ -315,7 +347,17 @@ def list_access_events(
             if kw
             in " ".join(
                 str(it.get(k) or "")
-                for k in ("client_ip", "ip_source", "path", "method", "code", "reason", "identity", "time", "status")
+                for k in (
+                    "client_ip",
+                    "ip_source",
+                    "path",
+                    "method",
+                    "code",
+                    "reason",
+                    "identity",
+                    "time",
+                    "status",
+                )
             ).lower()
         ]
 
@@ -350,10 +392,10 @@ def clear_access_events() -> int:
         _totals["allowed"] = 0
         _last_poll_entry.clear()
         _last_blocked_burst.clear()
-    path = _resolve_persist_path()
-    if path is not None and path.is_file():
-        with suppress(OSError):
-            path.write_text("", encoding="utf-8")
+        path = _resolve_persist_path()
+        if path is not None and path.is_file():
+            with suppress(OSError):
+                atomic_write_text(path, "", mode=0o600)
     return count
 
 

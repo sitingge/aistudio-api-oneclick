@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -16,6 +17,8 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
 )
+
+var errWorkerPoolClosed = errors.New("WAA WorkerPool 已关闭")
 
 // maxWorkerAge 限定热 Worker 的最长复用时长：常驻数小时后，官网构建号与 visitId 会老化，
 // 继续复用只会签出 403 的旧快照，因此超龄后回收并重新冷启动加载最新页面与 VM。
@@ -38,6 +41,7 @@ type workerEntry struct {
 	mu               sync.Mutex
 	workerMu         sync.RWMutex
 	worker           poolWorker
+	inUse            int
 	inputFingerprint string
 	inputCookies     map[cookieIdentity][]fingerprintCookie
 	statePath        string
@@ -61,6 +65,7 @@ func (entry *workerEntry) setWorker(worker poolWorker) {
 
 type WorkerPool struct {
 	mu       sync.RWMutex
+	closed   bool
 	entries  map[string]*workerEntry
 	stateDir string
 	proxy    string
@@ -81,7 +86,7 @@ func NewWorkerPool(stateDir, proxy, locale, timezone string) *WorkerPool {
 }
 
 func createNativeWorker(ctx context.Context, key string, opts camoufoxnative.Options, state aistudio.StorageState) (poolWorker, error) {
-	if err := os.MkdirAll(filepath.Dir(opts.StorageStatePath), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(opts.StorageStatePath), 0o700); err != nil {
 		return nil, fmt.Errorf("创建账户状态目录失败: %w", err)
 	}
 	if err := aistudio.WriteStorageState(opts.StorageStatePath, state); err != nil {
@@ -96,6 +101,7 @@ func createNativeWorker(ctx context.Context, key string, opts camoufoxnative.Opt
 
 func (p *WorkerPool) CloseAll() {
 	p.mu.Lock()
+	p.closed = true
 	entries := make([]*workerEntry, 0, len(p.entries))
 	for _, entry := range p.entries {
 		entries = append(entries, entry)
@@ -161,10 +167,14 @@ func (p *WorkerPool) getEntry(key string) *workerEntry {
 func (p *WorkerPool) evictExpiredEntries(excludeKey string) {
 	now := time.Now()
 	p.mu.RLock()
+	if p.closed {
+		p.mu.RUnlock()
+		return
+	}
 	staleKeys := make([]string, 0, len(p.entries))
 	staleEntries := make([]*workerEntry, 0, len(p.entries))
 	for k, entry := range p.entries {
-		if k == excludeKey {
+		if k == excludeKey || entry.inUse > 0 {
 			continue
 		}
 		staleKeys = append(staleKeys, k)
@@ -180,18 +190,22 @@ func (p *WorkerPool) evictExpiredEntries(excludeKey string) {
 		worker := entry.workerSnapshot()
 		expired := (!entry.createdAt.IsZero() && now.Sub(entry.createdAt) >= maxWorkerAge) ||
 			(worker == nil && !entry.lastUsed.IsZero() && now.Sub(entry.lastUsed) >= maxWorkerAge)
+		evicted := false
 		if expired {
+			p.mu.Lock()
+			if !p.closed && p.entries[key] == entry && entry.inUse == 0 {
+				delete(p.entries, key)
+				evicted = true
+			}
+			p.mu.Unlock()
+		}
+		if evicted {
 			if worker != nil {
 				_ = worker.Close()
 				entry.setWorker(nil)
 			}
 			entry.inputFingerprint = ""
 			entry.inputCookies = nil
-			p.mu.Lock()
-			if p.entries[key] == entry && entry.workerSnapshot() == nil {
-				delete(p.entries, key)
-			}
-			p.mu.Unlock()
 		}
 		entry.mu.Unlock()
 	}
@@ -210,7 +224,14 @@ type workerLease struct {
 }
 
 func (lease *workerLease) Release() {
-	lease.releaseOnce.Do(func() { lease.entry.mu.Unlock() })
+	lease.releaseOnce.Do(func() {
+		lease.pool.mu.Lock()
+		if lease.entry.inUse > 0 {
+			lease.entry.inUse--
+		}
+		lease.pool.mu.Unlock()
+		lease.entry.mu.Unlock()
+	})
 }
 
 func (lease *workerLease) Recreate(ctx context.Context) error {
@@ -279,10 +300,51 @@ func (p *WorkerPool) AcquireWorker(ctx context.Context, rawCookies string, authU
 	}
 	key := accountKeyFromState(state, authUser)
 	p.evictExpiredEntries(key)
-	entry := p.getEntry(key)
-	entry.mu.Lock()
-	if err := ctx.Err(); err != nil {
+
+	var entry *workerEntry
+	for {
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			return nil, errWorkerPoolClosed
+		}
+		entry = p.entries[key]
+		if entry == nil {
+			entry = &workerEntry{}
+			p.entries[key] = entry
+		}
+		entry.inUse++
+		p.mu.Unlock()
+
+		entry.mu.Lock()
+
+		p.mu.Lock()
+		valid := !p.closed && p.entries[key] == entry
+		if !valid {
+			if entry.inUse > 0 {
+				entry.inUse--
+			}
+			closed := p.closed
+			p.mu.Unlock()
+			entry.mu.Unlock()
+			if closed {
+				return nil, errWorkerPoolClosed
+			}
+			continue
+		}
+		p.mu.Unlock()
+		break
+	}
+	releaseOnError := func() {
+		p.mu.Lock()
+		if entry.inUse > 0 {
+			entry.inUse--
+		}
+		p.mu.Unlock()
 		entry.mu.Unlock()
+	}
+	if err := ctx.Err(); err != nil {
+		releaseOnError()
 		return nil, err
 	}
 
@@ -332,7 +394,7 @@ func (p *WorkerPool) AcquireWorker(ctx context.Context, rawCookies string, authU
 	}
 	worker, err := p.initializeWorker(ctx, entry, key, lease.options, state, inputFingerprint)
 	if err != nil {
-		entry.mu.Unlock()
+		releaseOnError()
 		return nil, err
 	}
 	lease.worker, lease.poolState = worker, "cold"

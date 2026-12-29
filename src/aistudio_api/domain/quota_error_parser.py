@@ -114,7 +114,12 @@ def _parse_natural_duration_seconds(text: str) -> tuple[float | None, bool]:
 def _get_jspb_field(data: object, field_no: int) -> object:
     """Helper to access 1-based Protobuf field from JSPB list or dict representation."""
     if isinstance(data, dict):
-        return data.get(field_no) or data.get(str(field_no))
+        if field_no in data and data[field_no] is not None:
+            return data[field_no]
+        str_key = str(field_no)
+        if str_key in data and data[str_key] is not None:
+            return data[str_key]
+        return None
     if isinstance(data, list):
         if not data:
             return None
@@ -126,7 +131,12 @@ def _get_jspb_field(data: object, field_no: int) -> object:
             if val is not None:
                 return val
         if has_sparse_tail and isinstance(data[-1], dict):
-            return data[-1].get(field_no) or data[-1].get(str(field_no))
+            tail = data[-1]
+            if field_no in tail and tail[field_no] is not None:
+                return tail[field_no]
+            str_key = str(field_no)
+            if str_key in tail and tail[str_key] is not None:
+                return tail[str_key]
     return None
 
 
@@ -203,9 +213,13 @@ def _extract_grpc_details(raw_response: str) -> tuple[float | None, dict[str, st
                         payload, _FIELD_VIOLATIONS_CONTAINER
                     )
                     if field_violations is not None:
+                        raw_violations = _get_jspb_field(
+                            field_violations, _FIELD_VIOLATION_SUBJECT
+                        )
                         violations = (
-                            _get_jspb_field(field_violations, _FIELD_VIOLATION_SUBJECT)
-                            or field_violations
+                            raw_violations
+                            if raw_violations is not None
+                            else field_violations
                         )
                         if isinstance(violations, list):
                             for viol in violations:

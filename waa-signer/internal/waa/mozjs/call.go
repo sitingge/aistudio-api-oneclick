@@ -9,15 +9,20 @@ import "C"
 import (
 	"errors"
 	"log/slog"
+	"math"
 	"unsafe"
 )
 
 // fromC 把 mz_value 转为 Value 并释放其字符串
 func fromC(value *C.mz_value) Value {
 	result := Value{Kind: Kind(value.kind), Bool: bool(value.boolean), Number: float64(value.number), Handle: Handle(value.handle)}
-	if result.Kind == KindString {
-		result.String = C.GoStringN(value.str, C.int(value.len))
-		C.mz_free(unsafe.Pointer(value.str))
+	if result.Kind == KindString && value.str != nil {
+		defer C.mz_free(unsafe.Pointer(value.str))
+		if value.len <= math.MaxInt32 {
+			result.String = C.GoStringN(value.str, C.int(value.len))
+		} else {
+			slog.Error("mozjs 字符串长度超过 C.int 上限", "len", uint64(value.len))
+		}
 	}
 	return result
 }
@@ -104,6 +109,13 @@ func (call *Call) ArgBytes(index int) ([]byte, bool) {
 		return nil, false
 	}
 	defer C.mz_free(unsafe.Pointer(data))
+	if size == 0 {
+		return []byte{}, true
+	}
+	if data == nil || size > math.MaxInt32 {
+		slog.Error("mozjs 二进制参数长度无效或超过上限", "len", uint64(size))
+		return nil, false
+	}
 	return C.GoBytes(unsafe.Pointer(data), C.int(size)), true
 }
 
@@ -156,7 +168,7 @@ func mzGoWakeAsync(id C.uintptr_t) {
 }
 
 //export mzGoNative
-func mzGoNative(id C.uintptr_t, native C.int32_t, raw *C.mz_call) C.bool {
+func mzGoNative(id C.uintptr_t, native C.int32_t, generation C.uint32_t, raw *C.mz_call) C.bool {
 	value, ok := contexts.Load(uintptr(id))
 	if !ok {
 		return false
@@ -170,11 +182,12 @@ func mzGoNative(id C.uintptr_t, native C.int32_t, raw *C.mz_call) C.bool {
 		call.throw("Error", "invalid native function slot")
 		return false
 	}
-	fn := context.natives[native]
-	if fn == nil {
+	entry := context.natives[native]
+	if entry.fn == nil || entry.gen == 0 || entry.gen != uint32(generation) {
+		// 代际失效或已释放槽位的残留回调安全忽略，阻断跨 VM 误调
 		return true
 	}
-	if err := fn(call); err != nil {
+	if err := entry.fn(call); err != nil {
 		var thrown *ThrowError
 		if errors.As(err, &thrown) {
 			call.throw(thrown.Type, thrown.Message)

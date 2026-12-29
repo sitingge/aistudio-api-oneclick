@@ -69,6 +69,11 @@ extern "C" uint32_t mz_global_new(mz_context* mz, uint32_t same, const char* tim
     Capture(mz);
     return 0;
   }
+  uint64_t ownerVM = mz->activeVMID.load(std::memory_order_acquire);
+  if (ownerVM != 0) {
+    mz->liveVMs.insert(ownerVM);
+    JS::SetReservedSlot(global, JSCLASS_GLOBAL_SLOT_COUNT + 7, JS::DoubleValue(static_cast<double>(ownerVM)));
+  }
   JSAutoRealm ar(cx, global);
   JS_FireOnNewGlobalObject(cx, global);
   return Keep(mz, JS::ObjectValue(*global));
@@ -82,6 +87,7 @@ extern "C" void mz_set_non_live(mz_context* mz, uint32_t global) {
   JSObject* obj = &val.toObject();
   if (JS::GetClass(obj) == &WindowClass) {
     ClearWindowSlots(obj);
+    SetWindowFastFlag(obj, FAST_FLAG_NON_LIVE);
   }
   if (JS::Realm* realm = JS::GetObjectRealmOrNull(obj)) {
     JS::SetRealmNonLive(realm);
@@ -280,17 +286,21 @@ extern "C" bool mz_parse_json(mz_context* mz, uint32_t global, const char* json,
   return true;
 }
 
-// GoTrampoline 把原生调用转给 Go，函数保留槽 0 为 Go 原生函数编号
+// GoTrampoline 把原生调用转给 Go，函数保留槽 0 为 Go 原生函数编号，槽 1 为单调递增代际号
 static bool GoTrampoline(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
-  int32_t native = js::GetFunctionNativeReserved(&args.callee(), 0).toInt32();
+  JSObject* callee = &args.callee();
+  int32_t native = js::GetFunctionNativeReserved(callee, 0).toInt32();
+  JS::Value genVal = js::GetFunctionNativeReserved(callee, 1);
+  uint32_t generation = genVal.isInt32() ? static_cast<uint32_t>(genVal.toInt32()) : 0;
   auto* mz = static_cast<mz_context*>(JS_GetContextPrivate(cx));
   mz_call call{cx, &args, mz};
   args.rval().setUndefined();
-  return mzGoNative(mz->id, native, &call);
+  return mzGoNative(mz->id, native, generation, &call);
 }
 
-extern "C" uint32_t mz_new_function(mz_context* mz, uint32_t global, const char* name, uint32_t nargs, int32_t native) {
+extern "C" uint32_t mz_new_function(mz_context* mz, uint32_t global, const char* name, uint32_t nargs, int32_t native,
+                                    uint32_t generation) {
   JSContext* cx = mz->cx;
   JS::Value targetVal = Slot(mz, global);
   if (!targetVal.isObject()) {
@@ -304,8 +314,10 @@ extern "C" uint32_t mz_new_function(mz_context* mz, uint32_t global, const char*
     Capture(mz);
     return 0;
   }
-  js::SetFunctionNativeReserved(JS_GetFunctionObject(fn), 0, JS::Int32Value(native));
-  return Keep(mz, JS::ObjectValue(*JS_GetFunctionObject(fn)));
+  JSObject* fnObj = JS_GetFunctionObject(fn);
+  js::SetFunctionNativeReserved(fnObj, 0, JS::Int32Value(native));
+  js::SetFunctionNativeReserved(fnObj, 1, JS::Int32Value(static_cast<int32_t>(generation)));
+  return Keep(mz, JS::ObjectValue(*fnObj));
 }
 
 extern "C" void mz_set_trusted_types(mz_context* mz, uint32_t registry, bool block_strings) {
@@ -492,6 +504,9 @@ extern "C" bool mz_after_task(mz_context* mz, uint32_t track, uint32_t notify) {
 extern "C" bool mz_run_timed_call(mz_context* mz, double started, double pace, double limit, uint32_t fn,
                                   uint32_t thisv, const mz_value* args, int argc, uint32_t track, uint32_t notify,
                                   mz_value* out, double* clock_end) {
+  if (out) {
+    memset(out, 0, sizeof(*out));
+  }
   mz_set_clock(started, pace, limit);
   mz_value ignored{};
   bool ok = mz_call_function(mz, fn, thisv, args, argc, out ? out : &ignored);
@@ -500,9 +515,28 @@ extern "C" bool mz_run_timed_call(mz_context* mz, double started, double pace, d
   } else if (!out && ignored.kind == MZ_STRING && ignored.str != nullptr) {
     free(ignored.str);
   }
-  mz_run_jobs(mz);
-  if (!mz_after_task(mz, track, notify) && ok) {
-    ok = false;
+  if (!ok) {
+    CapturedException saved = std::move(mz->exception);
+    mz->exception = CapturedException();
+    mz_run_jobs(mz);
+    mz_after_task(mz, track, notify);
+    if (mz->exception.value) {
+      mz_release(mz, mz->exception.value);
+    }
+    mz->exception = std::move(saved);
+  } else {
+    mz_run_jobs(mz);
+    if (!mz_after_task(mz, track, notify)) {
+      if (out) {
+        if (out->kind == MZ_HANDLE && out->handle != 0) {
+          mz_release(mz, out->handle);
+        } else if (out->kind == MZ_STRING && out->str != nullptr) {
+          free(out->str);
+        }
+        memset(out, 0, sizeof(*out));
+      }
+      ok = false;
+    }
   }
   if (clock_end) {
     *clock_end = mz_clock();
@@ -966,7 +1000,12 @@ static bool HostPromiseResult(JSContext* cx, unsigned argc, JS::Value* vp) {
 
 extern "C" bool mz_install_host_natives(mz_context* mz, uint32_t target) {
   JSContext* cx = mz->cx;
-  JS::RootedObject object(cx, &Slot(mz, target).toObject());
+  JS::Value targetVal = Slot(mz, target);
+  if (!targetVal.isObject()) {
+    SetCapturedError(mz, "target handle is not an object");
+    return false;
+  }
+  JS::RootedObject object(cx, &targetVal.toObject());
   JSAutoRealm ar(cx, object);
   if (!JS_DefineFunction(cx, object, "now", HostNow, 0, 0) || !JS_DefineFunction(cx, object, "taskStarted", HostTaskStarted, 0, 0) ||
       !JS_DefineFunction(cx, object, "kindOf", HostKindOf, 1, 0) ||
@@ -1000,7 +1039,12 @@ extern "C" bool mz_install_host_natives(mz_context* mz, uint32_t target) {
 
 extern "C" bool mz_install_window_natives(mz_context* mz, uint32_t global) {
   JSContext* cx = mz->cx;
-  JS::RootedObject object(cx, &Slot(mz, global).toObject());
+  JS::Value globalVal = Slot(mz, global);
+  if (!globalVal.isObject()) {
+    SetCapturedError(mz, "global handle is not an object");
+    return false;
+  }
+  JS::RootedObject object(cx, &globalVal.toObject());
   JSAutoRealm ar(cx, object);
   unsigned attrs = JSPROP_ENUMERATE;
   if (!JS_DefineFunction(cx, object, "queueMicrotask", QueueMicrotask, 1, attrs) ||

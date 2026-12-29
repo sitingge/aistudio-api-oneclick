@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -15,8 +16,15 @@ from typing import ClassVar
 from aistudio_api.infrastructure.utils.common import atomic_write_json
 
 
-def _atomic_write_json(path: Path, data: object) -> None:
-    atomic_write_json(path, data, compact=True)
+def _chmod_if_posix(path: Path, mode: int) -> None:
+    if os.name != "nt":
+        with contextlib.suppress(OSError):
+            os.chmod(path, mode)
+
+
+def _atomic_write_json(path: Path, data: object, *, mode: int | None = None) -> None:
+    effective_mode = 0o600 if (mode is None and path.name == "auth.json") else mode
+    atomic_write_json(path, data, compact=True, mode=effective_mode)
     try:
         from aistudio_api.infrastructure.account.cookie_parser import (
             invalidate_auth_cookie_cache,
@@ -29,6 +37,32 @@ def _atomic_write_json(path: Path, data: object) -> None:
             invalidate_auth_cookie_cache(path)
     except Exception:
         pass
+
+
+def _read_existing_cookie_domains(auth_path: Path) -> dict[str, str]:
+    existing_domains: dict[str, str] = {}
+    try:
+        raw_disk = json.loads(auth_path.read_text(encoding="utf-8"))
+        for item in raw_disk.get("cookies") or []:
+            if isinstance(item, dict) and item.get("name") and item.get("domain"):
+                existing_domains[str(item["name"])] = str(item["domain"])
+    except Exception:
+        pass
+    return existing_domains
+
+
+def _build_cookie_storage_payload(
+    merged: dict[str, str], existing_domains: dict[str, str]
+) -> dict[str, object]:
+    payload_cookies: list[dict[str, str]] = []
+    for k, v in merged.items():
+        if not v:
+            continue
+        entry: dict[str, str] = {"name": k, "value": v}
+        if k in existing_domains:
+            entry["domain"] = existing_domains[k]
+        payload_cookies.append(entry)
+    return {"cookies": payload_cookies}
 
 
 # 默认搜索路径（与 config.py 保持一致）
@@ -67,7 +101,7 @@ def _resolve_accounts_dir() -> Path:
         return Path(env.strip()).expanduser().resolve()
     data_env = os.getenv("AISTUDIO_DATA_DIR")
     if data_env and data_env.strip():
-        return (Path(data_env.strip()).expanduser().resolve() / "accounts")
+        return Path(data_env.strip()).expanduser().resolve() / "accounts"
     for root in _SEARCH_ROOTS:
         candidate = root / "data" / "accounts"
         if candidate.is_dir():
@@ -260,15 +294,23 @@ class AccountStore:
     def __new__(cls, accounts_dir: Path | None = None) -> AccountStore:
         resolved_dir = (accounts_dir or _resolve_accounts_dir()).resolve()
         with cls._singleton_lock:
-            if resolved_dir not in cls._instances:
+            instance = cls._instances.get(resolved_dir)
+            if instance is None:
                 instance = super().__new__(cls)
+                instance._init_once(resolved_dir)
                 cls._instances[resolved_dir] = instance
-            return cls._instances[resolved_dir]
+            return instance
 
     def __init__(self, accounts_dir: Path | None = None) -> None:
         if getattr(self, "_initialized", False):
             return
-        self._accounts_dir = (accounts_dir or _resolve_accounts_dir()).resolve()
+        resolved_dir = (accounts_dir or _resolve_accounts_dir()).resolve()
+        with self._singleton_lock:
+            if not getattr(self, "_initialized", False):
+                self._init_once(resolved_dir)
+
+    def _init_once(self, resolved_dir: Path) -> None:
+        self._accounts_dir = resolved_dir
         self._registry_path = self._accounts_dir / "registry.json"
         self._presets_path = self._accounts_dir / "presets.json"
         self._registry: Registry | None = None
@@ -279,8 +321,9 @@ class AccountStore:
         self._initialized = True
 
     def _ensure_dirs(self) -> None:
-        """确保目录存在。"""
+        """确保目录存在并收紧 POSIX 权限。"""
         self._accounts_dir.mkdir(parents=True, exist_ok=True)
+        _chmod_if_posix(self._accounts_dir, 0o700)
 
     def _load_registry(self) -> Registry:
         """加载注册表（线程安全）。"""
@@ -397,7 +440,7 @@ class AccountStore:
         return account is not None and (account.cookie_id or "") == (cookie_id or "")
 
     def get_active_account(self) -> AccountMeta | None:
-        """获取当前活跃账号，若未设置或已被禁用则回退到首个可用账号。"""
+        """获取当前活跃账号，若未设置、已禁用或需身份验证则回退到首个健康可用账号。"""
         with self._lock:
             registry = self._load_registry()
             if (
@@ -405,11 +448,15 @@ class AccountStore:
                 and registry.active_account_id in registry.accounts
             ):
                 active = registry.accounts[registry.active_account_id]
-                if active.enabled:
+                if active.enabled and not active.needs_verification:
                     return active
             if registry.accounts:
                 first_enabled = next(
-                    (acc for acc in registry.accounts.values() if acc.enabled),
+                    (
+                        acc
+                        for acc in registry.accounts.values()
+                        if acc.enabled and not acc.needs_verification
+                    ),
                     None,
                 )
                 if first_enabled is not None:
@@ -424,6 +471,14 @@ class AccountStore:
         if account is None:
             return None
         return self._accounts_dir / account.id / "auth.json"
+
+    def clear_active_account(self) -> None:
+        """清除注册表中的活跃账号标记（无健康可用账号时调用）。"""
+        with self._lock:
+            registry = self._load_registry()
+            if registry.active_account_id is not None:
+                registry.active_account_id = None
+                self._save_registry(registry)
 
     def set_active_account(self, account_id: str) -> AccountMeta | None:
         """设置活跃账号，返回账号元数据或 None（如果不存在）。"""
@@ -526,11 +581,16 @@ class AccountStore:
                 created_at=created_at,
                 last_used=now,
                 auth_user=auth_user,
-                cookie_id=cookie_id or (existing_meta.cookie_id if existing_meta else None),
+                cookie_id=cookie_id
+                or (existing_meta.cookie_id if existing_meta else None),
                 tier=resolved_tier,
                 is_trial=final_is_trial,
-                tier_checked_at=existing_meta.tier_checked_at if existing_meta else None,
-                last_rotated_at=existing_meta.last_rotated_at if existing_meta else None,
+                tier_checked_at=existing_meta.tier_checked_at
+                if existing_meta
+                else None,
+                last_rotated_at=existing_meta.last_rotated_at
+                if existing_meta
+                else None,
                 enabled=resolved_enabled,
                 group=resolved_group,
                 notes=resolved_notes,
@@ -542,10 +602,15 @@ class AccountStore:
                 ),
             )
             account_dir.mkdir(parents=True, exist_ok=True)
-            _atomic_write_json(account_dir / "auth.json", storage_state)
+            _chmod_if_posix(account_dir, 0o700)
+            _atomic_write_json(account_dir / "auth.json", storage_state, mode=0o600)
             _atomic_write_json(account_dir / "meta.json", meta.to_dict())
             registry.accounts[safe_id] = meta
-            if registry.active_account_id is None:
+            if (
+                registry.active_account_id is None
+                and meta.enabled
+                and not meta.needs_verification
+            ):
                 registry.active_account_id = safe_id
             self._sync_sibling_cookies_locked(registry, preferred_account_id=safe_id)
             self._save_registry(registry)
@@ -567,7 +632,14 @@ class AccountStore:
             # 从注册表移除
             del registry.accounts[safe_id]
             if registry.active_account_id == safe_id:
-                registry.active_account_id = next(iter(registry.accounts), None)
+                registry.active_account_id = next(
+                    (
+                        aid
+                        for aid, meta in registry.accounts.items()
+                        if meta.enabled and not meta.needs_verification
+                    ),
+                    None,
+                )
             self._save_registry(registry)
         _invalidate_model_discovery_cache()
         return True
@@ -722,12 +794,9 @@ class AccountStore:
                         merged[k] = v
                         updated = True
                 if updated:
-                    payload = {
-                        "cookies": [
-                            {"name": k, "value": v} for k, v in merged.items() if v
-                        ]
-                    }
-                    _atomic_write_json(auth_path, payload)
+                    existing_domains = _read_existing_cookie_domains(auth_path)
+                    payload = _build_cookie_storage_payload(merged, existing_domains)
+                    _atomic_write_json(auth_path, payload, mode=0o600)
                 if max_rotated > 0 and acc.last_rotated_at != max_rotated:
                     acc.last_rotated_at = max_rotated
                     meta_path = auth_path.parent / "meta.json"
@@ -808,15 +877,11 @@ class AccountStore:
                         cur = load_cookies_from_auth_file(p)
                         merged = {**cur, **{k: v for k, v in new_cookies.items() if v}}
                         if merged != cur:
+                            existing_domains = _read_existing_cookie_domains(p)
                             _atomic_write_json(
                                 p,
-                                {
-                                    "cookies": [
-                                        {"name": k, "value": v}
-                                        for k, v in merged.items()
-                                        if v
-                                    ]
-                                },
+                                _build_cookie_storage_payload(merged, existing_domains),
+                                mode=0o600,
                             )
                         return []
                 except Exception:
@@ -863,18 +928,7 @@ class AccountStore:
                     continue
 
                 # 保留磁盘 auth.json 上已有的 domain 字段，只更新值或补充缺失项
-                existing_domains: dict[str, str] = {}
-                try:
-                    raw_disk = json.loads(apath.read_text(encoding="utf-8"))
-                    for item in raw_disk.get("cookies") or []:
-                        if (
-                            isinstance(item, dict)
-                            and item.get("name")
-                            and item.get("domain")
-                        ):
-                            existing_domains[str(item["name"])] = str(item["domain"])
-                except Exception:
-                    pass
+                existing_domains = _read_existing_cookie_domains(apath)
 
                 merged = dict(cur_cookies)
                 cookie_changed = False
@@ -884,15 +938,11 @@ class AccountStore:
                         cookie_changed = True
 
                 if cookie_changed:
-                    payload_cookies = []
-                    for k, v in merged.items():
-                        if not v:
-                            continue
-                        entry: dict[str, str] = {"name": k, "value": v}
-                        if k in existing_domains:
-                            entry["domain"] = existing_domains[k]
-                        payload_cookies.append(entry)
-                    _atomic_write_json(apath, {"cookies": payload_cookies})
+                    _atomic_write_json(
+                        apath,
+                        _build_cookie_storage_payload(merged, existing_domains),
+                        mode=0o600,
+                    )
                     updated_ids.append(acc_id)
 
                 if rotated_at is not None and acc.last_rotated_at != rotated_at:

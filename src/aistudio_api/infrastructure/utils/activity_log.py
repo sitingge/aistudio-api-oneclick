@@ -43,7 +43,7 @@ def _fmt_hms(ts: float) -> str:
 
 
 def _fmt_hms_ms(ts: float) -> str:
-    ms = int(round((ts - int(ts)) * 1000))
+    ms = round((ts - int(ts)) * 1000)
     sec = int(ts)
     if ms >= 1000:
         sec += 1
@@ -52,7 +52,7 @@ def _fmt_hms_ms(ts: float) -> str:
 
 
 def _fmt_full_ms(ts: float) -> str:
-    ms = int(round((ts - int(ts)) * 1000))
+    ms = round((ts - int(ts)) * 1000)
     sec = int(ts)
     if ms >= 1000:
         sec += 1
@@ -163,8 +163,10 @@ def _parse_proc_net_route(text: str) -> tuple[Any, ...]:
 def _is_docker_bridge_ip(addr: Any) -> bool:
     """容器内运行时，只把本容器所在网桥子网视作可信反代（局域网其它设备直连时不得伪造转发头）。"""
     global _container_nets_cache
+    from pathlib import Path
+
     # network_mode: host 时容器直接看到宿主机网卡，此时“直连子网”就是真实局域网，绝不能信任
-    if not os.path.exists("/.dockerenv") or os.path.exists("/sys/class/net/docker0"):
+    if not Path("/.dockerenv").exists() or Path("/sys/class/net/docker0").exists():
         return False
     if not addr.is_private:
         return False
@@ -172,7 +174,7 @@ def _is_docker_bridge_ip(addr: Any) -> bool:
     stamp, nets = _container_nets_cache
     if not stamp or now - stamp > _CONTAINER_NETS_TTL:
         try:
-            with open("/proc/net/route", encoding="ascii", errors="ignore") as fh:
+            with Path("/proc/net/route").open(encoding="ascii", errors="ignore") as fh:
                 nets = _parse_proc_net_route(fh.read())
         except OSError:
             nets = ()
@@ -181,35 +183,31 @@ def _is_docker_bridge_ip(addr: Any) -> bool:
 
 
 def _is_trusted_proxy_ip(peer_ip: str | None) -> bool:
-    """判断直连 TCP 对端是否属于可信反向代理/本机隧道（防止公网/内网直连伪造 X-Forwarded-For / CF-Connecting-IP）。"""
+    """判断直连 TCP 对端是否属于显式配置的可信反向代理（仅信 AISTUDIO_TRUSTED_PROXIES，不默认信任 Docker 网桥或任意回环）。"""
     if not peer_ip:
         return False
-    if peer_ip in _TEST_PEER_NAMES:
-        return True
+    extra = os.getenv("AISTUDIO_TRUSTED_PROXIES", "").strip()
+    if not extra:
+        return False
     import ipaddress
 
     try:
         addr = ipaddress.ip_address(peer_ip)
     except ValueError:
         return False
-    # 默认仅信任本机回环（本地 Nginx/Caddy/cloudflared/frpc）及容器内 Docker 网桥
-    if addr.is_loopback or _is_docker_bridge_ip(addr):
-        return True
-    extra = os.getenv("AISTUDIO_TRUSTED_PROXIES", "").strip()
-    if extra:
-        for item in extra.split(","):
-            tok = item.strip()
-            if not tok:
-                continue
-            try:
-                if "/" in tok:
-                    net = ipaddress.ip_network(tok, strict=False)
-                    if addr.version == net.version and addr in net:
-                        return True
-                elif addr == ipaddress.ip_address(tok):
+    for item in extra.split(","):
+        tok = item.strip()
+        if not tok:
+            continue
+        try:
+            if "/" in tok:
+                net = ipaddress.ip_network(tok, strict=False)
+                if addr.version == net.version and addr in net:
                     return True
-            except ValueError:
-                continue
+            elif addr == ipaddress.ip_address(tok):
+                return True
+        except ValueError:
+            continue
     return False
 
 
@@ -318,14 +316,12 @@ def extract_client_ip(request: Any) -> str | None:
         return peer_ip
 
     forwarded_ip = _ip_from_forward_headers(headers)
-    # CF-Connecting-IP 可以被任何人伪造并原样穿过普通 Nginx/Caddy，因此只在两种情况下采信：
-    # 1) 管理员确认源站只经 Cloudflare 访问并显式设置 AISTUDIO_TRUST_CF_HEADERS=1；
-    # 2) 反代没有给出任何 X-Forwarded-For / X-Real-IP，只剩这一条线索。
+    # 仅在管理员显式设置 AISTUDIO_TRUST_CF_HEADERS=1 时采信 Cloudflare 转发头，绝不因缺省 XFF 而隐式采信 CF-Ray/CF-Connecting-IP
     trust_cf = os.getenv("AISTUDIO_TRUST_CF_HEADERS", "").strip().lower() in (
         "1",
         "true",
         "yes",
-    ) or (forwarded_ip is None and bool((headers.get("cf-ray") or "").strip()))
+    )
     if trust_cf:
         for hdr in ("cf-connecting-ip", "true-client-ip"):
             norm = normalize_client_ip(headers.get(hdr) or "")
@@ -542,17 +538,19 @@ def begin(
     req_meta = _request_meta.get() or {}
 
     eff_received = float(
-        received_at
-        if received_at is not None
-        else (req_meta.get("received_at") or now)
+        received_at if received_at is not None else (req_meta.get("received_at") or now)
     )
     if eff_received > now:
         eff_received = now
-    eff_protocol = protocol or req_meta.get("protocol") or current_protocol() or "gemini"
+    eff_protocol = (
+        protocol or req_meta.get("protocol") or current_protocol() or "gemini"
+    )
     eff_path = path if path is not None else req_meta.get("path")
     eff_method = req_meta.get("method")
     eff_ip = client_ip if client_ip is not None else req_meta.get("client_ip")
-    eff_key = api_key_label if api_key_label is not None else req_meta.get("api_key_label")
+    eff_key = (
+        api_key_label if api_key_label is not None else req_meta.get("api_key_label")
+    )
     eff_req_model = requested_model or req_meta.get("requested_model") or model
     eff_mode = mode or ("stream" if stream else "sync")
 
@@ -741,7 +739,9 @@ def mark_upstream_start(
             prep_txt = f"准备/签名 {entry['prepare_ms']:.0f} ms"
             if entry.get("sign_ms") is not None:
                 pool_map = {"hot": "热签", "cold": "冷启动", "cached": "缓存签名"}
-                pool_label = pool_map.get(str(entry.get("sign_pool_state") or ""), "签名")
+                pool_label = pool_map.get(
+                    str(entry.get("sign_pool_state") or ""), "签名"
+                )
                 pre_ms = float(entry.get("pre_sign_ms") or 0.0)
                 if pre_ms >= 50.0:
                     prep_txt += f"（前序准备 {pre_ms:.0f} ms + {pool_label} {entry['sign_ms']:.0f} ms）"
@@ -758,7 +758,9 @@ def mark_upstream_start(
         )
 
 
-def _infer_first_token_kind(kind: str | None, detail: str | None, *, is_stream: bool) -> str:
+def _infer_first_token_kind(
+    kind: str | None, detail: str | None, *, is_stream: bool
+) -> str:
     norm = (kind or "").strip().lower()
     if norm in ("thinking", "body", "complete"):
         return norm
@@ -874,7 +876,9 @@ def finish(
 
         first_ts = entry.get("first_token_at")
         if first_ts is not None:
-            entry["generation_ms"] = round(max(0.0, (now - float(first_ts)) * 1000.0), 1)
+            entry["generation_ms"] = round(
+                max(0.0, (now - float(first_ts)) * 1000.0), 1
+            )
         elif status == "ok":
             # 若上游成功但未显式打首包（如极短同步调用），默认把首包时间视同完成时间
             entry["first_token_at"] = now
@@ -982,7 +986,9 @@ def finish(
             if entry.get("cached_tokens"):
                 pct = entry.get("cache_hit_percent")
                 pct_txt = f" ({pct}%)" if pct else ""
-                fin_parts.append(f"缓存命中 {int(entry['cached_tokens']):,} tok{pct_txt}")
+                fin_parts.append(
+                    f"缓存命中 {int(entry['cached_tokens']):,} tok{pct_txt}"
+                )
             _append_event_locked(
                 entry,
                 stage="请求完成",
@@ -997,7 +1003,9 @@ def finish(
                 ts=now,
             )
         else:
-            err_prefix = f"HTTP {entry['http_status']} · " if entry.get("http_status") else ""
+            err_prefix = (
+                f"HTTP {entry['http_status']} · " if entry.get("http_status") else ""
+            )
             _append_event_locked(
                 entry,
                 stage="请求失败",
@@ -1069,10 +1077,10 @@ def snapshot(limit: int = 100) -> dict[str, Any]:
         durations = [
             float(e["duration_ms"]) for e in _entries if e["duration_ms"] is not None
         ]
-        ttfts = [
-            float(e["ttft_ms"]) for e in _entries if e.get("ttft_ms") is not None
-        ]
-        cached_requests = sum(1 for e in _entries if int(e.get("cached_tokens") or 0) > 0)
+        ttfts = [float(e["ttft_ms"]) for e in _entries if e.get("ttft_ms") is not None]
+        cached_requests = sum(
+            1 for e in _entries if int(e.get("cached_tokens") or 0) > 0
+        )
         total_cached_tokens = sum(int(e.get("cached_tokens") or 0) for e in _entries)
         return {
             "active": active,

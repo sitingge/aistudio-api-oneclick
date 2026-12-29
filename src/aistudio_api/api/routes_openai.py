@@ -93,9 +93,7 @@ def _error_response(
     )
 
 
-def _error_from_exc(
-    exc: Exception, request: Request | None = None
-) -> JSONResponse:
+def _error_from_exc(exc: Exception, request: Request | None = None) -> JSONResponse:
     """把内部异常翻译成 OpenAI 错误体，同时完整留档（含堆栈）。"""
     from aistudio_api.infrastructure.utils.error_log import record_error
 
@@ -185,8 +183,8 @@ async def _execute_openai_nonstream_response(
 ) -> Response:
     """执行 OpenAI 非流式生成；超过 10s 未完成时激活 HTTP 换行保活流，避免客户端/反代提前超时。"""
     from aistudio_api.application.api_service_gemini import (
-        _RequestStreamingResponse,
         _close_generation_task,
+        _RequestStreamingResponse,
     )
     from aistudio_api.application.cache_replay import (
         build_replay_key,
@@ -443,7 +441,11 @@ def _format_stream_failure_notice(
     has_prefix: bool = False,
 ) -> str:
     err = body.get("error") if isinstance(body, dict) else {}
-    msg = str(err.get("message") or exc or "上游响应异常").strip() if isinstance(err, dict) else str(exc)
+    msg = (
+        str(err.get("message") or exc or "上游响应异常").strip()
+        if isinstance(err, dict)
+        else str(exc)
+    )
     lowered = msg.lower()
     is_timeout = (
         isinstance(exc, TimeoutError)
@@ -511,7 +513,12 @@ def _build_stream_response(
             )
 
         async def emit(delta: dict[str, Any]) -> AsyncGenerator[str, None]:
-            nonlocal role_sent, visible_chunks, reasoning_chunks, tool_call_index, saw_tool_calls
+            nonlocal \
+                role_sent, \
+                visible_chunks, \
+                reasoning_chunks, \
+                tool_call_index, \
+                saw_tool_calls
             if not delta:
                 return
             out_delta = dict(delta)
@@ -548,7 +555,6 @@ def _build_stream_response(
 
         stream_failure: Exception | None = None
         client_disconnected = False
-        final_finish_reason: str | None = None
         sse_iter = _sse_json(gemini_response)
         pending_next: asyncio.Task[dict[str, Any]] | None = None
         try:
@@ -637,7 +643,9 @@ def _build_stream_response(
                 method="POST",
                 status=status,
                 message=str(stream_failure),
-                code="timeout_error" if isinstance(stream_failure, TimeoutError) else "stream_error",
+                code="timeout_error"
+                if isinstance(stream_failure, TimeoutError)
+                else "stream_error",
                 model=requested_model,
                 exc=stream_failure,
                 source="openai_stream",
@@ -721,7 +729,9 @@ def _build_stream_response(
                 method="POST",
                 status=status,
                 message=str(stream_failure),
-                code="timeout_error" if isinstance(stream_failure, TimeoutError) else "stream_error",
+                code="timeout_error"
+                if isinstance(stream_failure, TimeoutError)
+                else "stream_error",
                 model=requested_model,
                 exc=stream_failure,
                 source="openai_stream",
@@ -748,7 +758,9 @@ def _build_stream_response(
 
         if not has_emitted_any:
             # 兜底：宁可给一句可读提示，也不要让客户端收到「流结束但零内容」。
-            logger.warning("上游多次空响应，返回兜底提示文本: model=%s", requested_model)
+            logger.warning(
+                "上游多次空响应，返回兜底提示文本: model=%s", requested_model
+            )
             async for chunk in emit({"content": EMPTY_FALLBACK_TEXT}):
                 yield chunk
 
@@ -845,7 +857,6 @@ async def _fake_stream_response(
         _RequestStreamingResponse,
         generate_complete,
     )
-
     from aistudio_api.application.cache_replay import (
         ReplayCompleteEntry,
         build_replay_key,
@@ -892,9 +903,7 @@ async def _fake_stream_response(
             replay_entry.waiters += 1
         try:
             while not gen_task.done():
-                await asyncio.wait(
-                    {gen_task}, timeout=_SSE_KEEPALIVE_INTERVAL_SECONDS
-                )
+                await asyncio.wait({gen_task}, timeout=_SSE_KEEPALIVE_INTERVAL_SECONDS)
                 if not gen_task.done():
                     if request is not None and await is_client_disconnected(request):
                         return
@@ -933,7 +942,9 @@ async def _fake_stream_response(
                 err = body.get("error") if isinstance(body, dict) else {}
                 err_dict = err if isinstance(err, dict) else {}
                 _err = record_error(
-                    path=request.url.path if request is not None else "/v1/chat/completions",
+                    path=request.url.path
+                    if request is not None
+                    else "/v1/chat/completions",
                     method=request.method if request is not None else "POST",
                     status=status,
                     message=str(err_dict.get("message") or exc),
@@ -980,11 +991,15 @@ async def _fake_stream_response(
             raw_content = message.get("content")
             reasoning = message.get("reasoning_content")
             tool_calls = message.get("tool_calls")
-            has_content = bool(raw_content) if isinstance(raw_content, (str, list)) else False
+            has_content = (
+                bool(raw_content) if isinstance(raw_content, (str, list)) else False
+            )
             has_reasoning = isinstance(reasoning, str) and bool(reasoning)
             if not has_content and not tool_calls and not has_reasoning:
                 # 假流式同样是「一次非流式取全量」，空内容会让客户端判定整轮失败。
-                logger.warning("假流式上游空响应，返回兜底提示: model=%s", requested_model)
+                logger.warning(
+                    "假流式上游空响应，返回兜底提示: model=%s", requested_model
+                )
                 raw_content = EMPTY_FALLBACK_TEXT
                 finish_reason = "stop"
             delay = sleep_seconds_for_chunk(flags)
@@ -1068,7 +1083,11 @@ async def _fake_stream_response(
                         "model": requested_model,
                         "choices": [],
                         "usage": usage
-                        or {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+                        or {
+                            "prompt_tokens": 0,
+                            "completion_tokens": 0,
+                            "total_tokens": 0,
+                        },
                     }
                 )
             yield "data: [DONE]\n\n"
@@ -1184,9 +1203,12 @@ async def chat_completions(
 
     try:
         policy_model_id = await resolve_model_path(model_id, client)
-        enforce_api_key_policy(
-            request, policy_model_id, consume=not bool(replay_cfg["enabled"])
-        )
+        if replay_cfg["enabled"]:
+            enforce_api_key_policy(
+                request, policy_model_id, consume=False, record_rpm=False
+            )
+        else:
+            enforce_api_key_policy(request, policy_model_id, consume=True)
     except HTTPException as exc:
         resp_err = _error_from_exc(exc, request)
         if exc.headers:
@@ -1209,9 +1231,11 @@ async def chat_completions(
 
     # 空响应补偿：仅在用户开启自动重试时改用非流式再要一遍；默认关闭时不自动重试。
     async def _recover_empty() -> dict[str, Any] | None:
+        from aistudio_api.application.cache_replay import is_client_disconnected
+
         recovery_rounds = _effective_empty_recovery_rounds()
         for round_index in range(recovery_rounds):
-            if await request.is_disconnected():
+            if await is_client_disconnected(request):
                 return None
             try:
                 retry_resp = await generate_complete(
@@ -1232,9 +1256,7 @@ async def chat_completions(
             text = message.get("content")
             tool_calls = message.get("tool_calls")
             has_text = isinstance(text, (str, list)) and bool(text)
-            if has_text or (
-                isinstance(tool_calls, list) and tool_calls
-            ):
+            if has_text or (isinstance(tool_calls, list) and tool_calls):
                 logger.info(
                     "空响应补偿成功(%d/%d): 字符=%d, tool_calls=%d",
                     round_index + 1,
@@ -1251,9 +1273,13 @@ async def chat_completions(
 
     # 抗截断 / 假流式：客户端要 stream，但上游用非流式一次拿完整结果，再由网关切片推送
     # ``-流式`` 显式要求真流式直通（force_stream），优先级最高。
-    if stream and not flags.force_stream and (
-        flags.fake_stream
-        or (flags.anti_truncation and flags.explicit_anti_truncation)
+    if (
+        stream
+        and not flags.force_stream
+        and (
+            flags.fake_stream
+            or (flags.anti_truncation and flags.explicit_anti_truncation)
+        )
     ):
         try:
             return await _fake_stream_response(
@@ -1374,7 +1400,9 @@ async def chat_completions(
                     "usage": recovered.get("usage") or content.get("usage"),
                 }
             else:
-                logger.warning("上游非流式空响应，返回兜底提示: model=%s", requested_model)
+                logger.warning(
+                    "上游非流式空响应，返回兜底提示: model=%s", requested_model
+                )
                 content = {
                     **content,
                     "choices": [
@@ -1409,9 +1437,7 @@ async def chat_completions(
 def _responses_sse(event_type: str, payload: dict[str, Any]) -> str:
     return (
         f"event: {event_type}\n"
-        + "data: "
-        + json.dumps(payload, ensure_ascii=False)
-        + "\n\n"
+        "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
     )
 
 
@@ -1903,7 +1929,9 @@ def _build_responses_stream_response(
             created_at=created_at,
             model=requested_model,
             status="incomplete" if is_truncated else "completed",
-            incomplete_details={"reason": "max_output_tokens"} if is_truncated else None,
+            incomplete_details={"reason": "max_output_tokens"}
+            if is_truncated
+            else None,
             output_items=output_items,
             output_text=_collect_all_output_text(),
             usage=last_usage or {},
@@ -2351,9 +2379,12 @@ async def openai_responses(
         from aistudio_api.application.api_service_gemini import resolve_model_path
 
         policy_model_id = await resolve_model_path(model_id, client)
-        enforce_api_key_policy(
-            request, policy_model_id, consume=not bool(replay_cfg["enabled"])
-        )
+        if replay_cfg["enabled"]:
+            enforce_api_key_policy(
+                request, policy_model_id, consume=False, record_rpm=False
+            )
+        else:
+            enforce_api_key_policy(request, policy_model_id, consume=True)
     except HTTPException as exc:
         resp_err = _error_from_exc(exc, request)
         if exc.headers:
@@ -2374,9 +2405,13 @@ async def openai_responses(
         len(gemini_req.contents),
     )
 
-    if stream and not flags.force_stream and (
-        flags.fake_stream
-        or (flags.anti_truncation and flags.explicit_anti_truncation)
+    if (
+        stream
+        and not flags.force_stream
+        and (
+            flags.fake_stream
+            or (flags.anti_truncation and flags.explicit_anti_truncation)
+        )
     ):
         try:
             return await _fake_responses_stream_response(
@@ -2565,9 +2600,12 @@ async def legacy_completions(
 
         replay_cfg = get_configured_cache_replay_settings()
         policy_model_id = await resolve_model_path(model_id, client)
-        enforce_api_key_policy(
-            request, policy_model_id, consume=not bool(replay_cfg["enabled"])
-        )
+        if replay_cfg["enabled"]:
+            enforce_api_key_policy(
+                request, policy_model_id, consume=False, record_rpm=False
+            )
+        else:
+            enforce_api_key_policy(request, policy_model_id, consume=True)
         gemini_req = openai_request_to_gemini(chat_payload, model_id)
         gemini_req = apply_flags_to_request(gemini_req, flags, model_id=model_id)  # type: ignore[assignment]
 
@@ -2615,10 +2653,9 @@ async def legacy_completions(
                     record_error_log=False,
                 )
         else:
+
             async def _build_legacy_body(resp: Any) -> dict[str, Any]:
-                chat = gemini_response_to_openai(
-                    resp, requested_model=requested_model
-                )
+                chat = gemini_response_to_openai(resp, requested_model=requested_model)
                 choice = chat["choices"][0]
                 message = choice["message"]
                 text = (
@@ -2647,9 +2684,7 @@ async def legacy_completions(
                 model_id=model_id,
                 requested_model=requested_model,
                 message_count=len(gemini_req.contents),
-                producer=lambda: generate_complete(
-                    model_id, gemini_req, client, flags
-                ),
+                producer=lambda: generate_complete(model_id, gemini_req, client, flags),
                 build_body=_build_legacy_body,
                 replay_cfg=replay_cfg,
                 replay_channel="openai_completions_complete",
@@ -2759,7 +2794,9 @@ async def legacy_completions(
                             exc=err_exc,
                             source="openai_completions_stream",
                         )
-                        if isinstance(body, dict) and isinstance(body.get("error"), dict):
+                        if isinstance(body, dict) and isinstance(
+                            body.get("error"), dict
+                        ):
                             body["error"]["error_id"] = _err["id"]
                         yield _sse(body)
                         yield "data: [DONE]\n\n"
@@ -3093,14 +3130,17 @@ async def get_model(
     request: Request,
     runtime_state: Any = Depends(get_runtime_state),
 ):
+    from aistudio_api.application.api_key_policy import filter_model_items_for_request
     from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 
     client = getattr(runtime_state, "client", None)
     session = client.session if client is not None else None
     clean = model_id.removeprefix("models/")
     info = await model_discovery.get_model_by_id(clean, session=session)
-    if info is None:
-        return _error_response(404, f"模型不存在: {clean}", "not_found_error", request=request)
+    if info is None or not filter_model_items_for_request(request, [dict(info)]):
+        return _error_response(
+            404, f"模型不存在: {clean}", "not_found_error", request=request
+        )
     from aistudio_api.api.routes_models import _resolve_model_limits
 
     in_lim, out_lim = _resolve_model_limits(info, clean)

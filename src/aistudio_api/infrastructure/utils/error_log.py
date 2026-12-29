@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import threading
 import time
@@ -19,30 +20,85 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
+from aistudio_api.infrastructure.utils.common import atomic_write_text
+
 _MAX_BODY_CHARS = 20000
 _CAPACITY = max(20, min(2000, int(os.getenv("AISTUDIO_ERROR_BUFFER", "200") or 200)))
 
 _buffer: deque[dict[str, Any]] = deque(maxlen=_CAPACITY)
 _lock = threading.Lock()
 _totals: dict[str, int] = {}
-_persist_path: str | None = os.getenv("AISTUDIO_ERROR_FILE", "").strip() or None
-_loaded = False
+_loaded_path: str | None = None
+
+_SENSITIVE_KEY_RE = re.compile(
+    r"(?i)(cookie|password|passwd|pwd|token|api[_-]?key|authorization|secret|sapisid|__secure-)"
+)
+_SENSITIVE_COOKIE_RE = re.compile(
+    r"(?i)((?:__Secure-|__Host-)?(?:1P|3P)?(?:SAPISID|APISID|HSID|SSID|SIDCC|PSIDTS|PSID|LSID|SID|NID|OSID)\s*=\s*)([^;\s\"'&,}\]]+)"
+)
+_SENSITIVE_BEARER_RE = re.compile(
+    r"(?i)\b(Bearer|Basic|SAPISIDHASH)\s+([^\s\"'&,}\]]+)"
+)
+_SENSITIVE_API_KEY_RE = re.compile(r"\b(sk-[A-Za-z0-9_\-]{6,})\b")
+_SENSITIVE_QUERY_SECRET_RE = re.compile(
+    r"(?i)([?&](?:key|api[_-]?key|token|access[_-]?token|password|passwd|auth|secret)=)([^&#\s\"']+)"
+)
+_SENSITIVE_KV_SECRET_RE = re.compile(
+    r"(?i)([\"']?(?:password|new_password|current_password|cookie|cookies|set-cookie|api_key|token|x-aistudio-ext-token|authorization)[\"']?\s*[:=]\s*[\"']?)([^\"'\r\n,}\]]+)"
+)
+_PROXY_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^:@/\s]+:[^@/\s]+@)")
+
+
+def _sanitize_text(text: str | None) -> str | None:
+    if text is None:
+        return None
+    s = _safe_utf8(str(text)) or ""
+    if not s:
+        return s
+    s = _PROXY_USERINFO_RE.sub(r"\1***@", s)
+    s = _SENSITIVE_COOKIE_RE.sub(r"\1***", s)
+    s = _SENSITIVE_BEARER_RE.sub(r"\1 ***", s)
+    s = _SENSITIVE_API_KEY_RE.sub("sk-***", s)
+    s = _SENSITIVE_QUERY_SECRET_RE.sub(r"\1***", s)
+    return _SENSITIVE_KV_SECRET_RE.sub(r"\1***", s)
+
+
+def _sanitize_value(value: Any, *, depth: int = 0) -> Any:
+    if depth > 16:
+        return "[truncated]"
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return _sanitize_text(value)
+    if isinstance(value, dict):
+        sanitized: dict[str, Any] = {}
+        for k, v in value.items():
+            k_str = str(k)
+            if _SENSITIVE_KEY_RE.search(k_str):
+                sanitized[k_str] = "***"
+            else:
+                sanitized[k_str] = _sanitize_value(v, depth=depth + 1)
+        return sanitized
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_value(item, depth=depth + 1) for item in value]
+    return _sanitize_text(str(value))
 
 
 def _resolve_persist_path() -> Path | None:
     """错误记录落盘路径：默认 data/errors.jsonl，可用 AISTUDIO_ERROR_FILE 覆盖。"""
-    global _persist_path
-    if _persist_path is not None:
-        return Path(_persist_path) if _persist_path else None
+    override = os.getenv("AISTUDIO_ERROR_FILE", "").strip()
+    if override:
+        path = Path(override)
+        with suppress(OSError):
+            path.parent.mkdir(parents=True, exist_ok=True)
+        return path
     try:
-        from aistudio_api.config import settings
+        from aistudio_api.config import resolve_data_dir
 
-        path = Path(settings.data_dir) / "errors.jsonl"
+        path = resolve_data_dir() / "errors.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
-        _persist_path = str(path)
         return path
     except Exception:
-        _persist_path = ""
         return None
 
 
@@ -58,17 +114,22 @@ def _safe_utf8(value: str | None) -> str | None:
         return text.encode("utf-8", errors="replace").decode("utf-8")
 
 
-def _load_persisted() -> None:
-    """启动时把上次的报错读回来（只取最后 capacity 条，容忍半个汉字/截断字节）。"""
-    global _loaded
-    if _loaded:
-        return
-    _loaded = True
+def _load_persisted_locked() -> None:
+    """持锁加载上次落盘报错（目录变化时自动重新加载，保证测试与多数据目录隔离）。"""
+    global _loaded_path
     path = _resolve_persist_path()
+    path_key = str(path.resolve()) if path is not None else ""
+    if _loaded_path == path_key:
+        return
+    _loaded_path = path_key
+    _buffer.clear()
+    _totals.clear()
     if path is None or not path.is_file():
         return
     try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[-_CAPACITY:]
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[
+            -_CAPACITY:
+        ]
     except Exception:
         return
     for line in lines:
@@ -85,26 +146,36 @@ def _load_persisted() -> None:
             _totals[key] = _totals.get(key, 0) + 1
 
 
-def _append_persisted(record: dict[str, Any]) -> None:
+def _append_persisted_locked(record: dict[str, Any]) -> None:
     path = _resolve_persist_path()
     if path is None:
         return
     try:
         raw_line = json.dumps(record, ensure_ascii=False, default=str)
         safe_line = _safe_utf8(raw_line) or ""
-        with path.open("a", encoding="utf-8", errors="replace") as fh:
-            fh.write(safe_line + "\n")
-        # 超过 8MB 时只保留最后 capacity 条，避免无限增长
+        if os.name != "nt":
+            fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8", errors="replace") as fh:
+                fh.write(safe_line + "\n")
+            with suppress(OSError):
+                path.chmod(0o600)
+        else:
+            with path.open("a", encoding="utf-8", errors="replace") as fh:
+                fh.write(safe_line + "\n")
+        # 超过 8MB 时在锁内原子截断，仅保留最后 capacity 条，防止并发写损坏文件
         if path.stat().st_size > 8 * 1024 * 1024:
-            keep = path.read_text(encoding="utf-8", errors="replace").splitlines()[-_CAPACITY:]
-            path.write_text("\n".join(keep) + "\n", encoding="utf-8", errors="replace")
+            keep = path.read_text(encoding="utf-8", errors="replace").splitlines()[
+                -_CAPACITY:
+            ]
+            atomic_write_text(path, "\n".join(keep) + "\n", mode=0o600)
     except Exception:
         return
+
 
 def _clip(text: str | None, limit: int = _MAX_BODY_CHARS) -> str | None:
     if not text:
         return None
-    value = _safe_utf8(str(text)) or ""
+    value = _sanitize_text(str(text)) or ""
     if len(value) <= limit:
         return value
     return value[:limit] + f"\n…[已截断，原始长度 {len(value)} 字符]"
@@ -128,7 +199,7 @@ def record_error(
     upstream_body: str | None = None,
     source: str = "http",
 ) -> dict[str, Any]:
-    """记录一条错误并返回记录（含 error_id）。"""
+    """记录一条错误并返回记录（含 error_id），自动对敏感字段与凭据脱敏。"""
     # 没有显式传账号时，用请求上下文里的「本次尝试账号」，保证每条报错都能对上是哪个号
     from aistudio_api.infrastructure.utils.attempt_context import (
         current_attempt_account,
@@ -145,16 +216,29 @@ def record_error(
 
             req_ctx = activity_log.current_request_context()
             client_ip = req_ctx.get("client_ip") or None
+
+    sanitized_detail = _sanitize_value(detail) if detail is not None else None
+    serialized_detail = (
+        json.dumps(sanitized_detail, ensure_ascii=False, default=str)
+        if sanitized_detail is not None and not isinstance(sanitized_detail, str)
+        else sanitized_detail
+    )
+    raw_tb = (
+        "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+        if exc is not None
+        else None
+    )
+
     error_id = f"err_{secrets.token_hex(6)}"
     record: dict[str, Any] = {
         "id": error_id,
         "ts": time.time(),
         "time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
         "method": _safe_utf8(method),
-        "path": _safe_utf8(path),
+        "path": _sanitize_text(path),
         "status": int(status),
         "code": _safe_utf8(code),
-        "message": _safe_utf8(str(message)) or "",
+        "message": _sanitize_text(str(message)) or "",
         "model": _safe_utf8(model),
         "account_id": _safe_utf8(account_id),
         "auth_user": _safe_utf8(auth_user),
@@ -163,31 +247,23 @@ def record_error(
         "duration_ms": round(duration_ms, 1) if duration_ms is not None else None,
         "source": source,
         "upstream_body": _clip(upstream_body),
-        "detail": _clip(
-            json.dumps(detail, ensure_ascii=False, default=str)
-            if detail is not None and not isinstance(detail, str)
-            else detail
-        ),
-        "traceback": _clip(
-            "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
-            if exc is not None
-            else None
-        ),
+        "detail": _clip(serialized_detail),
+        "traceback": _clip(raw_tb),
         "exc_type": type(exc).__name__ if exc is not None else None,
     }
     with _lock:
-        _load_persisted()
+        _load_persisted_locked()
         _buffer.append(record)
         key = f"{status}:{code or 'unknown'}"
         _totals[key] = _totals.get(key, 0) + 1
-    _append_persisted(record)
+        _append_persisted_locked(record)
     return record
 
 
 def list_errors(limit: int = 100, *, status: int | None = None) -> list[dict[str, Any]]:
     """按时间倒序返回最近错误。"""
-    _load_persisted()
     with _lock:
+        _load_persisted_locked()
         items = list(_buffer)
     if status is not None:
         items = [it for it in items if int(it.get("status") or 0) == status]
@@ -196,8 +272,8 @@ def list_errors(limit: int = 100, *, status: int | None = None) -> list[dict[str
 
 
 def get_error(error_id: str) -> dict[str, Any] | None:
-    _load_persisted()
     with _lock:
+        _load_persisted_locked()
         for item in _buffer:
             if item.get("id") == error_id:
                 return item
@@ -206,19 +282,20 @@ def get_error(error_id: str) -> dict[str, Any] | None:
 
 def clear_errors() -> int:
     with _lock:
+        _load_persisted_locked()
         count = len(_buffer)
         _buffer.clear()
         _totals.clear()
-    path = _resolve_persist_path()
-    if path is not None and path.is_file():
-        with suppress(OSError):
-            path.write_text("", encoding="utf-8")
+        path = _resolve_persist_path()
+        if path is not None and path.is_file():
+            with suppress(OSError):
+                atomic_write_text(path, "", mode=0o600)
     return count
 
 
 def summary() -> dict[str, Any]:
-    _load_persisted()
     with _lock:
+        _load_persisted_locked()
         return {
             "count": len(_buffer),
             "capacity": _CAPACITY,

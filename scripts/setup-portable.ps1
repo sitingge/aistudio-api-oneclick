@@ -156,20 +156,34 @@ function Try-CreateVenvWithUv {
     Sync-UvPath
     Ensure-SystemProxyEnv
     if (-not (Get-Command "uv" -ErrorAction SilentlyContinue)) {
-        Write-Host "[setup] 正在自动安装轻量工具 uv 以下载独立 Python 3.12（不影响系统 Python）..." -ForegroundColor Yellow
-        # 安装脚本会直接执行，只允许官方地址，不使用第三方镜像
-        foreach ($installerUrl in @(
-            "https://astral.sh/uv/install.ps1",
-            "https://github.com/astral-sh/uv/releases/latest/download/uv-installer.ps1"
-        )) {
-            try {
-                $scriptBody = Invoke-RestMethod -Uri $installerUrl -TimeoutSec 25
-                if (-not [string]::IsNullOrWhiteSpace($scriptBody)) {
-                    Invoke-Expression $scriptBody | Out-Null
+        Write-Host "[setup] 正在通过官方归档与 SHA-256 校验自动安装轻量工具 uv 以下载独立 Python 3.12..." -ForegroundColor Yellow
+        $uvVersion = if (-not [string]::IsNullOrWhiteSpace($env:AISTUDIO_UV_VERSION)) { $env:AISTUDIO_UV_VERSION.Trim() } else { "0.10.4" }
+        $archiveName = "uv-x86_64-pc-windows-msvc.zip"
+        $baseUrl = "https://github.com/astral-sh/uv/releases/download/$uvVersion/$archiveName"
+        $shaUrl = "$baseUrl.sha256"
+        $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("aistudio_uv_" + [System.Guid]::NewGuid().ToString("N"))
+        New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+        try {
+            $zipPath = Join-Path $tmpDir $archiveName
+            $shaPath = Join-Path $tmpDir "$archiveName.sha256"
+            Invoke-WebRequest -Uri $baseUrl -OutFile $zipPath -TimeoutSec 60 -UseBasicParsing -ErrorAction Stop
+            Invoke-WebRequest -Uri $shaUrl -OutFile $shaPath -TimeoutSec 20 -UseBasicParsing -ErrorAction Stop
+            $expectedRaw = ((Get-Content $shaPath -Raw -ErrorAction Stop).Trim() -split "\s+")[0].ToLowerInvariant()
+            $actual = (Get-FileHash -Path $zipPath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+            if ($expectedRaw -match "^[0-9a-f]{64}$" -and $actual -eq $expectedRaw) {
+                $extractDir = Join-Path $tmpDir "extracted"
+                Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+                $uvExe = Get-ChildItem -Path $extractDir -Filter "uv.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($uvExe) {
+                    $destBin = "$env:USERPROFILE\.local\bin"
+                    New-Item -ItemType Directory -Path $destBin -Force | Out-Null
+                    Copy-Item $uvExe.FullName (Join-Path $destBin "uv.exe") -Force
                     Sync-UvPath
-                    if (Get-Command "uv" -ErrorAction SilentlyContinue) { break }
                 }
-            } catch {}
+            }
+        } catch {
+        } finally {
+            Remove-Item $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
     if (-not (Get-Command "uv" -ErrorAction SilentlyContinue)) {
@@ -265,8 +279,10 @@ function New-FreshVenv {
 function Install-VenvRequirements {
     param([switch]$IgnoreInstalled)
     Ensure-SystemProxyEnv
-    & $VenvPy -m ensurepip --upgrade 2>$null | Out-Null
-    & $VenvPy -m pip install --upgrade pip --quiet --disable-pip-version-check -i $Mirror | Out-Host
+    & $VenvPy -m pip --version 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        & $VenvPy -m ensurepip 2>$null | Out-Null
+    }
     $extraArgs = @("--prefer-binary", "-r", (Join-Path $Root "requirements.txt"), "--disable-pip-version-check")
     if ($IgnoreInstalled) {
         $extraArgs = @("--ignore-installed") + $extraArgs

@@ -11,7 +11,8 @@ param(
     [string]$Proxy = "",
     [string]$LocalFile = "",
     [switch]$ForceDownload,
-    [switch]$Test
+    [switch]$Test,
+    [switch]$AllowUnverified
 )
 
 $ErrorActionPreference = "Continue"
@@ -33,8 +34,10 @@ Set-Location $ScriptDir
 
 $SM_VERSION = "v159.0-aistudio2api.4"
 $ZIG_VERSION = "0.17.1"
+$GO_FALLBACK_VERSION = "go1.24.4"
 $SM_SHA256_WINDOWS_AMD64 = ""
 $ZIG_SHA256_WINDOWS_X86_64 = ""
+$GO_SHA256_WINDOWS_AMD64 = ""
 
 $DepsEnvFile = "$ScriptDir\deps.env"
 if (Test-Path $DepsEnvFile) {
@@ -53,8 +56,10 @@ if (Test-Path $DepsEnvFile) {
         switch ($key) {
             "SM_VERSION" { if (-not [string]::IsNullOrWhiteSpace($val)) { $SM_VERSION = $val } }
             "ZIG_FALLBACK_VERSION" { if (-not [string]::IsNullOrWhiteSpace($val)) { $ZIG_VERSION = $val } }
+            "GO_FALLBACK_VERSION" { if (-not [string]::IsNullOrWhiteSpace($val)) { $GO_FALLBACK_VERSION = $val } }
             "SM_SHA256_WINDOWS_AMD64" { $SM_SHA256_WINDOWS_AMD64 = $val }
             "ZIG_SHA256_WINDOWS_X86_64" { $ZIG_SHA256_WINDOWS_X86_64 = $val }
+            "GO_SHA256_WINDOWS_AMD64" { $GO_SHA256_WINDOWS_AMD64 = $val }
         }
     }
 }
@@ -98,31 +103,58 @@ function Sync-SessionPath {
     $env:Path = ($unique -join ';')
 }
 
+function Test-HttpProxyConnect([string]$HostAddr, [int]$Port) {
+    $tcp = $null
+    try {
+        $tcp = New-Object System.Net.Sockets.TcpClient
+        $async = $tcp.BeginConnect($HostAddr, $Port, $null, $null)
+        if (-not ($async.AsyncWaitHandle.WaitOne(150, $false) -and $tcp.Connected)) {
+            return $false
+        }
+        $tcp.EndConnect($async)
+        $stream = $tcp.GetStream()
+        $stream.ReadTimeout = 500
+        $stream.WriteTimeout = 500
+        $reqBytes = [System.Text.Encoding]::ASCII.GetBytes("CONNECT www.google.com:443 HTTP/1.1`r`nHost: www.google.com:443`r`n`r`n")
+        $stream.Write($reqBytes, 0, $reqBytes.Length)
+        $buf = New-Object byte[] 256
+        $n = $stream.Read($buf, 0, $buf.Length)
+        if ($n -le 0) { return $false }
+        $head = ([System.Text.Encoding]::ASCII.GetString($buf, 0, $n) -split "`r`n")[0]
+        return ($head -match "^HTTP/1\.[01]\s+(200|407)\b")
+    } catch {
+        return $false
+    } finally {
+        if ($tcp) { $tcp.Close() }
+    }
+}
+
 function Get-DetectedProxy([string]$explicit) {
     if (-not [string]::IsNullOrWhiteSpace($explicit)) { return $explicit.Trim() }
     foreach ($var in @("AISTUDIO_PROXY", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")) {
         $val = [System.Environment]::GetEnvironmentVariable($var)
         if (-not [string]::IsNullOrWhiteSpace($val)) { return $val.Trim() }
     }
+    $regExplicitlyOff = $false
     try {
         $reg = Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings" -ErrorAction SilentlyContinue
-        if ($reg -and $reg.ProxyEnable -eq 1 -and -not [string]::IsNullOrWhiteSpace($reg.ProxyServer)) {
-            $raw = ([string]$reg.ProxyServer).Trim()
-            if ($raw -match "^https?://") { return $raw }
-            if ($raw -match "https?=([^;]+)") { return "http://" + $matches[1] }
-            return "http://" + $raw
+        if ($reg) {
+            if ($reg.ProxyEnable -eq 1 -and -not [string]::IsNullOrWhiteSpace($reg.ProxyServer)) {
+                $raw = ([string]$reg.ProxyServer).Trim()
+                if ($raw -match "^https?://") { return $raw }
+                if ($raw -match "https?=([^;]+)") { return "http://" + $matches[1] }
+                return "http://" + $raw
+            }
+            if ($reg.ProxyEnable -eq 0) {
+                $regExplicitlyOff = $true
+            }
         }
     } catch {}
+    if ($regExplicitlyOff) { return "" }
     foreach ($port in @(7890, 7897, 10808, 10809, 2080)) {
-        try {
-            $tcp = New-Object System.Net.Sockets.TcpClient
-            $async = $tcp.BeginConnect("127.0.0.1", $port, $null, $null)
-            if ($async.AsyncWaitHandle.WaitOne(80, $false) -and $tcp.Connected) {
-                $tcp.Close()
-                return "http://127.0.0.1:$port"
-            }
-            $tcp.Close()
-        } catch {}
+        if (Test-HttpProxyConnect "127.0.0.1" $port) {
+            return "http://127.0.0.1:$port"
+        }
     }
     return ""
 }
@@ -181,9 +213,20 @@ function Test-ZipArchive([string]$path, [long]$minBytes) {
     }
 }
 
-function Test-OptionalSha256([string]$path, [string]$expected, [string]$label) {
-    if ([string]::IsNullOrWhiteSpace($expected)) { return $true }
+function Test-RequiredSha256([string]$path, [string]$expected, [string]$label) {
+    if ([string]::IsNullOrWhiteSpace($expected)) {
+        if ($AllowUnverified) {
+            Write-Host ">>> 警告: 未配置 SHA-256 ($label)，因传入 -AllowUnverified 跳过校验" -ForegroundColor Yellow
+            return $true
+        }
+        Write-Host ">>> 警告: 缺少官方 SHA-256 校验值 ($label)，默认拒绝未校验归档（请补齐 deps.env 或显式传入 -AllowUnverified）" -ForegroundColor Yellow
+        return $false
+    }
     $normExpected = $expected.Trim().ToLowerInvariant()
+    if ($normExpected -notmatch "^[0-9a-f]{64}$") {
+        Write-Host ">>> 警告: SHA-256 期望值格式无效 ($label): $normExpected" -ForegroundColor Yellow
+        return $false
+    }
     try {
         $actual = (Get-FileHash -Path $path -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
     } catch {
@@ -230,26 +273,35 @@ if (-not $goVer -or ($goVer[0] -eq 1 -and $goVer[1] -lt 21)) {
     $installedGo = $false
     New-Item -ItemType Directory -Path $ToolsDir -Force | Out-Null
 
-    $resolvedGoVer = "go1.24.4"
-    foreach ($vUrl in @("https://go.dev/VERSION?m=text", "https://golang.google.cn/VERSION?m=text")) {
-        try {
-            $tmpVerFile = "$ToolsDir\go_version.txt"
-            if (Download-File $vUrl $tmpVerFile $EffectiveProxy) {
-                $line = (Get-Content $tmpVerFile -TotalCount 1).Trim()
-                if ($line -match "^go1\.\d+") {
-                    $resolvedGoVer = $line
+    $resolvedGoVer = if ($GO_FALLBACK_VERSION -match "^go1\.\d+(\.\d+)?$") { $GO_FALLBACK_VERSION } else { "go1.24.4" }
+    $goExpectedSha = $GO_SHA256_WINDOWS_AMD64
+    if ([string]::IsNullOrWhiteSpace($goExpectedSha)) {
+        foreach ($vUrl in @("https://go.dev/VERSION?m=text", "https://golang.google.cn/VERSION?m=text")) {
+            try {
+                $tmpVerFile = "$ToolsDir\go_version.txt"
+                if (Download-File $vUrl $tmpVerFile $EffectiveProxy) {
+                    $line = (Get-Content $tmpVerFile -TotalCount 1).Trim()
                     Remove-Item $tmpVerFile -Force -ErrorAction SilentlyContinue
-                    break
+                    if ($line -match "^go1\.\d+(\.\d+)?$") {
+                        $resolvedGoVer = $line
+                        break
+                    }
                 }
-            }
-        } catch {}
+            } catch {}
+        }
+        $tmpShaFile = "$ToolsDir\go_sha256.txt"
+        if (Download-File "https://go.dev/dl/$resolvedGoVer.windows-amd64.zip.sha256" $tmpShaFile $EffectiveProxy) {
+            $shaCand = (Get-Content $tmpShaFile -Raw -ErrorAction SilentlyContinue).Trim()
+            Remove-Item $tmpShaFile -Force -ErrorAction SilentlyContinue
+            if ($shaCand -match "^[0-9a-fA-F]{64}$") { $goExpectedSha = $shaCand }
+        }
     }
 
     $goZipName = "$resolvedGoVer.windows-amd64.zip"
     $goZipPath = "$ToolsDir\$goZipName"
     foreach ($u in @("https://go.dev/dl/$goZipName", "https://golang.google.cn/dl/$goZipName")) {
         Write-Host ">>> 正在下载免安装 Go 工具链 ($resolvedGoVer): $u" -ForegroundColor Cyan
-        if ((Download-File $u $goZipPath $EffectiveProxy) -and (Test-ZipArchive $goZipPath 30000000)) {
+        if ((Download-File $u $goZipPath $EffectiveProxy) -and (Test-ZipArchive $goZipPath 30000000) -and (Test-RequiredSha256 $goZipPath $goExpectedSha $goZipName)) {
             $goExtract = "$ToolsDir\go"
             if (Test-Path $goExtract) { Remove-Item $goExtract -Recurse -Force }
             Expand-Archive -Path $goZipPath -DestinationPath $ToolsDir -Force
@@ -353,7 +405,7 @@ if (-not $zigExe -and -not $mingwClang) {
         $zigUrls += "https://ghproxy.net/https://ziglang.org/download/$ZIG_VERSION/$zigZipName"
     }
     foreach ($u in $zigUrls) {
-        if ((Download-File $u $zigZipPath $EffectiveProxy) -and (Test-ZipArchive $zigZipPath 15000000) -and (Test-OptionalSha256 $zigZipPath $ZIG_SHA256_WINDOWS_X86_64 $zigZipName)) {
+        if ((Download-File $u $zigZipPath $EffectiveProxy) -and (Test-ZipArchive $zigZipPath 15000000) -and (Test-RequiredSha256 $zigZipPath $ZIG_SHA256_WINDOWS_X86_64 $zigZipName)) {
             $zigTemp = "$ToolsDir\_zig_extract"
             if (Test-Path $zigTemp) { Remove-Item $zigTemp -Recurse -Force }
             Expand-Archive -Path $zigZipPath -DestinationPath $zigTemp -Force
@@ -401,7 +453,9 @@ if ($zigExe) {
 # 3. 下载并校验 SpiderMonkey 静态库
 $LibStatic = "$DepsDir\lib\libjs_static.a"
 $HeaderApi = "$DepsDir\include\jsapi.h"
-if ($ForceDownload -or -not (Test-Path $LibStatic) -or -not (Test-Path $HeaderApi)) {
+$SmVerFile = "$DepsDir\.sm_version"
+$SmVerMatched = (Test-Path $SmVerFile) -and ((Get-Content $SmVerFile -Raw -ErrorAction SilentlyContinue).Trim() -eq $SM_VERSION)
+if ($ForceDownload -or -not (Test-Path $LibStatic) -or -not (Test-Path $HeaderApi) -or -not $SmVerMatched) {
     if (Test-Path $DepsDir) { Remove-Item $DepsDir -Recurse -Force }
     New-Item -ItemType Directory -Path $DepsDir -Force | Out-Null
 
@@ -418,7 +472,7 @@ if ($ForceDownload -or -not (Test-Path $LibStatic) -or -not (Test-Path $HeaderAp
 
     foreach ($c in $candidateFiles) {
         if ([string]::IsNullOrWhiteSpace($c)) { continue }
-        if ((Test-TarGz $c 10000000) -and (Test-OptionalSha256 $c $SM_SHA256_WINDOWS_AMD64 $Tarball)) {
+        if ((Test-TarGz $c 10000000) -and (Test-RequiredSha256 $c $SM_SHA256_WINDOWS_AMD64 $Tarball)) {
             Write-Host ">>> 检测到有效本地静态依赖包: $c" -ForegroundColor Green
             if ($c -ne $TempTar) { Copy-Item $c $TempTar -Force }
             $downloadSuccess = $true
@@ -440,7 +494,7 @@ if ($ForceDownload -or -not (Test-Path $LibStatic) -or -not (Test-Path $HeaderAp
         }
         foreach ($url in $urlsToTry) {
             Write-Host ">>> 正在下载 SpiderMonkey 静态依赖库: $url" -ForegroundColor Cyan
-            if ((Download-File $url $TempTar $EffectiveProxy) -and (Test-TarGz $TempTar 10000000) -and (Test-OptionalSha256 $TempTar $SM_SHA256_WINDOWS_AMD64 $Tarball)) {
+            if ((Download-File $url $TempTar $EffectiveProxy) -and (Test-TarGz $TempTar 10000000) -and (Test-RequiredSha256 $TempTar $SM_SHA256_WINDOWS_AMD64 $Tarball)) {
                 $downloadSuccess = $true
                 break
             }
@@ -467,6 +521,7 @@ if ($ForceDownload -or -not (Test-Path $LibStatic) -or -not (Test-Path $HeaderAp
         Write-Host "错误: 解压后未找到关键静态库或头文件: $DepsDir" -ForegroundColor Red
         exit 1
     }
+    [System.IO.File]::WriteAllText($SmVerFile, $SM_VERSION, [System.Text.UTF8Encoding]::new($false))
 }
 
 $LibJsRust = "$DepsDir\lib\libjsrust.a"

@@ -98,7 +98,7 @@ def test_record_rotator_event():
 
         record_rotator_event("rate_limited", model="gemini-2.5-flash")
         mock_rotator.record_rate_limited.assert_called_with(
-            "acc_1", model="gemini-2.5-flash"
+            "acc_1", model="gemini-2.5-flash", daily=False, quota_info=None
         )
 
         record_rotator_event("auth_error", model="gemini-2.5-flash")
@@ -208,11 +208,14 @@ def test_account_stats_short_cooldown_sync():
     rem = stats.get_cooldown_remaining("gemini-2.5-flash")
     assert 0 < rem <= 60.0
 
+    # 模拟首轮短冷却到期后再次触发 429，逐级升级
+    stats.get_model_daily("gemini-2.5-flash").cooldown_until = 0.0
     stats.record_rate_limited(model="gemini-2.5-flash")
     assert not stats.is_available("gemini-2.5-flash")
     rem2 = stats.get_cooldown_remaining("gemini-2.5-flash")
     assert 0 < rem2 <= 60.0
 
+    stats.get_model_daily("gemini-2.5-flash").cooldown_until = 0.0
     stats.record_rate_limited(model="gemini-2.5-flash")
     assert not stats.is_available("gemini-2.5-flash")
     rem3 = stats.get_cooldown_remaining("gemini-2.5-flash")
@@ -385,7 +388,7 @@ async def test_auth_403_five_stage_retry_mechanism():
     assert manager.count == 4
     assert manager.current_prepared is None
 
-    # 尝试 5 (第 5 次 403): 切号
+    # 尝试 5 (第 5 次 403): 切号后单账号计数归零，累计跨号转移次数 +1 (CORE-11)
     with patch(
         "aistudio_api.application.api_service_gemini.try_switch_account",
         new_callable=AsyncMock,
@@ -395,14 +398,33 @@ async def test_auth_403_five_stage_retry_mechanism():
             err, model="gemini-3.8-flash", client=mock_client
         )
         assert should_retry is True
-        assert manager.count == 5
+        assert manager.per_account_403_count == 0
+        assert manager.total_403_failovers == 1
         assert manager.current_prepared is None
         mock_switch.assert_awaited_once()
 
-    # 尝试 6 (超过 5 次): 抛出 403 HTTPException
-    with pytest.raises(HTTPException) as exc_info:
-        await manager.handle_403(err, model="gemini-3.8-flash", client=mock_client)
-    assert exc_info.value.status_code == 403
+        # 备用账号获得完整 5 级自愈，第 2 次切号达到上限 (2/2)
+        for _ in range(5):
+            assert (
+                await manager.handle_403(
+                    err, model="gemini-3.8-flash", client=mock_client
+                )
+                is True
+            )
+        assert manager.total_403_failovers == 2
+        assert manager.per_account_403_count == 0
+
+        # 第 3 个账号走完前 4 次本地自愈，第 5 次因跨号转移达上限抛出 403 HTTPException
+        for _ in range(4):
+            assert (
+                await manager.handle_403(
+                    err, model="gemini-3.8-flash", client=mock_client
+                )
+                is True
+            )
+        with pytest.raises(HTTPException) as exc_info:
+            await manager.handle_403(err, model="gemini-3.8-flash", client=mock_client)
+        assert exc_info.value.status_code == 403
 
 
 async def _prepare_drifting_account_runtime(tmp_path, monkeypatch):

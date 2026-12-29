@@ -19,11 +19,13 @@ func (runtime *goWAARuntime) runProof(ctx context.Context, markRunning bool, fn 
 		return "", err
 	}
 	runtime.vmMu.Lock()
-	defer runtime.vmMu.Unlock()
 	if runtime.closed || runtime.vm == nil {
+		runtime.vmMu.Unlock()
 		return "", errors.New("SpiderMonkey WAA runtime 已关闭")
 	}
 	vm := runtime.vm
+	runtime.vmMu.Unlock()
+
 	proof, err := fn(vm)
 	if err != nil {
 		return "", err
@@ -32,7 +34,11 @@ func (runtime *goWAARuntime) runProof(ctx context.Context, markRunning bool, fn 
 		return "", errors.New("fresh WAA proof 前缀无效")
 	}
 	if markRunning {
-		runtime.running = vm
+		runtime.vmMu.Lock()
+		if !runtime.closed && runtime.vm == vm {
+			runtime.running = vm
+		}
+		runtime.vmMu.Unlock()
 	}
 	return proof, nil
 }

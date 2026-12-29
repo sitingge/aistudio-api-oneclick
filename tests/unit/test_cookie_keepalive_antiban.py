@@ -30,13 +30,11 @@ def test_keepalive_defaults_disable_active_browser_tab_polling(
 
 
 @pytest.mark.asyncio
-async def test_refresh_all_skips_python_rotate_cookies_when_extension_connected() -> None:
-    acc_covered = SimpleNamespace(
-        id="acc_1", enabled=True, needs_verification=False
-    )
-    acc_other = SimpleNamespace(
-        id="acc_2", enabled=True, needs_verification=False
-    )
+async def test_refresh_all_skips_python_rotate_cookies_when_extension_connected() -> (
+    None
+):
+    acc_covered = SimpleNamespace(id="acc_1", enabled=True, needs_verification=False)
+    acc_other = SimpleNamespace(id="acc_2", enabled=True, needs_verification=False)
     fake_service = SimpleNamespace(list_accounts=lambda: [acc_covered, acc_other])
 
     with (
@@ -68,11 +66,14 @@ async def test_refresh_all_skips_python_rotate_cookies_when_extension_connected(
 
     assert res["ok"] is True
     assert mock_refresh_account.await_count == 0
-    assert "跳过 Python 直连 RotateCookies" in res["results"]["acc_2"]["note"]
+    assert res["results"]["acc_2"]["skipped"] is True
+    assert "无法使用扩展保活" in res["results"]["acc_2"]["note"]
 
 
 @pytest.mark.asyncio
-async def test_401_recovery_deduplicates_by_cookie_id_and_stops_when_unchanged() -> None:
+async def test_401_recovery_deduplicates_by_cookie_id_and_stops_when_unchanged() -> (
+    None
+):
     api_service_gemini._LAST_BROWSER_REFRESH.clear()
 
     acc_u0 = SimpleNamespace(id="acc_u0", cookie_id="cookie_shared_edge")
@@ -138,6 +139,9 @@ async def test_401_recovery_deduplicates_by_cookie_id_and_stops_when_unchanged()
             )
         assert switched_2 is True
 
-    # Only 1 passive extension sync (force_tab=False) across both accounts in the same browser
-    assert mock_request_refresh.await_count == 1
-    assert mock_request_refresh.await_args.kwargs["force_tab"] is False
+    # acc_u0 completes Stage 1 (force_tab=False) + Stage 2 (force_tab=True);
+    # acc_u1 sharing the same cookie_id is deduplicated by cooldown with 0 extra calls.
+    assert mock_request_refresh.await_count == 2
+    assert [
+        call.kwargs["force_tab"] for call in mock_request_refresh.await_args_list
+    ] == [False, True]

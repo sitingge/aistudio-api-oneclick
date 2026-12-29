@@ -10,6 +10,7 @@ import type {
   ErrorListResponse,
   ExperimentalRoutingConfig,
   ExperimentalRoutingResponse,
+  ExtensionPairingTokenResponse,
   ExtensionSyncStatus,
   LiveModelsResponse,
   ModelCatalogConfig,
@@ -111,6 +112,16 @@ export const poolApi = {
 
   extensionStatus(): Promise<ExtensionSyncStatus> {
     return request<ExtensionSyncStatus>('/pool/extension/status')
+  },
+
+  extensionPairingToken(): Promise<ExtensionPairingTokenResponse> {
+    return request<ExtensionPairingTokenResponse>('/pool/extension/pairing-token')
+  },
+
+  rotateExtensionPairingToken(): Promise<ExtensionPairingTokenResponse> {
+    return request<ExtensionPairingTokenResponse>('/pool/extension/pairing-token/rotate', {
+      method: 'POST',
+    })
   },
 
   reloadExtensions(
@@ -257,7 +268,7 @@ export const poolApi = {
   /** 在账号绑定浏览器配置中打开它自己的 u/索引页面 */
   openAccountBrowser(accountId: string): Promise<AccountBrowserOpenResult> {
     return request<AccountBrowserOpenResult>(
-      `/accounts/${encodeURIComponent(accountId)}/open-browser`,
+      `/api/accounts/${encodeURIComponent(accountId)}/open-browser`,
       { method: 'POST' },
     )
   },
@@ -270,12 +281,12 @@ export const poolApi = {
     opened_browser?: AccountBrowserOpenResult
   }> {
     return request(
-      `/accounts/${encodeURIComponent(accountId)}/browser-login`,
+      `/api/accounts/${encodeURIComponent(accountId)}/browser-login`,
       { method: 'POST' },
     )
   },
 
-  browserLoginStatus(accountId: string): Promise<{
+  browserLoginStatus(accountId: string, signal?: AbortSignal): Promise<{
     running: boolean
     ok?: boolean
     needs_login?: boolean
@@ -284,7 +295,9 @@ export const poolApi = {
     error?: string
     has_profile?: boolean
   }> {
-    return request(`/accounts/${encodeURIComponent(accountId)}/browser-status`)
+    return request(`/api/accounts/${encodeURIComponent(accountId)}/browser-status`, {
+      signal,
+    })
   },
 
   /** 无头浏览器打开 AI Studio，让 Google 重新下发 Cookie */
@@ -296,7 +309,7 @@ export const poolApi = {
     error?: string
     url?: string
   }> {
-    return request(`/accounts/${encodeURIComponent(accountId)}/browser-refresh`, {
+    return request(`/api/accounts/${encodeURIComponent(accountId)}/browser-refresh`, {
       method: 'POST',
     })
   },
@@ -363,7 +376,7 @@ export const poolApi = {
   /** 用户确认已完成 Google 身份验证：清除标记并重新启用账号 */
   markAccountVerified(accountId: string): Promise<{ id: string; enabled: boolean; needs_verification: boolean }> {
     return request<{ id: string; enabled: boolean; needs_verification: boolean }>(
-      `/accounts/${encodeURIComponent(accountId)}/verify`,
+      `/api/accounts/${encodeURIComponent(accountId)}/verify`,
       { method: 'POST' },
     )
   },

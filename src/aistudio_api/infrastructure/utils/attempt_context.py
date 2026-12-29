@@ -11,7 +11,9 @@ from __future__ import annotations
 from contextvars import ContextVar
 from typing import Any
 
-_current: ContextVar[dict[str, Any] | None] = ContextVar("aistudio_attempt", default=None)
+_current: ContextVar[dict[str, Any] | None] = ContextVar(
+    "aistudio_attempt", default=None
+)
 
 
 def set_attempt_account(

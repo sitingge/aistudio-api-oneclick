@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import re
+import threading
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -11,7 +13,11 @@ import yaml
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from aistudio_api.api.dependencies import get_runtime_state, require_local_extension
+from aistudio_api.api.dependencies import (
+    get_runtime_state,
+    require_local_extension,
+    verify_or_bind_extension_instance,
+)
 from aistudio_api.api.response_models import (
     HealthResponse,
     ModelStatsResponse,
@@ -24,7 +30,7 @@ from aistudio_api.infrastructure.gateway.model_defaults import (
     invalidate_config_cache,
 )
 from aistudio_api.infrastructure.utils.activity_log import mask_api_key
-from aistudio_api.infrastructure.utils.common import atomic_write_text
+from aistudio_api.infrastructure.utils.common import atomic_write_text, redact_proxy_url
 from aistudio_api.infrastructure.utils.logger import get_logger
 
 logger = get_logger("routes.system")
@@ -35,6 +41,131 @@ if TYPE_CHECKING:
 public_router = APIRouter()
 protected_router = APIRouter()
 _BACKGROUND_TASKS: set[object] = set()
+_RESTART_LOCK = threading.Lock()
+_restart_scheduled: bool = False
+
+_MAX_CONFIG_YAML_BYTES = 1 * 1024 * 1024
+_MAX_YAML_ALIAS_EXPANSIONS = 32
+_MAX_YAML_WALK_NODES = 50_000
+_MAX_YAML_WALK_DEPTH = 32
+_VALID_LOG_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
+_SAFE_PROFILE_DIR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._@+\-]{0,127}$")
+
+
+def _safe_load_bounded_yaml(yaml_content: str) -> Any:
+    """安全解析 config.yaml：限制体积 <= 1 MiB、别名展开次数与展开后节点总量（防 Billion Laughs）。"""
+    if len(yaml_content.encode("utf-8")) > _MAX_CONFIG_YAML_BYTES:
+        raise HTTPException(400, detail="YAML 配置内容超过 1 MiB 安全大小上限，已拒绝")
+
+    class _BoundedSafeLoader(yaml.SafeLoader):
+        def __init__(self, stream: Any) -> None:
+            super().__init__(stream)
+            self._alias_count = 0
+
+        def compose_node(self, parent: Any, index: Any) -> Any:
+            if self.check_event(yaml.AliasEvent):
+                self._alias_count += 1
+                if self._alias_count > _MAX_YAML_ALIAS_EXPANSIONS:
+                    raise yaml.YAMLError("YAML 别名展开次数超过安全上限")
+            return super().compose_node(parent, index)
+
+    try:
+        parsed = yaml.load(yaml_content, Loader=_BoundedSafeLoader)
+    except yaml.YAMLError as e:
+        raise HTTPException(
+            400, detail=f"YAML 语法或安全校验失败: {describe_yaml_error(e)}"
+        ) from e
+
+    # 不做对象去重地遍历展开后结构，防嵌套别名放大（如 &a [x,x], &b [*a,*a]...）
+    visited = 0
+    stack: list[tuple[Any, int]] = [(parsed, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > _MAX_YAML_WALK_DEPTH:
+            raise HTTPException(400, detail="YAML 嵌套层级超过安全上限")
+        visited += 1
+        if visited > _MAX_YAML_WALK_NODES:
+            raise HTTPException(
+                400, detail="YAML 展开节点总数超过安全上限（疑似别名炸弹）"
+            )
+        if isinstance(node, dict):
+            for k, v in node.items():
+                stack.append((k, depth + 1))
+                stack.append((v, depth + 1))
+        elif isinstance(node, list):
+            for item in node:
+                stack.append((item, depth + 1))
+    return parsed
+
+
+def _check_duplicate_api_keys_in_parsed(parsed: dict[str, Any]) -> None:
+    """校验 api_keys 中不允许出现重复密钥，避免鉴权集合与策略匹配分裂。"""
+    raw_keys = parsed.get("api_keys")
+    seen: set[str] = set()
+    extracted: list[str] = []
+    if isinstance(raw_keys, list):
+        for item in raw_keys:
+            if isinstance(item, str) and item.strip():
+                extracted.append(item.strip())
+            elif isinstance(item, dict):
+                kv = str(item.get("key") or "").strip()
+                if kv:
+                    extracted.append(kv)
+    elif isinstance(raw_keys, str):
+        for line in raw_keys.splitlines():
+            for part in line.split(","):
+                if part.strip():
+                    extracted.append(part.strip())
+    for k in extracted:
+        if k in seen:
+            raise HTTPException(
+                400,
+                detail="配置校验失败: api_keys 中存在重复的 API Key，请去重后再保存",
+            )
+        seen.add(k)
+
+
+def _validate_profile_dir_param(
+    profile_dir: str | None, *, browser_hint: str | None = None
+) -> str | None:
+    """显式校验 profile_dir 必须为合法单段目录名且命中已发现的浏览器配置列表，非法返回 400。"""
+    if profile_dir is None:
+        return None
+    cleaned = str(profile_dir).strip()
+    if not cleaned:
+        return None
+    if (
+        "/" in cleaned
+        or "\\" in cleaned
+        or ".." in cleaned
+        or "\x00" in cleaned
+        or cleaned.startswith("-")
+        or not _SAFE_PROFILE_DIR_RE.fullmatch(cleaned)
+    ):
+        raise HTTPException(
+            400,
+            detail="非法的 profile_dir 参数：仅允许安全的单段配置目录名",
+        )
+    from aistudio_api.infrastructure.browser import extension_bridge
+
+    discovered = extension_bridge.discover_extension_profiles()
+    known_dirs: set[str] = set()
+    for p in discovered:
+        if not isinstance(p, dict):
+            continue
+        if browser_hint:
+            p_browser = str(p.get("browser") or "").strip().lower()
+            if p_browser and p_browser != browser_hint.strip().lower():
+                continue
+        pdir = str(p.get("profile_dir") or "").strip()
+        if pdir:
+            known_dirs.add(pdir)
+    if cleaned not in known_dirs:
+        raise HTTPException(
+            400,
+            detail="未知或未授权的浏览器配置目录 profile_dir，请先刷新已发现浏览器列表",
+        )
+    return cleaned
 
 
 def health_response() -> HealthResponse:
@@ -245,7 +376,9 @@ async def get_rotation_accounts(
 async def force_next_account(
     runtime_state: RuntimeState = Depends(get_runtime_state),
 ) -> dict[str, object]:
-    """强制切换到下一个可用账号。"""
+    """强制切换到下一个可用账号（持 _switch_lock 互斥）。"""
+    from aistudio_api.application.account_orchestrator import activate_account_locked
+
     rotator = runtime_state.rotator
     if rotator is None:
         raise HTTPException(503, detail="调度器未初始化")
@@ -260,10 +393,15 @@ async def force_next_account(
     if account_service is None or client is None or client.session is None:
         raise HTTPException(503, detail="服务未就绪")
 
-    result = await account_service.activate_account(
-        next_account.id,
-        client.session,
-    )
+    try:
+        result = await activate_account_locked(
+            next_account.id,
+            account_svc=account_service,
+            session=client.session,
+            require_enabled=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
 
     if result is None:
         raise HTTPException(500, detail="切换失败")
@@ -291,6 +429,8 @@ class ConfigYamlUpdateRequest(BaseModel):
 @protected_router.get("/config")
 async def get_system_config() -> dict[str, object]:
     """获取系统运行配置与 config.yaml 内容。"""
+    import hashlib
+
     from aistudio_api.config import get_proxy_status, settings
     from aistudio_api.infrastructure.utils.logger import (
         get_dump_dir,
@@ -299,8 +439,6 @@ async def get_system_config() -> dict[str, object]:
         is_dump_requests_enabled,
         is_dump_to_file_enabled,
     )
-
-    import hashlib
 
     config_yaml_path = _resolve_config_path(None)
     yaml_content = ""
@@ -315,7 +453,9 @@ async def get_system_config() -> dict[str, object]:
             _parsed_check = yaml.safe_load(yaml_content)
             if _parsed_check is not None and not isinstance(_parsed_check, dict):
                 yaml_valid = False
-                yaml_error = f"YAML 顶层必须是字典结构（当前为 {type(_parsed_check).__name__}）"
+                yaml_error = (
+                    f"YAML 顶层必须是字典结构（当前为 {type(_parsed_check).__name__}）"
+                )
         except yaml.YAMLError as exc:
             yaml_valid = False
             yaml_error = describe_yaml_error(exc)
@@ -327,16 +467,18 @@ async def get_system_config() -> dict[str, object]:
 
     signer_proc = get_signer_process()
     proxy = get_proxy_status()
+    safe_proxy_url = redact_proxy_url(str(proxy["url"])) if proxy.get("url") else None
+    safe_proxy = {**proxy, "url": safe_proxy_url}
     return {
         "port": settings.port,
         "signer_mode": "local_ipc",
         "signer_ready": is_signer_binary_ready(),
         "signer_running": signer_proc.is_running,
-        "proxy_configured": bool(proxy["configured"]),
-        "proxy_url": proxy["url"],
-        "proxy_source": proxy["source"],
-        "proxy_source_label": proxy["source_label"],
-        "proxy": proxy,
+        "proxy_configured": bool(safe_proxy["configured"]),
+        "proxy_url": safe_proxy_url,
+        "proxy_source": safe_proxy["source"],
+        "proxy_source_label": safe_proxy["source_label"],
+        "proxy": safe_proxy,
         "auth_enabled": settings.auth_enabled,
         "auth_source": get_web_auth_source(),
         "yaml_content": yaml_content,
@@ -369,10 +511,12 @@ async def update_proxy_mode(req: ProxyModeRequest) -> dict[str, object]:
     from aistudio_api.config import set_proxy_mode
 
     result = set_proxy_mode(req.mode)
+    safe_url = redact_proxy_url(str(result["url"])) if result.get("url") else None
+    result["url"] = safe_url
     logger.info(
         "代理模式已更新: mode=%s, url=%s, source=%s",
         req.mode,
-        result.get("url") or "直连/TUN",
+        safe_url or "直连/TUN",
         result.get("source"),
     )
     return result
@@ -397,18 +541,26 @@ async def update_config_yaml(req: ConfigYamlUpdateRequest) -> dict[str, object]:
         CONFIG_FILE_LOCK,
         validate_config_sections,
     )
+    from aistudio_api.infrastructure.utils.logger import validate_safe_dump_dir
 
-    try:
-        parsed = yaml.safe_load(req.yaml_content)
-        if parsed is not None and not isinstance(parsed, dict):
-            raise HTTPException(400, detail="YAML 顶层必须为字典结构")
-    except yaml.YAMLError as e:
-        raise HTTPException(400, detail=f"YAML 语法格式错误: {describe_yaml_error(e)}") from e
+    parsed = _safe_load_bounded_yaml(req.yaml_content)
+    if parsed is not None and not isinstance(parsed, dict):
+        raise HTTPException(400, detail="YAML 顶层必须为字典结构")
     if isinstance(parsed, dict):
+        _check_duplicate_api_keys_in_parsed(parsed)
         try:
             validate_config_sections(parsed)
         except ValueError as e:
             raise HTTPException(400, detail=f"配置校验失败: {e}") from e
+        raw_logging_pre = (
+            parsed["logging"] if isinstance(parsed.get("logging"), dict) else {}
+        )
+        raw_dump_dir_pre = raw_logging_pre.get("dump_dir")
+        if raw_dump_dir_pre is not None and str(raw_dump_dir_pre).strip():
+            try:
+                validate_safe_dump_dir(str(raw_dump_dir_pre).strip())
+            except ValueError as e:
+                raise HTTPException(400, detail=str(e)) from e
     config_yaml_path = _resolve_config_path(None)
     with CONFIG_FILE_LOCK:
         current_disk_text = ""
@@ -451,7 +603,7 @@ async def update_config_yaml(req: ConfigYamlUpdateRequest) -> dict[str, object]:
                     detail="配置文件在您打开后已被其他操作更新（例如新建/修改了 API Key 或开关），请先刷新最新配置再保存。",
                 )
         try:
-            atomic_write_text(config_yaml_path, req.yaml_content)
+            atomic_write_text(config_yaml_path, req.yaml_content, mode=0o600)
             invalidate_config_cache()
         except Exception as e:
             raise HTTPException(500, detail=f"写入配置文件失败: {e}") from e
@@ -478,15 +630,11 @@ async def update_config_yaml(req: ConfigYamlUpdateRequest) -> dict[str, object]:
             else None
         )
         set_dump_to_file(
-            bool(raw_logging["dump_to_file"])
-            if "dump_to_file" in raw_logging
-            else None
+            bool(raw_logging["dump_to_file"]) if "dump_to_file" in raw_logging else None
         )
         raw_dump_dir = raw_logging.get("dump_dir")
         clean_dump_dir = (
-            str(raw_dump_dir).strip() or None
-            if raw_dump_dir is not None
-            else None
+            str(raw_dump_dir).strip() or None if raw_dump_dir is not None else None
         )
         try:
             set_dump_dir(clean_dump_dir)
@@ -509,7 +657,7 @@ class LoggingConfigRequest(BaseModel):
 
 @protected_router.put("/config/logging")
 async def update_logging_config(req: LoggingConfigRequest) -> dict[str, object]:
-    """更新系统日志级别与请求转储配置，并持久化到 config.yaml。"""
+    """先完整校验并原子写盘，再更新内存日志状态，防止写盘失败导致内存与磁盘配置失步。"""
     from aistudio_api.infrastructure.gateway.model_defaults import (
         update_configured_logging_settings,
     )
@@ -523,26 +671,49 @@ async def update_logging_config(req: LoggingConfigRequest) -> dict[str, object]:
         set_dump_requests,
         set_dump_to_file,
         set_log_level,
+        validate_safe_dump_dir,
     )
 
+    clean_level: str | None = None
     if req.level is not None:
-        set_log_level(req.level)
+        clean_level = str(req.level).strip().upper()
+        if clean_level not in _VALID_LOG_LEVELS:
+            raise HTTPException(
+                400,
+                detail=f"无效的日志级别: {req.level}（仅支持 DEBUG/INFO/WARNING/ERROR/CRITICAL）",
+            )
+
+    clean_dump_dir: str | None = None
+    if req.dump_dir is not None:
+        stripped = req.dump_dir.strip()
+        if stripped:
+            try:
+                clean_dump_dir = str(validate_safe_dump_dir(stripped))
+            except ValueError as e:
+                raise HTTPException(400, detail=str(e)) from e
+        else:
+            clean_dump_dir = ""
+
+    # 先完成磁盘校验与持久化，失败时绝不污染运行态内存开关
+    try:
+        update_configured_logging_settings(
+            level=clean_level,
+            dump_requests=req.dump_requests,
+            dump_to_file=req.dump_to_file,
+            dump_dir=clean_dump_dir,
+        )
+    except ValueError as e:
+        raise HTTPException(400, detail=str(e)) from e
+
+    if clean_level is not None:
+        set_log_level(clean_level)
     if req.dump_requests is not None:
         set_dump_requests(req.dump_requests)
     if req.dump_to_file is not None:
         set_dump_to_file(req.dump_to_file)
     if req.dump_dir is not None:
-        try:
-            set_dump_dir(req.dump_dir.strip() or None)
-        except ValueError as e:
-            raise HTTPException(400, detail=str(e)) from e
+        set_dump_dir(clean_dump_dir or None)
 
-    update_configured_logging_settings(
-        level=req.level,
-        dump_requests=req.dump_requests,
-        dump_to_file=req.dump_to_file,
-        dump_dir=req.dump_dir,
-    )
     logger.info(
         "日志配置已更新: 级别=%s, 请求转储=%s, 文件转储=%s, 目录=%s",
         get_log_level(),
@@ -1087,7 +1258,9 @@ async def create_api_key_template(
             "rpm_limit": req.rpm_limit,
             "daily_limit": req.daily_limit,
             "total_limit": req.total_limit,
-            "model_limits": {k: v.model_dump() for k, v in (req.model_limits or {}).items()},
+            "model_limits": {
+                k: v.model_dump() for k, v in (req.model_limits or {}).items()
+            },
             "default_expire_value": req.default_expire_value,
             "default_expire_unit": req.default_expire_unit,
             "created_at": now_str,
@@ -1102,10 +1275,14 @@ async def create_api_key_template(
             serialize_api_key_template_for_yaml(t) for t in templates
         ]
         atomic_write_text(
-            config_path, yaml.dump(parsed, allow_unicode=True, sort_keys=False)
+            config_path,
+            yaml.dump(parsed, allow_unicode=True, sort_keys=False),
+            mode=0o600,
         )
         invalidate_config_cache()
-    logger.info("创建 API Key 配置模板: id=%s, name=%s", norm_tpl["id"], norm_tpl["name"])
+    logger.info(
+        "创建 API Key 配置模板: id=%s, name=%s", norm_tpl["id"], norm_tpl["name"]
+    )
     return _build_api_key_template_model(norm_tpl)
 
 
@@ -1181,10 +1358,14 @@ async def update_api_key_template(
             serialize_api_key_template_for_yaml(t) for t in new_templates
         ]
         atomic_write_text(
-            config_path, yaml.dump(parsed, allow_unicode=True, sort_keys=False)
+            config_path,
+            yaml.dump(parsed, allow_unicode=True, sort_keys=False),
+            mode=0o600,
         )
         invalidate_config_cache()
-    logger.info("更新 API Key 配置模板: id=%s, name=%s", template_id, updated_tpl["name"])
+    logger.info(
+        "更新 API Key 配置模板: id=%s, name=%s", template_id, updated_tpl["name"]
+    )
     return _build_api_key_template_model(updated_tpl)
 
 
@@ -1209,7 +1390,9 @@ async def delete_api_key_template(template_id: str) -> dict[str, bool]:
             serialize_api_key_template_for_yaml(t) for t in remaining
         ]
         atomic_write_text(
-            config_path, yaml.dump(parsed, allow_unicode=True, sort_keys=False)
+            config_path,
+            yaml.dump(parsed, allow_unicode=True, sort_keys=False),
+            mode=0o600,
         )
         invalidate_config_cache()
     logger.info("删除 API Key 配置模板: id=%s", template_id)
@@ -1268,7 +1451,9 @@ async def batch_create_api_keys(
         name_prefix = (
             req.name_prefix.strip()
             if req.name_prefix and req.name_prefix.strip()
-            else (str(tpl.get("key_name_prefix") or tpl.get("name")) if tpl else "API Key")
+            else (
+                str(tpl.get("key_name_prefix") or tpl.get("name")) if tpl else "API Key"
+            )
         )
         enabled_val = (
             bool(req.enabled)
@@ -1334,7 +1519,9 @@ async def batch_create_api_keys(
 
         parsed["api_keys"] = [serialize_api_key_record_for_yaml(r) for r in records]
         atomic_write_text(
-            config_path, yaml.dump(parsed, allow_unicode=True, sort_keys=False)
+            config_path,
+            yaml.dump(parsed, allow_unicode=True, sort_keys=False),
+            mode=0o600,
         )
         invalidate_config_cache()
     logger.info(
@@ -1374,9 +1561,13 @@ async def batch_delete_api_keys(req: BatchDeleteApiKeysRequest) -> dict[str, obj
         remaining = [r for r in records if r["key"] not in target_set]
         deleted_keys = [r["key"] for r in records if r["key"] in target_set]
         if deleted_keys:
-            parsed["api_keys"] = [serialize_api_key_record_for_yaml(r) for r in remaining]
+            parsed["api_keys"] = [
+                serialize_api_key_record_for_yaml(r) for r in remaining
+            ]
             atomic_write_text(
-                config_path, yaml.dump(parsed, allow_unicode=True, sort_keys=False)
+                config_path,
+                yaml.dump(parsed, allow_unicode=True, sort_keys=False),
+                mode=0o600,
             )
             invalidate_config_cache()
     if deleted_keys:
@@ -1448,7 +1639,11 @@ async def create_api_key(
         name = (
             req.name.strip()
             if req.name and req.name.strip() and req.name.strip() != "API Key"
-            else (str(tpl.get("key_name_prefix") or tpl.get("name")) if tpl else (req.name.strip() or "API Key"))
+            else (
+                str(tpl.get("key_name_prefix") or tpl.get("name"))
+                if tpl
+                else (req.name.strip() or "API Key")
+            )
         )
 
         records = _load_normalized_api_keys_from_yaml(parsed)
@@ -1499,7 +1694,9 @@ async def create_api_key(
 
         parsed["api_keys"] = [serialize_api_key_record_for_yaml(r) for r in records]
         atomic_write_text(
-            config_path, yaml.dump(parsed, allow_unicode=True, sort_keys=False)
+            config_path,
+            yaml.dump(parsed, allow_unicode=True, sort_keys=False),
+            mode=0o600,
         )
         invalidate_config_cache()
 
@@ -1547,7 +1744,6 @@ async def delete_api_key(key_value: str) -> dict[str, bool]:
         api_key_usage_store,
         serialize_api_key_record_for_yaml,
     )
-
     from aistudio_api.infrastructure.gateway.model_defaults import CONFIG_FILE_LOCK
 
     config_path = _resolve_config_path(None)
@@ -1561,7 +1757,9 @@ async def delete_api_key(key_value: str) -> dict[str, bool]:
 
         parsed["api_keys"] = [serialize_api_key_record_for_yaml(r) for r in remaining]
         atomic_write_text(
-            config_path, yaml.dump(parsed, allow_unicode=True, sort_keys=False)
+            config_path,
+            yaml.dump(parsed, allow_unicode=True, sort_keys=False),
+            mode=0o600,
         )
         invalidate_config_cache()
     api_key_usage_store.reset_usage(key_value)
@@ -1581,7 +1779,6 @@ async def update_api_key_name(
         normalize_api_key_record,
         serialize_api_key_record_for_yaml,
     )
-
     from aistudio_api.infrastructure.gateway.model_defaults import CONFIG_FILE_LOCK
 
     config_path = _resolve_config_path(None)
@@ -1618,15 +1815,12 @@ async def update_api_key_name(
                 ):
                     merged["expires_at"] = None
                     renewed_expiry = True
-                elif (
-                    (req.expires_at is not None and req.expires_at.strip())
-                    or any(
-                        v is not None and int(v) > 0
-                        for v in (
-                            req.expires_in_minutes,
-                            req.expires_in_hours,
-                            req.expires_in_days,
-                        )
+                elif (req.expires_at is not None and req.expires_at.strip()) or any(
+                    v is not None and int(v) > 0
+                    for v in (
+                        req.expires_in_minutes,
+                        req.expires_in_hours,
+                        req.expires_in_days,
                     )
                 ):
                     try:
@@ -1663,7 +1857,9 @@ async def update_api_key_name(
 
         parsed["api_keys"] = [serialize_api_key_record_for_yaml(r) for r in new_records]
         atomic_write_text(
-            config_path, yaml.dump(parsed, allow_unicode=True, sort_keys=False)
+            config_path,
+            yaml.dump(parsed, allow_unicode=True, sort_keys=False),
+            mode=0o600,
         )
         invalidate_config_cache()
     logger.info(
@@ -2018,7 +2214,9 @@ async def pool_models_live(
         probe_ids: list[str] = []
         seen_probe_ids: set[str] = set()
         for m in models:
-            mid = str(m.get("id") or m.get("name") or "").removeprefix("models/").strip()
+            mid = (
+                str(m.get("id") or m.get("name") or "").removeprefix("models/").strip()
+            )
             if mid and mid not in seen_probe_ids:
                 seen_probe_ids.add(mid)
                 probe_ids.append(mid)
@@ -2442,9 +2640,13 @@ async def pool_model_quotas(
         channel_keys = [suffix for suffix, _, _ in supported_channels_for_model(mid)]
         img_caps = get_image_model_capabilities(mid)
         is_image = bool(img_caps.get("is_image"))
-        raw_model_item = m.get("_raw_item") if isinstance(m.get("_raw_item"), dict) else None
+        raw_model_item = (
+            m.get("_raw_item") if isinstance(m.get("_raw_item"), dict) else None
+        )
         supported_t_levels, default_t_level, t_source = (
-            model_discovery.get_supported_thinking_levels(mid, model_info=raw_model_item)
+            model_discovery.get_supported_thinking_levels(
+                mid, model_info=raw_model_item
+            )
         )
         supported_t_set = set(supported_t_levels)
 
@@ -2744,7 +2946,9 @@ async def update_pool_enhancements(
             raise HTTPException(400, detail=f"配置校验失败: {e}") from e
 
         atomic_write_text(
-            config_path, yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False)
+            config_path,
+            yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False),
+            mode=0o600,
         )
         invalidate_config_cache()
     at_cfg = enh.get("anti_truncation")
@@ -2906,7 +3110,9 @@ async def update_pool_experimental_routing(
             "same_tier_failover": bool(current.get("same_tier_failover", True))
             if req.same_tier_failover is None
             else bool(req.same_tier_failover),
-            "independent_model_quotas": bool(current.get("independent_model_quotas", True))
+            "independent_model_quotas": bool(
+                current.get("independent_model_quotas", True)
+            )
             if req.independent_model_quotas is None
             else bool(req.independent_model_quotas),
         }
@@ -2941,7 +3147,9 @@ async def update_pool_experimental_routing(
             raise HTTPException(400, detail=f"配置校验失败: {e}") from e
 
         atomic_write_text(
-            config_path, yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False)
+            config_path,
+            yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False),
+            mode=0o600,
         )
         invalidate_config_cache()
     saved = get_configured_experimental_routing()
@@ -3000,7 +3208,9 @@ async def update_pool_quota_reset(req: QuotaResetUpdateRequest) -> dict[str, obj
             raise HTTPException(400, detail=f"配置校验失败: {e}") from e
 
         atomic_write_text(
-            config_path, yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False)
+            config_path,
+            yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False),
+            mode=0o600,
         )
         invalidate_config_cache()
     logger.info("已更新每日额度刷新时刻: timezone=%s, %02d:%02d", tz_name, hour, minute)
@@ -3033,10 +3243,39 @@ async def pool_bulk_action(
                 if enabled:
                     rotator.clear_cooldown(acc_id, preserve_drip=True)
     elif action == "delete":
+        active_before = service.get_active_account()
+        active_before_id = active_before.id if active_before is not None else None
+        active_deleted = False
         for acc_id in ids:
             if service.delete_account(acc_id):
+                if acc_id == active_before_id:
+                    active_deleted = True
                 rotator.remove_account(acc_id)
                 affected.append(acc_id)
+        if active_deleted:
+            gateway_session = (
+                runtime_state.client.session if runtime_state.client else None
+            )
+            if gateway_session is not None:
+                from aistudio_api.application.account_orchestrator import (
+                    failover_after_delete_locked,
+                )
+
+                await failover_after_delete_locked(
+                    account_svc=service,
+                    session=gateway_session,
+                )
+            else:
+                healthy = next(
+                    (
+                        a
+                        for a in service.list_accounts()
+                        if a.enabled and not getattr(a, "needs_verification", False)
+                    ),
+                    None,
+                )
+                if healthy is not None:
+                    service.set_active_account(healthy.id)
     elif action in ("clear_cooldown", "reset"):
         if ids:
             for acc_id in ids:
@@ -3242,9 +3481,18 @@ async def pool_import(
 
     client = runtime_state.client
     if created and not had_active and client is not None and client.session is not None:
+        from aistudio_api.application.account_orchestrator import (
+            activate_account_locked,
+        )
+
         first_id = str(created[0]["id"])
         try:
-            await service.activate_account(first_id, client.session)
+            await activate_account_locked(
+                first_id,
+                account_svc=service,
+                session=client.session,
+                require_enabled=True,
+            )
         except Exception as e:
             logger.warning("号池导入后激活首个账号失败: %s", e)
 
@@ -3458,9 +3706,29 @@ async def pool_extension_config() -> dict[str, object]:
         "ok": True,
         "config": {
             "enabled": bool(cfg.get("enabled", True)),
-            "extension_interval_minutes": int(cfg.get("extension_interval_minutes", 30) or 30),
+            "extension_interval_minutes": int(
+                cfg.get("extension_interval_minutes", 30) or 30
+            ),
         },
     }
+
+
+@protected_router.get("/pool/extension/pairing-token")
+async def get_extension_pairing_token() -> dict[str, object]:
+    """返回本机扩展配对令牌及已登记的精确 Firefox Origin 列表（供控制台一键复制与管理）。"""
+    from aistudio_api.application.admin_access import get_extension_pairing_snapshot
+
+    return get_extension_pairing_snapshot()
+
+
+@protected_router.post("/pool/extension/pairing-token/rotate")
+async def rotate_extension_pairing_token_route() -> dict[str, object]:
+    """轮换本机扩展配对令牌，并清空所有已登记的 Firefox Origin 与实例队列绑定。"""
+    from aistudio_api.application.admin_access import rotate_extension_pairing_token
+
+    new_token = rotate_extension_pairing_token()
+    logger.info("已轮换本机扩展配对令牌并清空已登记的 Firefox Origin 与实例绑定")
+    return {"token": new_token, "allowed_moz_origins": []}
 
 
 @public_router.get(
@@ -3475,10 +3743,11 @@ async def pool_extension_wait(
     instance_id: str | None = None,
     browser_label: str | None = None,
 ) -> dict[str, object]:
-    """扩展后台长轮询等待热重载/配置变更/刷新指令（免管理密码，仅限本机直连）。"""
+    """扩展后台长轮询等待热重载/配置变更/刷新指令（本机强制配对令牌 + instance_id 绑定校验）。"""
     from aistudio_api.infrastructure.browser import extension_bridge
     from aistudio_api.infrastructure.utils.activity_log import is_direct_local_request
 
+    verify_or_bind_extension_instance(request, instance_id)
     return await extension_bridge.wait_for_command(
         timeout=timeout,
         version=version,
@@ -3519,10 +3788,13 @@ async def pool_extension_restart_browser(
             403,
             detail="仅允许在本机（127.0.0.1）控制台触发浏览器安全重启",
         )
+    safe_profile_dir = _validate_profile_dir_param(
+        req.profile_dir, browser_hint=req.browser_hint
+    )
     return await asyncio.to_thread(
         extension_bridge.restart_browser_for_legacy_extension,
         browser_hint=req.browser_hint,
-        profile_dir=req.profile_dir,
+        profile_dir=safe_profile_dir,
     )
 
 
@@ -3542,9 +3814,10 @@ async def pool_extension_open_firefox_debug(
             403,
             detail="仅允许在本机（127.0.0.1）控制台打开本机 Firefox 调试页",
         )
+    safe_profile_dir = _validate_profile_dir_param(profile_dir, browser_hint="firefox")
     return await asyncio.to_thread(
         extension_bridge.open_firefox_debug_page,
-        profile_dir=profile_dir,
+        profile_dir=safe_profile_dir,
     )
 
 
@@ -3566,10 +3839,14 @@ async def pool_extension_consent(
     "/pool/extension/report",
     dependencies=[Depends(require_local_extension)],
 )
-async def pool_extension_report(req: ExtensionReportRequest) -> dict[str, object]:
-    """本机扩展回报无法获取登录态或刷新异常（免管理密码，仅限本机直连）。"""
+async def pool_extension_report(
+    req: ExtensionReportRequest,
+    request: Request,
+) -> dict[str, object]:
+    """扩展回报无法获取登录态或刷新异常（本机强制配对令牌 + instance_id 绑定校验）。"""
     from aistudio_api.infrastructure.browser import extension_bridge
 
+    verify_or_bind_extension_instance(request, req.instance_id)
     return extension_bridge.report_from_extension(
         request_id=req.request_id,
         ok=req.ok,
@@ -3616,10 +3893,18 @@ async def pool_extension_browser_settings(
 
 @protected_router.post("/pool/extension/browsers/launch")
 async def pool_extension_browser_launch(
+    request: Request,
     req: BrowserLaunchRequest = Body(default_factory=BrowserLaunchRequest),
 ) -> dict[str, object]:
-    """启动单个指定浏览器配置或全部未禁用的已装扩展浏览器打开 PG。"""
+    """仅限本机：启动单个指定浏览器配置或全部未禁用的已装扩展浏览器打开 PG。"""
     from aistudio_api.infrastructure.browser import extension_bridge
+    from aistudio_api.infrastructure.utils.activity_log import is_direct_local_request
+
+    if not is_direct_local_request(request):
+        raise HTTPException(
+            403,
+            detail="仅允许在本机（127.0.0.1）控制台拉起宿主机浏览器",
+        )
 
     target_url = req.url or extension_bridge.PG_URL
     try:
@@ -3655,12 +3940,19 @@ async def pool_extension_browser_launch(
 
 @protected_router.post("/pool/extension/trigger")
 async def pool_extension_trigger(
+    request: Request,
     req: ExtensionTriggerRequest = Body(default_factory=ExtensionTriggerRequest),
 ) -> dict[str, object]:
-    """触发真实浏览器扩展无感知刷新或打开真实浏览器 PG 页。"""
+    """触发真实浏览器扩展无感知刷新或打开真实浏览器 PG 页（open_browser=True 仅限本机）。"""
     from aistudio_api.infrastructure.browser import extension_bridge
+    from aistudio_api.infrastructure.utils.activity_log import is_direct_local_request
 
     if req.open_browser:
+        if not is_direct_local_request(request):
+            raise HTTPException(
+                403,
+                detail="仅允许在本机（127.0.0.1）控制台拉起宿主机浏览器",
+            )
         opened = extension_bridge.launch_enabled_extension_browsers()
         if not opened.get("launched"):
             opened = extension_bridge.open_pg_in_real_browser()
@@ -3743,30 +4035,58 @@ async def pool_network_info(request: Request) -> dict[str, object]:
     import os
 
     from aistudio_api.api.state import runtime_state
-    from aistudio_api.config import settings
+    from aistudio_api.config import resolve_server_host, settings
     from aistudio_api.infrastructure.gateway.model_defaults import (
         get_configured_api_keys,
         get_configured_network_access,
         get_configured_server_settings,
     )
+    from aistudio_api.infrastructure.utils.activity_log import (
+        _is_trusted_proxy_ip,
+        normalize_client_ip,
+    )
 
     lan_ips = _detect_lan_ipv4_addresses()
     port = int(getattr(runtime_state, "listen_port", None) or settings.port)
-    listen_host = str(getattr(runtime_state, "listen_host", None) or settings.host or "0.0.0.0")
+    listen_host = str(
+        getattr(runtime_state, "listen_host", None)
+        or settings.host
+        or resolve_server_host()
+    )
     server_cfg = get_configured_server_settings()
     configured_port = int(server_cfg.get("port") or port)
     configured_host = str(server_cfg.get("host") or listen_host)
     env_port_override = bool((os.getenv("AISTUDIO_PORT") or "").strip())
-    env_host_override = bool((os.getenv("AISTUDIO_HOST") or "").strip())
+    env_host_override = bool(
+        (os.getenv("AISTUDIO_HOST") or os.getenv("AISTUDIO_BIND_IP") or "").strip()
+    )
     configured_keys = get_configured_api_keys() | settings.api_keys
-    host_header = (
-        request.headers.get("x-forwarded-host") or request.headers.get("host") or ""
-    ).strip()
-    scheme = (
-        (request.headers.get("x-forwarded-proto") or request.url.scheme or "http")
+
+    # 仅在可信代理下才采信 X-Forwarded-Proto / X-Forwarded-Host，且协议严格限制为 http/https
+    raw_peer = request.client.host if request.client else None
+    peer_ip = normalize_client_ip(str(raw_peer)) if raw_peer else None
+    trust_fwd = _is_trusted_proxy_ip(peer_ip)
+
+    raw_host = (
+        (
+            (request.headers.get("x-forwarded-host") if trust_fwd else None)
+            or request.headers.get("host")
+            or ""
+        )
         .split(",")[0]
         .strip()
     )
+    if any(ch in raw_host for ch in ("/", "\\", "@", " ", "\t", "\r", "\n")):
+        raw_host = (request.headers.get("host") or "").strip()
+        if any(ch in raw_host for ch in ("/", "\\", "@", " ", "\t", "\r", "\n")):
+            raw_host = ""
+
+    raw_scheme = (
+        (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+        if trust_fwd
+        else ""
+    ) or (request.url.scheme or "http").strip().lower()
+    scheme = raw_scheme if raw_scheme in ("http", "https") else "http"
 
     from aistudio_api.application.admin_access import get_web_auth_source
 
@@ -3779,8 +4099,8 @@ async def pool_network_info(request: Request) -> dict[str, object]:
         "env_host_override": env_host_override,
         "lan_ips": lan_ips,
         "primary_lan_ip": lan_ips[0] if lan_ips else None,
-        "current_origin": f"{scheme}://{host_header}"
-        if host_header
+        "current_origin": f"{scheme}://{raw_host}"
+        if raw_host
         else f"http://127.0.0.1:{port}",
         "api_key_configured": bool(configured_keys),
         "api_key_count": len(configured_keys),
@@ -3807,16 +4127,19 @@ async def get_server_listen_config() -> dict[str, object]:
     import sys
 
     from aistudio_api.api.state import runtime_state
-    from aistudio_api.config import settings
+    from aistudio_api.config import resolve_server_host, settings
     from aistudio_api.infrastructure.gateway.model_defaults import (
         get_configured_server_settings,
     )
 
+    default_host = resolve_server_host()
     active_port = int(getattr(runtime_state, "listen_port", None) or settings.port)
-    active_host = str(getattr(runtime_state, "listen_host", None) or settings.host or "0.0.0.0")
+    active_host = str(
+        getattr(runtime_state, "listen_host", None) or settings.host or default_host
+    )
     cfg = get_configured_server_settings()
     cfg_port = int(cfg.get("port") or 8080)
-    cfg_host = str(cfg.get("host") or "0.0.0.0")
+    cfg_host = str(cfg.get("host") or default_host)
     can_auto_restart = bool(
         getattr(runtime_state, "uvicorn_server", None) is not None
         and (
@@ -3830,7 +4153,9 @@ async def get_server_listen_config() -> dict[str, object]:
         "configured_host": cfg_host,
         "configured_port": cfg_port,
         "env_port_override": bool((os.getenv("AISTUDIO_PORT") or "").strip()),
-        "env_host_override": bool((os.getenv("AISTUDIO_HOST") or "").strip()),
+        "env_host_override": bool(
+            (os.getenv("AISTUDIO_HOST") or os.getenv("AISTUDIO_BIND_IP") or "").strip()
+        ),
         "restart_required": (active_port != cfg_port or active_host != cfg_host),
         "can_auto_restart": can_auto_restart,
     }
@@ -3913,16 +4238,16 @@ async def update_pool_network_access(
     return {"ok": True, "network_access": saved}
 
 
-_UPDATE_APPLY_LOCK: Any = None
+_update_apply_lock: Any = None
 
 
 def _get_update_apply_lock() -> Any:
     import asyncio
 
-    global _UPDATE_APPLY_LOCK
-    if _UPDATE_APPLY_LOCK is None:
-        _UPDATE_APPLY_LOCK = asyncio.Lock()
-    return _UPDATE_APPLY_LOCK
+    global _update_apply_lock
+    if _update_apply_lock is None:
+        _update_apply_lock = asyncio.Lock()
+    return _update_apply_lock
 
 
 def _load_updater_module() -> tuple[Any, Any]:
@@ -4099,13 +4424,14 @@ def _schedule_gateway_restart(
     delay_seconds: float = 0.8,
     clear_env_listen: bool = False,
 ) -> bool:
-    """延迟触发优雅退出并由独立接力子进程拉起新版网关。"""
+    """延迟触发优雅退出并由独立接力子进程拉起新版网关（带互斥防重入锁与任务回收回调）。"""
+    global _restart_scheduled
     import asyncio
     import os
     import sys
 
     from aistudio_api.api.state import runtime_state
-    from aistudio_api.config import settings
+    from aistudio_api.config import resolve_server_host, settings
 
     server = getattr(runtime_state, "uvicorn_server", None)
     if server is None or os.getenv("PYTEST_CURRENT_TEST"):
@@ -4116,7 +4442,18 @@ def _schedule_gateway_restart(
         logger.warning("当前进程为容器 PID 1，跳过进程内接力重启（请通过容器编排重启）")
         return False
 
-    target_host = str(host or getattr(runtime_state, "listen_host", None) or settings.host or "0.0.0.0")
+    with _RESTART_LOCK:
+        if _restart_scheduled:
+            logger.info("已有网关重启任务在排队中，跳过重复调度")
+            return False
+        _restart_scheduled = True
+
+    target_host = str(
+        host
+        or getattr(runtime_state, "listen_host", None)
+        or settings.host
+        or resolve_server_host()
+    )
     old_port = int(getattr(runtime_state, "listen_port", None) or port)
 
     if docker_supervised:
@@ -4132,18 +4469,19 @@ def _schedule_gateway_restart(
                 restart_exit_code,
             )
             runtime_state.requested_exit_code = restart_exit_code
-            try:
+            with contextlib.suppress(Exception):
                 server.should_exit = True
-            except Exception:
-                pass
             # 兜底：若优雅关闭超过 6 秒仍未退出，直接以约定退出码交由 docker-entrypoint.sh 原地拉起新版
             await asyncio.sleep(6.0)
             os._exit(restart_exit_code)
 
-        _BACKGROUND_TASKS.add(asyncio.create_task(_do_docker_supervised_restart()))
+        task = asyncio.create_task(_do_docker_supervised_restart())
+        _BACKGROUND_TASKS.add(task)
+        task.add_done_callback(_BACKGROUND_TASKS.discard)
         return True
 
     async def _do_restart() -> None:
+        global _restart_scheduled
         await asyncio.sleep(delay_seconds)
         logger.info("正在自动重启网关服务（监听 %s:%d）...", target_host, port)
         try:
@@ -4156,22 +4494,26 @@ def _schedule_gateway_restart(
                 clear_env_listen=clear_env_listen,
             )
         except Exception as exc:
+            with _RESTART_LOCK:
+                _restart_scheduled = False
             logger.error("启动自动重启接力进程失败: %s", exc)
             return
         if not spawned:
+            with _RESTART_LOCK:
+                _restart_scheduled = False
             logger.warning("未找到 main.py，跳过自动重启")
             return
         # 通知 uvicorn 走完整优雅关闭（停止 WAA 签名器、清理后台任务、释放端口）
-        try:
+        with contextlib.suppress(Exception):
             server.should_exit = True
-        except Exception:
-            pass
         # 兜底：若优雅退出超时，强制退出让接力进程拉起新版
         await asyncio.sleep(6.0)
         os._exit(0)
 
-    # 事件循环只弱引用任务，必须自己留住引用，否则重启可能执行到一半被回收
-    _BACKGROUND_TASKS.add(asyncio.create_task(_do_restart()))
+    # 事件循环只弱引用任务，必须保留强引用并挂载 discard 回调避免内存泄漏
+    task = asyncio.create_task(_do_restart())
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
     return True
 
 
@@ -4180,10 +4522,11 @@ async def apply_system_update(
     auto_restart: bool = True,
     channel: str | None = None,
 ) -> dict[str, object]:
-    """从上游 GitHub Release 下载最新压缩包并安全覆盖更新（保留 data/、config.yaml、.venv/），完成后自动重启服务。"""
+    """从上游 GitHub Release 下载最新压缩包并安全覆盖更新（保留 data/、config.yaml、.venv/），更新期间开启签名器维护排水态。"""
     import asyncio
 
     from aistudio_api.config import settings
+    from aistudio_api.infrastructure.waa import daemon as waa_daemon
 
     lock = _get_update_apply_lock()
     if lock.locked():
@@ -4195,8 +4538,15 @@ async def apply_system_update(
         raise HTTPException(500, detail=f"加载更新模块失败: {exc}") from exc
 
     proxy_url = settings.proxy_url or ""
+    set_maint_fn = getattr(waa_daemon, "set_signer_maintenance_mode", None)
+    maint_enabled = False
+    restarting = False
+
     async with lock:
-        logger.info("收到 Web 控制台在线更新请求（通道=%s），先执行更新前置检查...", channel or "默认")
+        logger.info(
+            "收到 Web 控制台在线更新请求（通道=%s），先执行更新前置检查...",
+            channel or "默认",
+        )
         # 1) 前置检查：上游元数据不可达或 Docker 内跨通道切换时直接报错，不中断当前运行中的 waa-signer 与请求
         in_docker_fn = getattr(updater, "_is_running_in_docker", None) or getattr(
             updater, "is_running_in_docker", None
@@ -4238,47 +4588,58 @@ async def apply_system_update(
             if isinstance(raw_remote, dict) and raw_remote:
                 preflight_remote = raw_remote
 
-        # 2) 前置检查通过后再优雅释放托管的 waa-signer 子进程文件锁（Docker 热更新不替换签名器二进制，避免无谓中断）
-        if not in_docker_runtime:
-            with contextlib.suppress(Exception):
-                from aistudio_api.infrastructure.waa.daemon import stop_signer_daemon
-
-                await stop_signer_daemon()
+        # 2) 前置检查通过后再进入维护态（阻止新请求复活 waa-signer.exe）并优雅释放文件锁；失败时 finally 复位维护态
         try:
-            apply_kwargs: dict[str, Any] = {
-                "channel": channel or None,
-                "proxy_url": proxy_url,
-            }
-            if preflight_remote is not None:
-                apply_kwargs["remote_override"] = preflight_remote
-            result = await asyncio.to_thread(
-                _call_updater_fn,
-                updater.apply_upstream_update,
-                project_root,
-                **apply_kwargs,
-            )
-        except Exception as exc:
-            logger.warning("Web 控制台执行更新失败: %s", exc)
-            raise HTTPException(502, detail=f"执行更新失败: {exc}") from exc
+            if not in_docker_runtime:
+                if callable(set_maint_fn):
+                    set_maint_fn(True)
+                    maint_enabled = True
+                with contextlib.suppress(Exception):
+                    await waa_daemon.stop_signer_daemon()
+            try:
+                apply_kwargs: dict[str, Any] = {
+                    "channel": channel or None,
+                    "proxy_url": proxy_url,
+                }
+                if preflight_remote is not None:
+                    apply_kwargs["remote_override"] = preflight_remote
+                result = await asyncio.to_thread(
+                    _call_updater_fn,
+                    updater.apply_upstream_update,
+                    project_root,
+                    **apply_kwargs,
+                )
+            except Exception as exc:
+                logger.warning("Web 控制台执行更新失败: %s", exc)
+                raise HTTPException(502, detail=f"执行更新失败: {exc}") from exc
 
-    if not isinstance(result, dict):
-        raise HTTPException(502, detail="执行更新返回格式异常")
-    if not result.get("ok"):
-        status = 400 if result.get("in_docker") else 502
-        raise HTTPException(status, detail=str(result.get("error") or "执行更新失败"))
+            if not isinstance(result, dict):
+                raise HTTPException(502, detail="执行更新返回格式异常")
+            if not result.get("ok"):
+                status = 400 if result.get("in_docker") else 502
+                raise HTTPException(
+                    status, detail=str(result.get("error") or "执行更新失败")
+                )
 
-    if result.get("extension_updated"):
-        with contextlib.suppress(Exception):
-            from aistudio_api.infrastructure.browser import extension_bridge
+            if result.get("extension_updated"):
+                with contextlib.suppress(Exception):
+                    from aistudio_api.infrastructure.browser import extension_bridge
 
-            extension_bridge.mark_pending_post_update_reload()
+                    extension_bridge.mark_pending_post_update_reload()
 
-    restarting = False
-    if auto_restart:
-        from aistudio_api.api.state import runtime_state
+            if auto_restart:
+                from aistudio_api.api.state import runtime_state
 
-        listen_port = getattr(runtime_state, "listen_port", None) or settings.port
-        restarting = _schedule_gateway_restart(project_root, port=int(listen_port))
+                listen_port = (
+                    getattr(runtime_state, "listen_port", None) or settings.port
+                )
+                restarting = _schedule_gateway_restart(
+                    project_root, port=int(listen_port)
+                )
+        finally:
+            if maint_enabled and not restarting and callable(set_maint_fn):
+                with contextlib.suppress(Exception):
+                    set_maint_fn(False)
 
     result["restarting"] = restarting
     logger.info(

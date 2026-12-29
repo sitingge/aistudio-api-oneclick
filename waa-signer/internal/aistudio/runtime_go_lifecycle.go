@@ -34,8 +34,10 @@ const (
 	firefoxInnerHeightDiff = 85
 	incidentsPollInterval  = 10 * time.Minute
 	vmRefreshRetryInterval = 5 * time.Minute
-	vmRefreshTimeout       = 2 * time.Minute
-	loggingContextKey      = "ais_glcr"
+	vmRefreshTimeout        = 2 * time.Minute
+	loggingContextKey       = "ais_glcr"
+	maxPageBodyBytes        = 32 << 20
+	maxInterpreterBodyBytes = 16 << 20
 )
 
 // workerRuntime 定义 SpiderMonkey WAA runtime 向 NativeWorker 暴露的能力
@@ -385,9 +387,33 @@ func (runtime *goWAARuntime) cookies() StorageState {
 	return state
 }
 
+func (runtime *goWAARuntime) lifecycleContext() context.Context {
+	runtime.vmMu.Lock()
+	closed := runtime.closed
+	base := runtime.lifecycleCtx
+	runtime.vmMu.Unlock()
+	if closed {
+		canceled, cancel := context.WithCancel(context.Background())
+		cancel()
+		return canceled
+	}
+	if base != nil {
+		return base
+	}
+	return context.Background()
+}
+
+func isTrustedGoogleCookieURL(rawURL string) bool {
+	parsed, err := url.Parse(rawURL)
+	if err != nil || !strings.EqualFold(parsed.Scheme, "https") {
+		return false
+	}
+	return googleCookieDomain(parsed.Hostname())
+}
+
 func (runtime *goWAARuntime) mergeResponseCookies(response *http.Response, requestURL string) {
 	headers := response.Header.Values("Set-Cookie")
-	if len(headers) == 0 {
+	if len(headers) == 0 || !isTrustedGoogleCookieURL(requestURL) {
 		return
 	}
 	runtime.storageMu.Lock()
@@ -416,8 +442,10 @@ func (runtime *goWAARuntime) do(ctx context.Context, method string, target strin
 	if request.Header.Get("Accept-Encoding") == "" {
 		request.Header.Set("Accept-Encoding", firefoxAcceptEncoding)
 	}
-	if cookieHeader, err := runtime.cookies().CookieHeader(target, time.Now()); err == nil && cookieHeader != "" {
-		request.Header.Set("Cookie", cookieHeader)
+	if isTrustedGoogleCookieURL(target) {
+		if cookieHeader, err := runtime.cookies().CookieHeader(target, time.Now()); err == nil && cookieHeader != "" {
+			request.Header.Set("Cookie", cookieHeader)
+		}
 	}
 	response, err := runtime.client.Do(request)
 	if err != nil {
@@ -496,10 +524,13 @@ func (runtime *goWAARuntime) loadPage(ctx context.Context) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("载入 AI Studio 页面: %w", err)
 		}
-		body, readErr := io.ReadAll(response.Body)
+		body, readErr := io.ReadAll(io.LimitReader(response.Body, maxPageBodyBytes+1))
 		_ = response.Body.Close()
 		if readErr != nil {
 			return "", fmt.Errorf("读取 AI Studio 页面: %w", readErr)
+		}
+		if len(body) > maxPageBodyBytes {
+			return "", fmt.Errorf("AI Studio 页面响应体超过大小限制 (%d bytes)", maxPageBodyBytes)
 		}
 		if response.StatusCode >= 300 && response.StatusCode < 400 {
 			location, err := response.Location()
@@ -584,9 +615,12 @@ func (runtime *goWAARuntime) loadInterpreter(ctx context.Context, challenge waa.
 		return "", fmt.Errorf("下载 WAA 解释器: %w", err)
 	}
 	defer response.Body.Close()
-	data, err := io.ReadAll(response.Body)
+	data, err := io.ReadAll(io.LimitReader(response.Body, maxInterpreterBodyBytes+1))
 	if err != nil {
 		return "", err
+	}
+	if len(data) > maxInterpreterBodyBytes {
+		return "", fmt.Errorf("WAA 解释器响应体超过大小限制 (%d bytes)", maxInterpreterBodyBytes)
 	}
 	if response.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("下载 WAA 解释器返回 HTTP %d", response.StatusCode)
@@ -594,8 +628,8 @@ func (runtime *goWAARuntime) loadInterpreter(ctx context.Context, challenge waa.
 	if hash := waa.InterpreterHash(data); hash != challenge.InterpreterHash {
 		return "", fmt.Errorf("WAA 解释器摘要不一致 expected=%s actual=%s", challenge.InterpreterHash, hash)
 	}
-	if err := os.MkdirAll(runtime.cacheDirectory, 0o755); err == nil {
-		_ = os.WriteFile(path, data, 0o644)
+	if err := os.MkdirAll(runtime.cacheDirectory, 0o700); err == nil {
+		_ = atomicWriteFile(path, data, 0o600)
 	}
 	return string(data), nil
 }
@@ -747,7 +781,6 @@ func (runtime *goWAARuntime) State() camoufoxnative.State {
 
 func (runtime *goWAARuntime) Close() error {
 	runtime.vmMu.Lock()
-	defer runtime.vmMu.Unlock()
 	runtime.closed = true
 	if runtime.lifecycleCancel != nil {
 		runtime.lifecycleCancel()
@@ -763,9 +796,12 @@ func (runtime *goWAARuntime) Close() error {
 	}
 	clear(runtime.followUpTimers)
 	runtime.running = nil
-	if runtime.vm != nil {
-		runtime.vm.Close()
-		runtime.vm = nil
+	vm := runtime.vm
+	runtime.vm = nil
+	runtime.vmMu.Unlock()
+
+	if vm != nil {
+		vm.Close()
 	}
 	if runtime.client != nil && !runtime.clientHandedOff.Load() {
 		runtime.client.CloseIdleConnections()

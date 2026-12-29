@@ -33,6 +33,7 @@ const editListenPort = ref<number>(8080)
 const savingServer = ref(false)
 const restartingServer = ref(false)
 const extStatus = ref<ExtensionSyncStatus | null>(null)
+const extPairingToken = ref('')
 const extPortModalOpen = ref(false)
 const extPortNotice = ref<{
   oldPort: number
@@ -261,8 +262,14 @@ async function loadServerListenConfig() {
 
 async function loadExtensionStatus(): Promise<ExtensionSyncStatus | null> {
   try {
-    const status = await poolApi.extensionStatus()
+    const [status, pairing] = await Promise.all([
+      poolApi.extensionStatus(),
+      poolApi.extensionPairingToken().catch(() => null),
+    ])
     extStatus.value = status
+    if (pairing?.token) {
+      extPairingToken.value = pairing.token
+    }
     return status
   } catch {
     return extStatus.value
@@ -796,8 +803,20 @@ onBeforeUnmount(() => {
             http://127.0.0.1:{{ extPortNotice.newPort }}
           </div>
           <p class="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
-            操作方法：点击浏览器右上角 <strong>「AI Studio PG · Cookie 同步」</strong> 扩展图标 → 将 <strong>网关地址</strong> 改为上方新地址 → 点击 <strong>「保存设置并测试连接」</strong>（若用其他设备推 Cookie 到本机，也请同步修改目标端口）。
+            操作方法：点击浏览器右上角 <strong>「AI Studio PG · Cookie 同步」</strong> 扩展图标 → 将 <strong>网关地址</strong> 改为上方新地址 → 确认已填入 <strong>本机扩展配对令牌</strong> → 点击 <strong>「保存设置并测试连接」</strong>（若用其他设备推 Cookie 到本机，也请同步修改目标端口并优先使用 HTTPS）。
           </p>
+          <div v-if="extPairingToken" class="pt-1 flex items-center justify-between gap-2 border-t border-slate-200 dark:border-slate-700">
+            <span class="text-[11px] text-slate-600 dark:text-slate-300">本机扩展配对令牌 (X-Aistudio-Ext-Token)</span>
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-slate-600 bg-white dark:bg-slate-700 px-2 py-0.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:border-brand-400 cursor-pointer"
+              @click="handleCopy(extPairingToken, 'ext-modal-pairing-token')"
+            >
+              <Check v-if="copied === 'ext-modal-pairing-token'" class="w-3 h-3 text-emerald-600" />
+              <Copy v-else class="w-3 h-3" />
+              <span>{{ copied === 'ext-modal-pairing-token' ? '已复制令牌' : '复制配对令牌' }}</span>
+            </button>
+          </div>
         </div>
 
         <p v-if="extPortNotice.restarting" class="text-[11px] text-slate-500 dark:text-slate-400">

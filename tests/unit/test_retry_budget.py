@@ -215,11 +215,10 @@ async def test_auth_only_exhaustion_keeps_permission_denied(request_runtime, str
         "message": str(failure),
         "status": "PERMISSION_DENIED",
     }
-    assert (
-        _generation_calls(request_runtime.client, stream)
-        == gemini.AUTH_403_MAX_RETRIES + 1
-    )
-    assert request_runtime.switch.await_count == 1
+    assert _generation_calls(
+        request_runtime.client, stream
+    ) == gemini.AUTH_403_MAX_RETRIES * (gemini.AUTH_403_MAX_FAILOVERS + 1)
+    assert request_runtime.switch.await_count == gemini.AUTH_403_MAX_FAILOVERS
 
 
 @pytest.mark.asyncio

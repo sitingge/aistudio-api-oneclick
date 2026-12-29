@@ -47,6 +47,7 @@ func (shard *waaShard) handleClosing(closing []*eventLoop) bool {
 			shard.cx.SetTrustedTypes(0, false)
 			shard.cx.ClearRejections()
 		}
+		shard.cx.MarkVMClosed(vm.vmID)
 		if vm.cleanup != nil {
 			vm.cleanup()
 		}

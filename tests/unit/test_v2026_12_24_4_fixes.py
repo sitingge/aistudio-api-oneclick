@@ -65,7 +65,9 @@ async def test_slow_failure_returns_error_body(monkeypatch, fast_keepalive):
         raise HTTPException(429, detail={"message": "Rate limit exceeded"})
 
     monkeypatch.setattr(svc, "generate_complete", slow_fail)
-    resp = await svc.handle_gemini_generate_content(MODEL, _request(), object(), stream=False)
+    resp = await svc.handle_gemini_generate_content(
+        MODEL, _request(), object(), stream=False
+    )
     body = b"".join([chunk async for chunk in resp.body_iterator])
     assert json.loads(body)["error"]["code"] == 429
     assert len(error_log.list_errors()) == 1
@@ -110,7 +112,11 @@ def test_half_emoji_never_breaks_request_body():
 
 @pytest.mark.parametrize("value", [-1, 100000, True, "x"])
 def test_bad_clear_index_is_rejected_on_save(value):
-    rule = {"name": "r", "match": {"contains": ["gemini"]}, "clear_generation_config_indexes": [value]}
+    rule = {
+        "name": "r",
+        "match": {"contains": ["gemini"]},
+        "clear_generation_config_indexes": [value],
+    }
     with pytest.raises(ValueError):
         validate_config_sections({"model_defaults": {"profiles": [rule]}})
 
@@ -132,13 +138,23 @@ def test_generation_default_aliases():
     ],
 )
 def test_allowed_models_written_as_text(raw, expected):
-    assert normalize_api_key_record({"key": "k", "allowed_models": raw})["allowed_models"] == expected
-    assert normalize_api_key_template({"name": "t", "allowed_models": raw})["allowed_models"] == expected
+    assert (
+        normalize_api_key_record({"key": "k", "allowed_models": raw})["allowed_models"]
+        == expected
+    )
+    assert (
+        normalize_api_key_template({"name": "t", "allowed_models": raw})[
+            "allowed_models"
+        ]
+        == expected
+    )
 
 
 def test_allowed_models_wrong_type_is_rejected_on_save():
     with pytest.raises(ValueError):
-        validate_config_sections({"api_keys": [{"key": "k", "allowed_models": {"a": 1}}]})
+        validate_config_sections(
+            {"api_keys": [{"key": "k", "allowed_models": {"a": 1}}]}
+        )
 
 
 # ---------- 更新包校验 ----------
@@ -188,17 +204,30 @@ def _network(monkeypatch, updater, replies, page=""):
 
 
 def _remote(**extra):
-    return {"tag_name": "v1-stable", "asset_url": ASSET, "asset_digest": DIGEST, **extra}
+    return {
+        "tag_name": "v1-stable",
+        "asset_url": ASSET,
+        "asset_digest": DIGEST,
+        **extra,
+    }
 
 
 def test_update_rejects_tampered_mirror(monkeypatch, updater):
-    _network(monkeypatch, updater, {"https://ghfast.top/": EVIL, "https://ghproxy.net/": EVIL})
+    _network(
+        monkeypatch,
+        updater,
+        {"https://ghfast.top/": EVIL, "https://ghproxy.net/": EVIL},
+    )
     with pytest.raises(RuntimeError, match="SHA-256"):
         updater._download_release_archive(REPO, _remote())
 
 
 def test_update_uses_next_mirror_when_digest_matches(monkeypatch, updater):
-    _network(monkeypatch, updater, {"https://ghfast.top/": EVIL, "https://ghproxy.net/": GOOD})
+    _network(
+        monkeypatch,
+        updater,
+        {"https://ghfast.top/": EVIL, "https://ghproxy.net/": GOOD},
+    )
     assert updater._download_release_archive(REPO, _remote()) == GOOD
 
 
@@ -209,21 +238,27 @@ def test_update_without_digest_never_touches_mirrors(monkeypatch, updater):
     with pytest.raises(RuntimeError, match="代理"):
         updater._download_archive(REPO, "save")
     assert visited and all(
-        u.startswith(("https://github.com/", "https://codeload.github.com/")) for u in visited
+        u.startswith(("https://github.com/", "https://codeload.github.com/"))
+        for u in visited
     )
 
 
 def test_update_reads_digest_from_official_page(monkeypatch, updater):
     page = f'<a href="/{REPO}/releases/download/v1-stable/aistudio-api-oneclick-stable.zip">x</a> sha256:{DIGEST}'
     _network(monkeypatch, updater, {"https://ghproxy.net/": GOOD}, page)
-    assert updater._download_release_archive(REPO, _remote(asset_url="", asset_digest="")) == GOOD
+    assert (
+        updater._download_release_archive(REPO, _remote(asset_url="", asset_digest=""))
+        == GOOD
+    )
 
 
 @pytest.mark.parametrize(
     "extra",
     [
         {"asset_url": "https://evil.example/a.zip"},
-        {"asset_url": f"https://github.com/{REPO}/../../other/repo/releases/download/v1/a.zip"},
+        {
+            "asset_url": f"https://github.com/{REPO}/../../other/repo/releases/download/v1/a.zip"
+        },
         {"tag_name": "../../../other/repo/releases/download/v1"},
     ],
 )

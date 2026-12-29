@@ -15,6 +15,7 @@ export const authApi = {
 
   verifyToken(token: string): Promise<StatsResponse> {
     return request<StatsResponse>('/stats', {
+      skipAuthRedirect: true,
       headers: {
         Authorization: `Bearer ${encodeHeaderToken(token)}`,
       },

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { poolApi } from '@/api/pool.ts'
 import { useAccountsStore } from '@/stores/accounts.ts'
 import { useSystemStore } from '@/stores/system.ts'
@@ -465,9 +465,34 @@ async function browserRefreshOne(accountId: string) {
   }
 }
 
+const activeLoginPolls = new Map<string, AbortController>()
+let poolViewUnmounted = false
+
+function abortableSleep(ms: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false)
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve(false)
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve(true)
+    }, ms)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 async function browserLoginOne(accountId: string) {
+  if (activeLoginPolls.has(accountId)) {
+    toast.info('该账号已在等待浏览器登录同步中，请勿重复点击')
+    return
+  }
+  const controller = new AbortController()
+  activeLoginPolls.set(accountId, controller)
   try {
     const res = await poolApi.browserLogin(accountId)
+    if (poolViewUnmounted || controller.signal.aborted) return
     if (!res.started) {
       toast.error(res.error || '未能启动真实浏览器同步')
       return
@@ -478,8 +503,10 @@ async function browserLoginOne(accountId: string) {
     )
     // 轮询任务状态
     for (let i = 0; i < 60; i += 1) {
-      await new Promise((r) => setTimeout(r, 2500))
-      const st = await poolApi.browserLoginStatus(accountId)
+      const okSleep = await abortableSleep(2500, controller.signal)
+      if (!okSleep || poolViewUnmounted || controller.signal.aborted) return
+      const st = await poolApi.browserLoginStatus(accountId, controller.signal)
+      if (poolViewUnmounted || controller.signal.aborted) return
       if (!st.running) {
         if (st.ok) {
           toast.success('真实浏览器同步成功，号池 Cookie 已更新')
@@ -491,9 +518,16 @@ async function browserLoginOne(accountId: string) {
         return
       }
     }
-    toast.error('等待同步超时，可再点一次「打开 PG 登录」')
+    if (!poolViewUnmounted && !controller.signal.aborted) {
+      toast.error('等待同步超时，可再点一次「打开 PG 登录」')
+    }
   } catch (err) {
+    if (poolViewUnmounted || controller.signal.aborted) return
     toast.error(err instanceof Error ? err.message : '打开浏览器失败')
+  } finally {
+    if (activeLoginPolls.get(accountId) === controller) {
+      activeLoginPolls.delete(accountId)
+    }
   }
 }
 
@@ -644,6 +678,13 @@ onMounted(loadAll)
 onMounted(() => {
   // 首次进入只读本地缓存，不主动打上游 ListModels；要最新的点「实时拉取」
   void loadLiveModels(false, false, true)
+})
+onUnmounted(() => {
+  poolViewUnmounted = true
+  for (const ctrl of activeLoginPolls.values()) {
+    ctrl.abort()
+  }
+  activeLoginPolls.clear()
 })
 usePolling(loadAll, 15000)
 usePolling(loadActivity, 5000)

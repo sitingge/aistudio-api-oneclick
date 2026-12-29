@@ -99,14 +99,17 @@ def get_pacific_date_key(ts: float | None = None) -> str:
 
 
 def get_seconds_until_pacific_midnight(ts: float | None = None) -> float:
-    """获取距离下一次每日额度刷新的秒数（默认北京时间 16:00 = 美西 00:00）。"""
+    """获取距离下一次每日额度刷新的秒数（转 UTC 相减以消除跨夏令时 1h 偏差）。"""
     try:
         tz = _quota_zone()
         now_dt = datetime.fromtimestamp(ts or time.time(), tz=tz)
         next_reset = _quota_reset_moment(now_dt)
         if now_dt >= next_reset:
             next_reset = next_reset + timedelta(days=1)
-        return max(0.0, (next_reset - now_dt).total_seconds())
+        return max(
+            0.0,
+            (next_reset.astimezone(UTC) - now_dt.astimezone(UTC)).total_seconds(),
+        )
     except Exception:
         now = time.time()
         pacific_offset = -28800  # UTC-8
@@ -399,13 +402,9 @@ class AccountStats:
         if deadline <= 0.0 and self.last_session_expired > 0.0:
             # 兼容旧版持久化数据：默认按 30 分钟时限处理
             deadline = self.last_session_expired + 1800.0
-        if deadline > 0.0 and cur >= deadline:
-            return False
-        return True
+        return not (deadline > 0.0 and cur >= deadline)
 
-    def is_model_unsupported(
-        self, model: str | None, now: float | None = None
-    ) -> bool:
+    def is_model_unsupported(self, model: str | None, now: float | None = None) -> bool:
         """检查该账号是否已自动学习为暂不支持指定模型（精准隔离到单个模型，不连累其他模型）。"""
         if not model or not self.unsupported_models:
             return False
@@ -633,7 +632,7 @@ class AccountStats:
                 m_stats.drip_mode = True
                 m_stats.cooldown_until = max(
                     m_stats.cooldown_until,
-                    now + max(1.0, explicit_retry or cooldown_seconds),
+                    now + max(1.0, cooldown_seconds, explicit_retry or 0.0),
                 )
             elif explicit_retry is not None:
                 m_stats.cooldown_until = max(
@@ -664,17 +663,16 @@ class AccountStats:
             else None
         )
         effective_daily = daily or (quota_info is not None and quota_info.is_daily)
-        if explicit_retry is not None and (
-            effective_daily
-            or explicit_retry > 120.0
+        if effective_daily:
+            m_stats.drip_mode = True
+            effective_cooldown = max(1.0, cooldown_seconds, explicit_retry or 0.0)
+        elif explicit_retry is not None and (
+            explicit_retry > 120.0
             or (quota_info is not None and quota_info.unit in ("day", "zero"))
         ):
-            if effective_daily or explicit_retry >= 300.0:
+            if explicit_retry >= 300.0:
                 m_stats.drip_mode = True
             effective_cooldown = max(1.0, explicit_retry)
-        elif effective_daily:
-            m_stats.drip_mode = True
-            effective_cooldown = max(1.0, cooldown_seconds)
         elif quota_info is not None and quota_info.unit == "minute":
             raw_retry = (
                 (explicit_retry + 0.5) if explicit_retry is not None else cd_short
@@ -683,9 +681,7 @@ class AccountStats:
                 max(1.0, raw_retry), 120.0, max(1.0, cooldown_seconds)
             )
         elif quota_info is not None and quota_info.unit == "zero":
-            effective_cooldown = min(
-                max(60.0, cd_drip_ext), max(1.0, cooldown_seconds)
-            )
+            effective_cooldown = min(max(60.0, cd_drip_ext), max(1.0, cooldown_seconds))
         elif quota_info is not None and quota_info.unit == "unknown":
             escalate_steps = (60.0, 300.0, 900.0, 1800.0, 3600.0)
             idx = min(max(0, m_stats.rate_limited - 1), len(escalate_steps) - 1)
@@ -926,7 +922,9 @@ class AccountStats:
                 if until_val > now_ts:
                     unsupported_models[str(m_k)] = {
                         "until": until_val,
-                        "reason": str(raw_info.get("reason") or "当前账号不支持该模型")[:180],
+                        "reason": str(raw_info.get("reason") or "当前账号不支持该模型")[
+                            :180
+                        ],
                         "recorded_at": _as_float(raw_info.get("recorded_at")),
                     }
         return cls(
@@ -1109,7 +1107,9 @@ class AccountRotator:
                     "token_quota_used_percent": tok_pct,
                     "cooldown_remaining": rem_cd,
                     "cooldown_until": (
-                        datetime.fromtimestamp(m_stats.cooldown_until, tz=UTC).isoformat()
+                        datetime.fromtimestamp(
+                            m_stats.cooldown_until, tz=UTC
+                        ).isoformat()
                         if rem_cd > 0
                         else None
                     ),
@@ -1179,7 +1179,9 @@ class AccountRotator:
                 "unsupported_models": stats.get_active_unsupported_models(),
                 "today_models": today_models_data,
                 "assigned_models": list(assigned_map.get(account.id, [])),
-                "tier_default_limit": resolve_tier_quota_limits(tier_str, None).daily_limit,
+                "tier_default_limit": resolve_tier_quota_limits(
+                    tier_str, None
+                ).daily_limit,
                 # 保持前端现有组件向下读取容错
                 "model_requests": {
                     m: s.requests for m, s in stats.daily_models.items()
@@ -1251,6 +1253,8 @@ class AccountRotator:
                 ]
                 if tier_matched:
                     return tier_matched
+                if model_discovery.is_paid_model(model):
+                    return []
             except Exception:
                 pass
 
@@ -1557,9 +1561,7 @@ class AccountRotator:
                 all_assigned_ids = {
                     aid
                     for aid, mlist in account_models.items()
-                    if aid in enabled_ids
-                    and isinstance(mlist, list)
-                    and len(mlist) > 0
+                    if aid in enabled_ids and isinstance(mlist, list) and len(mlist) > 0
                 }
                 # 从已开启账号表解析指定账号的订阅等级，避免指定号刚触发 429 被过滤后丢失同级切换目标
                 designated_tiers = {
@@ -1590,7 +1592,6 @@ class AccountRotator:
                 )
 
                 rot_cfg = get_configured_rotator_settings()
-                strategy = str(rot_cfg.get("strategy") or "sticky").strip().lower()
                 stick_threshold = float(str(rot_cfg["stickiness_threshold"]))
 
                 def _ex_rate(acc: AccountMeta, st: AccountStats) -> float:
@@ -1775,7 +1776,9 @@ class AccountRotator:
                     st.session_expired = True
                     st.last_session_expired = now
                     st.session_expired_count = max(1, st.session_expired_count)
-                    st.session_expired_until = max(st.session_expired_until, sibling_until)
+                    st.session_expired_until = max(
+                        st.session_expired_until, sibling_until
+                    )
                     marked_siblings.append(sid)
             if marked_siblings:
                 logger.warning(

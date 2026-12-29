@@ -6,12 +6,32 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	neturl "net/url"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/waa/mozjs"
 )
+
+const maxConcurrentHostLoads = 16
+
+func isAllowedHostResourceURL(raw string) bool {
+	parsed, err := neturl.Parse(strings.TrimSpace(raw))
+	if err != nil || !strings.EqualFold(parsed.Scheme, "https") || parsed.User != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
+	if host == "" {
+		return false
+	}
+	for _, suffix := range []string{"google.com", "gstatic.com", "googleusercontent.com"} {
+		if host == suffix || strings.HasSuffix(host, "."+suffix) {
+			return true
+		}
+	}
+	return false
+}
 
 //go:embed dom.js
 var domJavaScript string
@@ -83,6 +103,7 @@ type agent struct {
 	profile             Profile
 	loadImage           func(string) bool
 	loadFrame           func(string) bool
+	loadSem             chan struct{}
 	pending             int
 	settled             []chan struct{}
 	timezone            string
@@ -101,7 +122,7 @@ type agent struct {
 	trusted             mozjs.Handle
 	vmNatives           mozjs.Handle
 	tasks               map[float64]*bool
-	nativeIDs           []int32
+	nativeIDs           []uint64
 	top                 *realmHost
 }
 
@@ -134,6 +155,9 @@ func (state *agent) close() {
 		state.top.dispatch = 0
 		cx.Release(state.top.report)
 		state.top.report = 0
+	}
+	if state.loop != nil {
+		cx.MarkVMClosed(state.loop.vmID)
 	}
 	cx.Release(state.shared)
 	cx.Release(state.track)
@@ -444,13 +468,36 @@ func (state *agent) statefulNatives() map[string]hostNative {
 			return nil
 		}},
 	}
+	if state.loadSem == nil {
+		state.loadSem = make(chan struct{}, maxConcurrentHostLoads)
+	}
 	if state.loadImage != nil {
 		natives["loadImage"] = hostNative{2, func(call *mozjs.Call) error {
 			address, id := call.ArgString(0), call.ArgNumber(1)
+			if !isAllowedHostResourceURL(address) {
+				state.loop.push(&task{at: state.loop.now(), job: func() {
+					state.dispatch(state.top, id, mozjs.Bool(false))
+				}})
+				return nil
+			}
+			select {
+			case state.loadSem <- struct{}{}:
+			default:
+				state.loop.push(&task{at: state.loop.now(), job: func() {
+					state.dispatch(state.top, id, mozjs.Bool(false))
+				}})
+				return nil
+			}
 			state.pending++
 			// 完成回调排在发出时的 VM 时刻加真实网络耗时处
 			issued, started := state.loop.now(), time.Now()
 			go func() {
+				defer func() { <-state.loadSem }()
+				select {
+				case <-state.loop.done:
+					return
+				default:
+				}
 				loaded := state.loadImage(address)
 				state.loop.push(&task{at: issued + milliseconds(time.Since(started)), job: func() {
 					state.dispatch(state.top, id, mozjs.Bool(loaded))
@@ -463,9 +510,29 @@ func (state *agent) statefulNatives() map[string]hostNative {
 	if state.loadFrame != nil {
 		natives["loadFrame"] = hostNative{2, func(call *mozjs.Call) error {
 			address, id := call.ArgString(0), call.ArgNumber(1)
+			if !isAllowedHostResourceURL(address) {
+				state.loop.push(&task{at: state.loop.now(), job: func() {
+					state.dispatch(state.top, id, mozjs.Bool(false))
+				}})
+				return nil
+			}
+			select {
+			case state.loadSem <- struct{}{}:
+			default:
+				state.loop.push(&task{at: state.loop.now(), job: func() {
+					state.dispatch(state.top, id, mozjs.Bool(false))
+				}})
+				return nil
+			}
 			state.pending++
 			issued, started := state.loop.now(), time.Now()
 			go func() {
+				defer func() { <-state.loadSem }()
+				select {
+				case <-state.loop.done:
+					return
+				default:
+				}
 				loaded := state.loadFrame(address)
 				state.loop.push(&task{at: issued + milliseconds(time.Since(started)), job: func() {
 					state.dispatch(state.top, id, mozjs.Bool(loaded))

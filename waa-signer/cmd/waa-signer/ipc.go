@@ -6,9 +6,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -40,6 +43,21 @@ const (
 	maxIPCLineBytes  = 64 << 20 // 64 MiB
 	maxIPCConcurrent = 64
 )
+
+var (
+	maxIPCQueued      = 64
+	maxIPCQueuedBytes = int64(128 << 20) // 128 MiB
+)
+
+func isStreamingRPCRequest(req ipcRequest) bool {
+	if req.Method != "rpc.send" || len(req.Params) == 0 {
+		return false
+	}
+	var probe struct {
+		Stream bool `json:"stream"`
+	}
+	return json.Unmarshal(req.Params, &probe) == nil && probe.Stream
+}
 
 var errIPCLineTooLong = errors.New("IPC request line exceeded maximum length")
 
@@ -80,6 +98,7 @@ func serveIPC(ctx context.Context, in io.Reader, out io.Writer, pool *WorkerPool
 	defer cancel()
 
 	var writeMu sync.Mutex
+	var firstWriteErr error
 	writeLine := func(resp ipcResponse) error {
 		payload, err := json.Marshal(resp)
 		if err != nil {
@@ -88,6 +107,9 @@ func serveIPC(ctx context.Context, in io.Reader, out io.Writer, pool *WorkerPool
 		payload = append(payload, '\n')
 		writeMu.Lock()
 		_, err = out.Write(payload)
+		if err != nil && firstWriteErr == nil {
+			firstWriteErr = err
+		}
 		writeMu.Unlock()
 		if err != nil {
 			slog.Warn("IPC 响应写入失败，中止会话", "id", resp.ID, "event", resp.Event, "error", err)
@@ -130,11 +152,59 @@ func serveIPC(ctx context.Context, in io.Reader, out io.Writer, pool *WorkerPool
 
 	reader := bufio.NewReaderSize(in, 64*1024)
 	sem := make(chan struct{}, maxIPCConcurrent)
+	queueCap := maxIPCQueued
+	if queueCap < 1 {
+		queueCap = 1
+	}
+	queueSem := make(chan struct{}, queueCap)
+	var queuedBytes atomic.Int64
 	var wg sync.WaitGroup
 	var loopErr error
 
+	type readLineResult struct {
+		line []byte
+		err  error
+	}
+	lineCh := make(chan readLineResult, 1)
+	go func() {
+		defer close(lineCh)
+		for {
+			line, readErr := readBoundedLine(reader, maxIPCLineBytes)
+			select {
+			case lineCh <- readLineResult{line: line, err: readErr}:
+			case <-ipcCtx.Done():
+				return
+			}
+			if readErr != nil && !errors.Is(readErr, errIPCLineTooLong) {
+				return
+			}
+		}
+	}()
+
+loop:
 	for {
-		line, err := readBoundedLine(reader, maxIPCLineBytes)
+		var line []byte
+		var err error
+		select {
+		case <-ipcCtx.Done():
+			writeMu.Lock()
+			wErr := firstWriteErr
+			writeMu.Unlock()
+			if loopErr == nil {
+				if wErr != nil {
+					loopErr = wErr
+				} else {
+					loopErr = ctx.Err()
+				}
+			}
+			break loop
+		case res, ok := <-lineCh:
+			if !ok {
+				break loop
+			}
+			line, err = res.line, res.err
+		}
+
 		if errors.Is(err, errIPCLineTooLong) {
 			var parsedID uint64
 			if idIdx := bytes.Index(line, []byte(`"id"`)); idIdx >= 0 {
@@ -161,7 +231,7 @@ func serveIPC(ctx context.Context, in io.Reader, out io.Writer, pool *WorkerPool
 				Error: errIPCLineTooLong.Error(),
 			}); writeErr != nil {
 				loopErr = writeErr
-				break
+				break loop
 			}
 			continue
 		}
@@ -174,7 +244,7 @@ func serveIPC(ctx context.Context, in io.Reader, out io.Writer, pool *WorkerPool
 					Error: "invalid IPC JSON request: " + unmarshalErr.Error(),
 				}); writeErr != nil {
 					loopErr = writeErr
-					break
+					break loop
 				}
 			} else if req.Method == "shutdown" {
 				if writeErr := writeLine(ipcResponse{
@@ -185,7 +255,7 @@ func serveIPC(ctx context.Context, in io.Reader, out io.Writer, pool *WorkerPool
 					loopErr = writeErr
 				}
 				cancel()
-				break
+				break loop
 			} else if req.Method == "health" {
 				if ipcCtx.Err() == nil {
 					if writeErr := writeLine(ipcResponse{
@@ -195,7 +265,7 @@ func serveIPC(ctx context.Context, in io.Reader, out io.Writer, pool *WorkerPool
 						Workers: pool.ActiveCount(),
 					}); writeErr != nil {
 						loopErr = writeErr
-						break
+						break loop
 					}
 				}
 			} else if req.Method == "rpc.cancel" {
@@ -208,32 +278,125 @@ func serveIPC(ctx context.Context, in io.Reader, out io.Writer, pool *WorkerPool
 				}
 				if writeErr != nil {
 					loopErr = writeErr
-					break
+					break loop
 				}
 			} else {
-				wg.Add(1)
-				go func(r ipcRequest) {
-					defer wg.Done()
-					waitCtx, waitCancel := context.WithCancel(ipcCtx)
-					registerCancel(r.ID, waitCancel)
+				acquiredImmediate := false
+				select {
+				case sem <- struct{}{}:
+					acquiredImmediate = true
+				default:
+				}
+				var reservedQueueBytes int64
+				reservedQueueSlot := false
+				if !acquiredImmediate {
 					select {
-					case sem <- struct{}{}:
+					case queueSem <- struct{}{}:
+						reservedQueueSlot = true
+					default:
+					}
+					if reservedQueueSlot {
+						reservedQueueBytes = int64(len(req.Params))
+						if maxIPCQueuedBytes > 0 && queuedBytes.Add(reservedQueueBytes) > maxIPCQueuedBytes {
+							queuedBytes.Add(-reservedQueueBytes)
+							<-queueSem
+							reservedQueueSlot = false
+						}
+					}
+					if !reservedQueueSlot {
+						resp := ipcResponse{
+							ID:    req.ID,
+							OK:    false,
+							Error: "IPC request queue overloaded",
+						}
+						if isStreamingRPCRequest(req) {
+							resp.Event = "error"
+						}
+						if writeErr := writeLine(resp); writeErr != nil {
+							loopErr = writeErr
+							break loop
+						}
+						continue
+					}
+				}
+
+				reqCtx, reqCancel := context.WithCancel(ipcCtx)
+				registerCancel(req.ID, reqCancel)
+
+				wg.Add(1)
+				go func(r ipcRequest, hasSem bool, qBytes int64) {
+					defer wg.Done()
+					defer func() {
 						unregisterCancel(r.ID)
-						waitCancel()
+						reqCancel()
+					}()
+					queueReleased := hasSem
+					releaseQueue := func() {
+						if !queueReleased {
+							queueReleased = true
+							if qBytes > 0 {
+								queuedBytes.Add(-qBytes)
+							}
+							<-queueSem
+						}
+					}
+					defer releaseQueue()
+					defer func() {
+						if rec := recover(); rec != nil {
+							slog.Error("IPC 请求处理发生未捕获 Panic", "id", r.ID, "method", r.Method, "panic", rec, "stack", string(debug.Stack()))
+							if ipcCtx.Err() == nil {
+								resp := ipcResponse{
+									ID:    r.ID,
+									OK:    false,
+									Error: fmt.Sprintf("internal signer panic: %v", rec),
+								}
+								if isStreamingRPCRequest(r) {
+									resp.Event = "error"
+								}
+								_ = writeLine(resp)
+							}
+						}
+					}()
+
+					if !hasSem {
+						select {
+						case sem <- struct{}{}:
+							releaseQueue()
+							defer func() { <-sem }()
+						case <-reqCtx.Done():
+							releaseQueue()
+							if ipcCtx.Err() == nil {
+								resp := ipcResponse{
+									ID:    r.ID,
+									OK:    false,
+									Error: "request cancelled while waiting for IPC concurrency slot",
+								}
+								if isStreamingRPCRequest(r) {
+									resp.Event = "error"
+								}
+								_ = writeLine(resp)
+							}
+							return
+						}
+					} else {
 						defer func() { <-sem }()
-					case <-waitCtx.Done():
-						unregisterCancel(r.ID)
-						waitCancel()
+					}
+
+					if reqCtx.Err() != nil {
 						if ipcCtx.Err() == nil {
-							_ = writeLine(ipcResponse{
+							resp := ipcResponse{
 								ID:    r.ID,
-								Event: "error",
 								OK:    false,
-								Error: "request cancelled while waiting for IPC concurrency slot",
-							})
+								Error: "request cancelled",
+							}
+							if isStreamingRPCRequest(r) {
+								resp.Event = "error"
+							}
+							_ = writeLine(resp)
 						}
 						return
 					}
+
 					switch r.Method {
 					case "proof.mint":
 						var mintReq MintRequest
@@ -243,7 +406,7 @@ func serveIPC(ctx context.Context, in io.Reader, out io.Writer, pool *WorkerPool
 						} else if paramErr := json.Unmarshal(r.Params, &mintReq); paramErr != nil {
 							resp = ipcResponse{ID: r.ID, OK: false, Error: "invalid mint params: " + paramErr.Error()}
 						} else {
-							resp = handleMintProof(ipcCtx, pool, mintReq)
+							resp = handleMintProof(reqCtx, pool, mintReq)
 							resp.ID = r.ID
 						}
 						if ipcCtx.Err() == nil {
@@ -260,7 +423,7 @@ func serveIPC(ctx context.Context, in io.Reader, out io.Writer, pool *WorkerPool
 								_ = writeLine(ipcResponse{ID: r.ID, OK: false, Error: "invalid send params: " + paramErr.Error()})
 							}
 						} else {
-							handleSendRPC(ipcCtx, r.ID, pool, sendReq, writeLine, registerCancel, unregisterCancel)
+							handleSendRPC(reqCtx, r.ID, pool, sendReq, writeLine)
 						}
 					default:
 						if ipcCtx.Err() == nil {
@@ -271,7 +434,7 @@ func serveIPC(ctx context.Context, in io.Reader, out io.Writer, pool *WorkerPool
 							})
 						}
 					}
-				}(req)
+				}(req, acquiredImmediate, reservedQueueBytes)
 			}
 		}
 
@@ -279,7 +442,7 @@ func serveIPC(ctx context.Context, in io.Reader, out io.Writer, pool *WorkerPool
 			if !errors.Is(err, io.EOF) {
 				loopErr = err
 			}
-			break
+			break loop
 		}
 	}
 

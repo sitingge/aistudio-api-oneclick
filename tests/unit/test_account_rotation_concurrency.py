@@ -152,9 +152,11 @@ async def test_account_stats_pacific_midnight_reset():
 async def test_account_stats_clear_cooldown_resets_counter():
     """测试手动清除冷却会重置 429 次数计数器，不会在下一次 429 时直接秒锁至午夜。"""
     stats = AccountStats(account_id="acc_1")
-    # 连续 3 次 429 触发当日锁定
+    # 连续 3 轮 429（每轮短冷却到期后再触发）升级为长冷却
     stats.record_rate_limited(model="gemini-2.5-pro")
+    stats.get_model_daily("gemini-2.5-pro").cooldown_until = 0.0
     stats.record_rate_limited(model="gemini-2.5-pro")
+    stats.get_model_daily("gemini-2.5-pro").cooldown_until = 0.0
     stats.record_rate_limited(model="gemini-2.5-pro")
     assert not stats.is_available("gemini-2.5-pro")
     assert stats.get_cooldown_remaining("gemini-2.5-pro") > 60.0

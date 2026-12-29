@@ -15,19 +15,35 @@ PROXY_ARGS=()
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --port)
+      if [ "$#" -lt 2 ]; then
+        echo "错误: --port 需要参数" >&2
+        exit 1
+      fi
       PORT="$2"
       shift 2
       ;;
     --host)
+      if [ "$#" -lt 2 ]; then
+        echo "错误: --host 需要参数" >&2
+        exit 1
+      fi
       HOST="$2"
       shift 2
       ;;
     --proxy)
+      if [ "$#" -lt 2 ]; then
+        echo "错误: --proxy 需要参数" >&2
+        exit 1
+      fi
       PROXY_ARGS=(--proxy "$2")
       export AISTUDIO_PROXY="$2"
       shift 2
       ;;
     --channel)
+      if [ "$#" -lt 2 ]; then
+        echo "错误: --channel 需要参数" >&2
+        exit 1
+      fi
       CHANNEL="$2"
       shift 2
       ;;
@@ -43,7 +59,7 @@ while [ "$#" -gt 0 ]; do
       cat <<'EOF'
 用法: bash start.sh [选项]
   --port <端口>          指定监听端口 (默认按 环境变量 > .env > config.yaml server.port > 8080 解析)
-  --host <地址>          指定监听地址 (默认按 环境变量 > .env > config.yaml server.host > 0.0.0.0 解析，公网反代推荐 127.0.0.1)
+  --host <地址>          指定监听地址 (默认按 环境变量 > .env > config.yaml server.host > 127.0.0.1 解析，按需对外暴露可显式传 0.0.0.0)
   --proxy <URL>          指定代理地址 (如 http://127.0.0.1:7897)
   --channel <通道>       配合更新命令指定通道: stable (稳定版) 或 beta (测试版)
   --check-update         检查 GitHub Releases 上游是否有新版本
@@ -106,11 +122,12 @@ fi
 # Auto-heal: if virtual env or local IPC signer is missing/non-executable, run install.sh first
 if [ ! -x "$VENV_PY" ] || [ ! -x "$SIGNER_BIN" ]; then
   echo "[start] 检测到尚未完成初始化或缺少本地签名器，正在自动执行安装..."
-  bash "${PROJECT_ROOT}/install.sh" "${PROXY_ARGS[@]}"
+  bash "${PROJECT_ROOT}/install.sh" ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"}
 fi
 
 if [ ! -f "${PROJECT_ROOT}/config.yaml" ] && [ -f "${PROJECT_ROOT}/defaults/config.yaml" ]; then
   cp "${PROJECT_ROOT}/defaults/config.yaml" "${PROJECT_ROOT}/config.yaml"
+  chmod 600 "${PROJECT_ROOT}/config.yaml" 2>/dev/null || true
   echo "[start] 已初始化默认配置: config.yaml"
 fi
 
@@ -148,7 +165,7 @@ PYEOF
 fi
 
 DISPLAY_PORT="${DISPLAY_PORT:-8080}"
-DISPLAY_HOST="${DISPLAY_HOST:-0.0.0.0}"
+DISPLAY_HOST="${DISPLAY_HOST:-127.0.0.1}"
 
 echo "[start] 正在启动 aistudio-api (监听: ${DISPLAY_HOST}:${DISPLAY_PORT}, 管理面板: http://localhost:${DISPLAY_PORT})..."
 if [ -x "$VENV_PY" ]; then

@@ -93,7 +93,9 @@ def test_region_not_supported_is_isolated_from_account_restriction(monkeypatch):
     assert is_region_restricted_payload(body) is True
     assert is_account_restricted_payload(body) is False
 
-    restricted_body = '[null,null,[7,"https://myaccount.google.com/restrictions servicerestricted"]]'
+    restricted_body = (
+        '[null,null,[7,"https://myaccount.google.com/restrictions servicerestricted"]]'
+    )
     assert isinstance(classify_error(403, restricted_body), AccountRestrictedError)
 
     disabled_called: list[str] = []
@@ -194,7 +196,9 @@ def test_rotator_records_structured_429_badge_and_duration(tmp_path, monkeypatch
     qinfo = parse_quota_error_info(
         "Quota exceeded for metric: generate_content_free_tier_requests, limit: 50. Please retry in 45s. requests per minute"
     )
-    rotator.record_rate_limited(fake_acc.id, model="gemini-4-hydrogen", quota_info=qinfo)
+    rotator.record_rate_limited(
+        fake_acc.id, model="gemini-4-hydrogen", quota_info=qinfo
+    )
     all_stats = rotator.get_all_stats()
     model_stat = all_stats[fake_acc.id]["today_models"]["gemini-4-hydrogen"]
     assert model_stat["last_limit_badge"] == "RPM"
@@ -320,7 +324,7 @@ def test_http_transport_uses_ipc_rpc_send_for_unary_and_stream():
     transport = HTTPStreamTransport(ipc_process=_FakeIpcProc(), use_ipc=True)  # type: ignore[arg-type]
     url = "https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkalimakersuite.v1.MakerSuiteService/GenerateContent"
     cookies = {"__Secure-1PSID": "sid1", "SAPISID": "sap1"}
-    body = json.dumps(["models/gemini-4-hydrogen", [], None, "!proof123"])
+    body = json.dumps(["models/gemini-4-hydrogen", [], None, None, "!proof123"])
 
     import asyncio
 

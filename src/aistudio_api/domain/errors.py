@@ -100,6 +100,8 @@ def parse_upstream_grpc_error(raw_response: str) -> tuple[int | None, str]:
                     if (
                         len(obj) >= 2
                         and isinstance(obj[0], int)
+                        and not isinstance(obj[0], bool)
+                        and 1 <= obj[0] <= 16
                         and isinstance(obj[1], str)
                         and obj[1]
                     ):
@@ -113,7 +115,11 @@ def parse_upstream_grpc_error(raw_response: str) -> tuple[int | None, str]:
                     if isinstance(err, dict) and "message" in err:
                         code = err.get("code")
                         return (
-                            int(code) if isinstance(code, (int, float)) else None
+                            int(code)
+                            if isinstance(code, int)
+                            and not isinstance(code, bool)
+                            and 1 <= code <= 16
+                            else None
                         ), str(err["message"])
                 return None
 
@@ -331,7 +337,7 @@ def is_zero_quota_limit_error(exc: UsageLimitExceeded) -> bool:
     """识别 429 配额错误中明确标明上限为 0（例如免费/试用号在该模型上 limit: 0）的情况。"""
     quota_info = getattr(exc, "quota_info", None)
     if quota_info is not None:
-        limit_val = getattr(quota_info, "limit_value", None)
+        limit_val = getattr(quota_info, "limit", None)
         if limit_val is not None and limit_val == 0:
             return True
     raw_text = f"{exc}\n{getattr(exc, 'raw_body', '') or ''}"
@@ -374,8 +380,7 @@ def classify_error(
     # reCAPTCHA / 人机验证判定：跳过 400 参数类报错，避免工具名/字段名含 captcha 误停正常账号
     if not is_param_error and is_captcha_challenge_payload(body):
         return AccountVerificationRequiredError(
-            "账号触发 Google reCAPTCHA 人机验证（需手机扫码确认）"
-            f" (HTTP {status})"
+            f"账号触发 Google reCAPTCHA 人机验证（需手机扫码确认） (HTTP {status})"
         )
     if is_region_restricted_payload(clean_msg) or is_region_restricted_payload(body):
         return RegionNotSupportedError(

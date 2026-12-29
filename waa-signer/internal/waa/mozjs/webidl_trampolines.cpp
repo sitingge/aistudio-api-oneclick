@@ -131,17 +131,28 @@ bool SetAtomArg(JSContext* cx, JS::MutableHandleValue slot, const std::string& t
   return true;
 }
 
-// EmptyArgsArray 在当前（锚点）Realm 复用只读冻结空数组，供无参 WebIDL 跳板共用
+// EmptyArgsArray 在当前（锚点）Realm 复用只读冻结空数组，供无参 WebIDL 跳板共用，跨 compartment 时自动包装
 static JSObject* EmptyArgsArray(JSContext* cx) {
   auto* mz = static_cast<mz_context*>(JS_GetContextPrivate(cx));
+  JSObject* curGlobal = JS::CurrentGlobalOrNull(cx);
   if (mz && mz->emptyArr != 0) {
-    return &Slot(mz, mz->emptyArr).toObject();
+    JS::Value cached = Slot(mz, mz->emptyArr);
+    if (cached.isObject()) {
+      JS::RootedObject obj(cx, &cached.toObject());
+      if (curGlobal && JS::GetCompartment(obj) == JS::GetCompartment(curGlobal)) {
+        return obj;
+      }
+      if (JS_WrapObject(cx, &obj)) {
+        return obj;
+      }
+      return nullptr;
+    }
   }
   JS::RootedObject arr(cx, JS::NewArrayObject(cx, 0));
   if (!arr || !JS_FreezeObject(cx, arr)) {
     return nullptr;
   }
-  if (mz) {
+  if (mz && mz->emptyArr == 0) {
     mz->emptyArr = Keep(mz, JS::ObjectValue(*arr));
   }
   return arr;
