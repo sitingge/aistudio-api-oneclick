@@ -31,7 +31,7 @@ try {
 $ScriptDir = if (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) { $PSScriptRoot } else { (Get-Location).Path }
 Set-Location $ScriptDir
 
-$SM_VERSION = "v152.0.4-aistudio2api.1"
+$SM_VERSION = "v159.0-aistudio2api.4"
 $ZIG_VERSION = "0.17.1"
 $SM_SHA256_WINDOWS_AMD64 = ""
 $ZIG_SHA256_WINDOWS_X86_64 = ""
@@ -58,6 +58,7 @@ if (Test-Path $DepsEnvFile) {
         }
     }
 }
+
 $ARCH = "windows-amd64"
 $Tarball = "spidermonkey-$SM_VERSION-$ARCH.tar.gz"
 
@@ -386,12 +387,12 @@ if ($zigExe) {
     Write-Host ">>> 检测到 Zig 编译器: $zigExe ($(& $zigExe version))" -ForegroundColor Green
     $CC = "zig cc -target x86_64-windows-gnu"
     $CXX = "zig c++ -target x86_64-windows-gnu"
-    $ExtLdFlags = "-Wl,--strip-all"
+    $ExtLdFlags = "-static -Wl,--strip-all"
 } elseif ($mingwClang) {
     Write-Host ">>> 检测到 llvm-mingw 编译器: $($mingwClang.Source)" -ForegroundColor Green
     $CC = "x86_64-w64-mingw32-clang"
     $CXX = "x86_64-w64-mingw32-clang++"
-    $ExtLdFlags = "-Wl,--strip-all"
+    $ExtLdFlags = "-static -Wl,--strip-all"
 } else {
     Write-Host "错误: 未能自动就绪 Zig $ZIG_VERSION+ 或 llvm-mingw 编译器。" -ForegroundColor Red
     exit 1
@@ -450,7 +451,7 @@ if ($ForceDownload -or -not (Test-Path $LibStatic) -or -not (Test-Path $HeaderAp
     if (-not $downloadSuccess) {
         Write-Host ""
         Write-Host "错误: 自动下载 SpiderMonkey 静态依赖包失败。" -ForegroundColor Red
-        Write-Host "请尝试使用 --Proxy http://127.0.0.1:7890 重试，或手动下载后放入 $DepsRoot\:" -ForegroundColor Yellow
+        Write-Host "请尝试使用 -Proxy http://127.0.0.1:7890 重试，或手动下载后放入 $DepsRoot\:" -ForegroundColor Yellow
         Write-Host "  https://github.com/Mag1cFall/firefox/releases/download/$SM_VERSION/$Tarball" -ForegroundColor Cyan
         exit 1
     }
@@ -501,22 +502,62 @@ if (-not (Test-Path $BinDir)) {
 Write-Host ">>> 开始编译 waa-signer.exe (CGO_ENABLED=1 GOOS=windows GOARCH=amd64)..." -ForegroundColor Cyan
 $ldflags = "-s -w"
 if (-not [string]::IsNullOrWhiteSpace($ExtLdFlags)) {
-    $ldflags += " -extldflags `"$ExtLdFlags`""
+    $ldflags += " -linkmode external -extldflags '$ExtLdFlags'"
 }
 
 $TmpExe = "$OutExe.tmp"
 Remove-Item $TmpExe -Force -ErrorAction SilentlyContinue
-& go build -buildvcs=false -trimpath -tags "netgo,osusergo" -ldflags "$ldflags" -o $TmpExe ./cmd/waa-signer
+& go build -buildvcs=false -trimpath -tags "netgo,osusergo" "-ldflags=$ldflags" -o $TmpExe ./cmd/waa-signer
 if ($LASTEXITCODE -ne 0) {
     Remove-Item $TmpExe -Force -ErrorAction SilentlyContinue
     Write-Host "错误: 编译 waa-signer.exe 失败！" -ForegroundColor Red
     exit $LASTEXITCODE
 }
-Move-Item -Path $TmpExe -Destination $OutExe -Force
 
-& $OutExe -check >$null 2>$null
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "错误: 编译产物自检失败 ($OutExe -check)" -ForegroundColor Red
+# 若旧版 waa-signer.exe 仍在后台运行，先尝试结束并等待句柄释放，以免替换被文件锁拒绝
+$oldProcs = @(Get-Process -Name "waa-signer" -ErrorAction SilentlyContinue)
+if ($oldProcs.Count -gt 0) {
+    $oldProcs | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 400
+}
+try {
+    if (Test-Path $OutExe) {
+        $removed = $false
+        for ($i = 0; $i -lt 5; $i++) {
+            try {
+                Remove-Item -Path $OutExe -Force -ErrorAction Stop
+                $removed = $true
+                break
+            } catch {
+                Start-Sleep -Milliseconds 300
+            }
+        }
+        if (-not $removed) {
+            $staleExe = "$OutExe.old.$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())"
+            Move-Item -Path $OutExe -Destination $staleExe -Force -ErrorAction Stop
+        }
+    }
+    Move-Item -Path $TmpExe -Destination $OutExe -Force -ErrorAction Stop
+} catch {
+    Remove-Item $TmpExe -Force -ErrorAction SilentlyContinue
+    Write-Host "错误: 替换 $OutExe 失败（文件可能被占用或被安全软件拦截）: $_" -ForegroundColor Red
+    exit 1
+}
+
+# 使用仅包含 Windows 系统目录的纯净 PATH 执行自检，确保产物无任何第三方 DLL（如 libwinpthread/libc++/libstdc++）动态依赖
+$savedPath = $env:Path
+$env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
+$checkOut = ""
+$checkCode = 1
+try {
+    $checkOut = (& $OutExe -check 2>&1 | Out-String).Trim()
+    $checkCode = $LASTEXITCODE
+} finally {
+    $env:Path = $savedPath
+}
+if ($checkCode -ne 0 -or $checkOut -notmatch '"mode"\s*:\s*"ipc"') {
+    Write-Host "错误: 编译产物自检失败 (exit=$checkCode, out=$checkOut)" -ForegroundColor Red
+    Write-Host "提示: 若提示缺少 DLL (0xC0000135 / -1073741515)，请加 -ForceDownload 重新静态链接编译。" -ForegroundColor Yellow
     exit 1
 }
 

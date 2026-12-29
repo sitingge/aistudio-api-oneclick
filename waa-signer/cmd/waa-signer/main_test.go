@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,7 +13,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
 )
@@ -25,6 +25,7 @@ type fakePoolWorker struct {
 	storage aistudio.StorageState
 	phase   aistudio.WorkerPhase
 	closes  int
+	onSend  func(context.Context, aistudio.ProtectedRequest) (*aistudio.RPCResponse, error)
 }
 
 func cloneOfflineState(state aistudio.StorageState) aistudio.StorageState {
@@ -60,10 +61,35 @@ func (worker *fakePoolWorker) ProtocolHeaders(context.Context, string) (http.Hea
 	return http.Header{"X-Offline-Protocol": {"fixture"}}, nil
 }
 
-func (worker *fakePoolWorker) SendProtected(context.Context, aistudio.ProtectedRequest) (*aistudio.RPCResponse, error) {
-	return &aistudio.RPCResponse{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("offline-stream"))}, nil
+func (worker *fakePoolWorker) Prepare(_ context.Context, req aistudio.ProtectedRequest) (aistudio.PreparedProtectedRequest, error) {
+	body := req.Body
+	proof := req.Proof
+	if proof == "" && req.ProofField > 0 {
+		proof = "offline-proof"
+		body = []byte(strings.Replace(string(req.Body), "null", `"offline-proof"`, 1))
+	}
+	return aistudio.PreparedProtectedRequest{
+		Body:       body,
+		Headers:    http.Header{"X-Offline-Protocol": {"fixture"}},
+		Proof:      proof,
+		PagePrompt: req.PagePrompt,
+	}, nil
 }
 
+func (worker *fakePoolWorker) SendProtected(ctx context.Context, req aistudio.ProtectedRequest) (*aistudio.RPCResponse, error) {
+	worker.mu.Lock()
+	custom := worker.onSend
+	worker.mu.Unlock()
+	if custom != nil {
+		return custom(ctx, req)
+	}
+	return &aistudio.RPCResponse{
+		StatusCode: 200,
+		Header:     http.Header{"Content-Type": {"application/json+protobuf"}, "Set-Cookie": {"SIDCC=next-cc; Path=/; Domain=.google.com"}},
+		Body:       io.NopCloser(strings.NewReader("offline-stream")),
+		Proof:      "offline-proof",
+	}, nil
+}
 func (worker *fakePoolWorker) setStorage(state aistudio.StorageState) {
 	worker.mu.Lock()
 	defer worker.mu.Unlock()
@@ -284,6 +310,31 @@ func TestWorkerPoolForceRecreateKeepsCurrentRotation(t *testing.T) {
 	again := acquireOffline(t, pool, offlineCookies)
 	if again.poolState != "hot" || factory.calls() != 2 {
 		t.Fatal("forced rebuild forgot the caller input fingerprint")
+	}
+}
+
+func TestWorkerPoolForceRecreateReplacesExpiredCookiesFromInput(t *testing.T) {
+	pool, factory := newOfflinePool()
+	first := acquireOffline(t, pool, offlineCookies)
+	worker := first.worker.(*fakePoolWorker)
+	first.Release()
+
+	expiredState := offlineState(t, offlineCookies)
+	for i := range expiredState.Cookies {
+		if expiredState.Cookies[i].Name == "__Secure-1PSIDTS" {
+			expiredState.Cookies[i].Value = "fixture-expired-ts"
+			expiredState.Cookies[i].Expires = float64(time.Now().Add(-time.Hour).Unix())
+		}
+	}
+	worker.setStorage(expiredState)
+
+	freshCookies := strings.Replace(offlineCookies, "fixture-old-ts", "fixture-fresh-ts", 1)
+	lease := acquireOffline(t, pool, freshCookies)
+	if err := lease.Recreate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := cookieFixtureValue(t, factory.input(1), "__Secure-1PSIDTS"); got != "fixture-fresh-ts" {
+		t.Fatalf("expected fresh input cookie after expired worker cookie eviction, got %q", got)
 	}
 }
 
@@ -562,7 +613,7 @@ func TestServeIPCHealthMintLargePayloadAndEOFShutdown(t *testing.T) {
 	}
 
 	ready := readResp()
-	if !ready.OK || ready.Event != "ready" || ready.Engine != "spidermonkey-152" {
+	if !ready.OK || ready.Event != "ready" || ready.Engine != "spidermonkey-159" {
 		t.Fatalf("unexpected ready banner: %+v", ready)
 	}
 
@@ -598,6 +649,73 @@ func TestServeIPCHealthMintLargePayloadAndEOFShutdown(t *testing.T) {
 		t.Fatalf("missing tier header: %+v", mintResp.Headers)
 	}
 
+	// Test unary rpc.send
+	writeReq(map[string]any{
+		"id":     10,
+		"method": "rpc.send",
+		"params": map[string]any{
+			"cookies":    offlineCookies,
+			"authUser":   0,
+			"g1Tier":     "TIER1",
+			"model":      "models/gemini-3.7-flash",
+			"url":        generateContentURL,
+			"body":       `["models/gemini-3.7-flash",[],null,null]`,
+			"proofField": 4,
+			"prompt":     "hello",
+			"stream":     false,
+		},
+	})
+	unaryResp := readResp()
+	if unaryResp.ID != 10 || !unaryResp.OK || unaryResp.Status != 200 || unaryResp.Proof != "offline-proof" {
+		t.Fatalf("unexpected unary rpc.send response: %+v", unaryResp)
+	}
+	decodedUnary, err := base64.StdEncoding.DecodeString(unaryResp.Body)
+	if err != nil || string(decodedUnary) != "offline-stream" {
+		t.Fatalf("unexpected unary body %q (err=%v)", string(decodedUnary), err)
+	}
+
+	// Test streaming rpc.send
+	writeReq(map[string]any{
+		"id":     11,
+		"method": "rpc.send",
+		"params": map[string]any{
+			"cookies":    offlineCookies,
+			"authUser":   0,
+			"g1Tier":     "TIER1",
+			"model":      "models/gemini-3.7-flash",
+			"url":        generateContentURL,
+			"body":       `["models/gemini-3.7-flash",[],null,null]`,
+			"proofField": 4,
+			"prompt":     "hello",
+			"stream":     true,
+		},
+	})
+	headResp := readResp()
+	if headResp.ID != 11 || headResp.Event != "response" || !headResp.OK || headResp.Status != 200 {
+		t.Fatalf("unexpected stream response event: %+v", headResp)
+	}
+	chunkResp := readResp()
+	if chunkResp.ID != 11 || chunkResp.Event != "chunk" || !chunkResp.OK {
+		t.Fatalf("unexpected stream chunk event: %+v", chunkResp)
+	}
+	var chunkText string
+	if chunkResp.Encoding == "utf8" {
+		chunkText = chunkResp.Data
+	} else {
+		decodedChunk, err := base64.StdEncoding.DecodeString(chunkResp.Data)
+		if err != nil {
+			t.Fatalf("unexpected stream chunk decode err=%v", err)
+		}
+		chunkText = string(decodedChunk)
+	}
+	if chunkText != "offline-stream" {
+		t.Fatalf("unexpected stream chunk %q", chunkText)
+	}
+	doneResp := readResp()
+	if doneResp.ID != 11 || doneResp.Event != "done" || !doneResp.OK {
+		t.Fatalf("unexpected stream done event: %+v", doneResp)
+	}
+
 	writeReq(map[string]any{"id": 2, "method": "health"})
 	healthResp := readResp()
 	if healthResp.ID != 2 || !healthResp.OK || healthResp.Workers != 1 {
@@ -616,5 +734,451 @@ func TestServeIPCHealthMintLargePayloadAndEOFShutdown(t *testing.T) {
 	}
 	if factory.calls() != 1 || pool.ActiveCount() != 0 {
 		t.Fatalf("expected clean worker shutdown after EOF, active=%d", pool.ActiveCount())
+	}
+}
+
+func TestWorkerPoolEvictsExpiredIdleEntries(t *testing.T) {
+	pool, factory := newOfflinePool()
+
+	// Acquire first worker
+	lease1, err := pool.AcquireWorker(context.Background(), offlineCookies, 0, "gemini-3.7-flash", "")
+	if err != nil {
+		t.Fatalf("acquire worker 0 failed: %v", err)
+	}
+	key1 := lease1.key
+	// Backdate entry1 beyond maxWorkerAge
+	lease1.entry.createdAt = time.Now().Add(-maxWorkerAge - time.Minute)
+	lease1.entry.lastUsed = lease1.entry.createdAt
+	lease1.Release()
+
+	// Acquiring a different worker triggers evictExpiredEntries(key2)
+	lease2, err := pool.AcquireWorker(context.Background(), offlineCookies, 1, "gemini-3.7-flash", "")
+	if err != nil {
+		t.Fatalf("acquire worker 1 failed: %v", err)
+	}
+	lease2.Release()
+
+	pool.mu.RLock()
+	_, stillPresent := pool.entries[key1]
+	pool.mu.RUnlock()
+	if stillPresent {
+		t.Fatalf("expected expired worker entry %s to be evicted from pool.entries", key1)
+	}
+	if factory.calls() != 2 || pool.ActiveCount() != 1 {
+		t.Fatalf("expected 1 active worker after eviction, got calls=%d active=%d", factory.calls(), pool.ActiveCount())
+	}
+}
+
+func TestServeIPCSameAccountConcurrentSendAndMint(t *testing.T) {
+	pool, _ := newOfflinePool()
+	req1Started := make(chan struct{})
+	releaseReq1 := make(chan struct{})
+	var req1Once sync.Once
+
+	pool.factory = func(ctx context.Context, _ string, _ camoufoxnative.Options, state aistudio.StorageState) (poolWorker, error) {
+		w := &fakePoolWorker{storage: cloneOfflineState(state), phase: aistudio.WorkerReady}
+		w.onSend = func(sendCtx context.Context, req aistudio.ProtectedRequest) (*aistudio.RPCResponse, error) {
+			if strings.Contains(string(req.Body), "SLOW_REQ_1") {
+				req1Once.Do(func() { close(req1Started) })
+				select {
+				case <-releaseReq1:
+				case <-sendCtx.Done():
+					return nil, sendCtx.Err()
+				}
+				return &aistudio.RPCResponse{
+					StatusCode: 200,
+					Header:     http.Header{"Content-Type": {"application/json+protobuf"}},
+					Body:       io.NopCloser(strings.NewReader("slow-done")),
+					Proof:      req.Proof,
+				}, nil
+			}
+			return &aistudio.RPCResponse{
+				StatusCode: 200,
+				Header:     http.Header{"Content-Type": {"application/json+protobuf"}},
+				Body:       io.NopCloser(strings.NewReader("fast-done")),
+				Proof:      req.Proof,
+			}, nil
+		}
+		return w, nil
+	}
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- serveIPC(ctx, inR, outW, pool)
+		_ = outW.Close()
+	}()
+
+	reader := bufio.NewReader(outR)
+	respCh := make(chan ipcResponse, 32)
+	go func() {
+		defer close(respCh)
+		for {
+			line, err := reader.ReadBytes('\n')
+			if err != nil {
+				return
+			}
+			var r ipcResponse
+			if json.Unmarshal(line, &r) == nil {
+				respCh <- r
+			}
+		}
+	}()
+
+	nextResp := func(label string) ipcResponse {
+		t.Helper()
+		select {
+		case r, ok := <-respCh:
+			if !ok {
+				t.Fatalf("stdout closed while waiting for %s", label)
+			}
+			return r
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for %s (requests were serialized!)", label)
+			return ipcResponse{}
+		}
+	}
+
+	writeReq := func(payload map[string]any) {
+		t.Helper()
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal request: %v", err)
+		}
+		if _, err := inW.Write(append(raw, '\n')); err != nil {
+			t.Fatalf("write request: %v", err)
+		}
+	}
+
+	ready := nextResp("ready")
+	if ready.Event != "ready" || !ready.OK {
+		t.Fatalf("unexpected ready event: %+v", ready)
+	}
+
+	// Start slow request #1 on account 0 (blocks inside SendProtected before headers arrive)
+	writeReq(map[string]any{
+		"id":     101,
+		"method": "rpc.send",
+		"params": map[string]any{
+			"cookies":    offlineCookies,
+			"authUser":   0,
+			"g1Tier":     "TIER1",
+			"model":      "models/gemini-4-neon",
+			"url":        generateContentURL,
+			"body":       `["models/gemini-4-neon","SLOW_REQ_1",null,"!proof-1"]`,
+			"proofField": 0,
+			"proof":      "!proof-1",
+			"stream":     true,
+		},
+	})
+
+	select {
+	case <-req1Started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("slow request #1 never entered SendProtected")
+	}
+
+	// While request #1 is STILL blocked in SendProtected:
+	// 1) proof.mint on the SAME account must succeed immediately
+	writeReq(map[string]any{
+		"id":     102,
+		"method": "proof.mint",
+		"params": map[string]any{
+			"cookies":    offlineCookies,
+			"authUser":   0,
+			"g1Tier":     "TIER1",
+			"model":      "models/gemini-4-neon",
+			"pagePrompt": "hello #2",
+			"digest":     "deadbeef",
+		},
+	})
+	mintResp := nextResp("concurrent proof.mint")
+	if mintResp.ID != 102 || !mintResp.OK || mintResp.Proof != "offline-proof" {
+		t.Fatalf("unexpected concurrent proof.mint response: %+v", mintResp)
+	}
+
+	// 2) rpc.send #2 on the SAME account must complete end-to-end BEFORE request #1 unblocks
+	writeReq(map[string]any{
+		"id":     103,
+		"method": "rpc.send",
+		"params": map[string]any{
+			"cookies":    offlineCookies,
+			"authUser":   0,
+			"g1Tier":     "TIER1",
+			"model":      "models/gemini-4-neon",
+			"url":        generateContentURL,
+			"body":       `["models/gemini-4-neon","FAST_REQ_2",null,"!proof-2"]`,
+			"proofField": 0,
+			"proof":      "!proof-2",
+			"stream":     true,
+		},
+	})
+	r2Head := nextResp("req2 response")
+	if r2Head.ID != 103 || r2Head.Event != "response" || !r2Head.OK {
+		t.Fatalf("unexpected req2 response event: %+v", r2Head)
+	}
+	r2Chunk := nextResp("req2 chunk")
+	if r2Chunk.ID != 103 || r2Chunk.Event != "chunk" || r2Chunk.Data != "fast-done" {
+		t.Fatalf("unexpected req2 chunk event: %+v", r2Chunk)
+	}
+	r2Done := nextResp("req2 done")
+	if r2Done.ID != 103 || r2Done.Event != "done" || !r2Done.OK {
+		t.Fatalf("unexpected req2 done event: %+v", r2Done)
+	}
+
+	// Now unblock request #1 and verify it finishes cleanly
+	close(releaseReq1)
+	r1Head := nextResp("req1 response")
+	if r1Head.ID != 101 || r1Head.Event != "response" || !r1Head.OK {
+		t.Fatalf("unexpected req1 response event: %+v", r1Head)
+	}
+	r1Chunk := nextResp("req1 chunk")
+	if r1Chunk.ID != 101 || r1Chunk.Event != "chunk" || r1Chunk.Data != "slow-done" {
+		t.Fatalf("unexpected req1 chunk event: %+v", r1Chunk)
+	}
+	r1Done := nextResp("req1 done")
+	if r1Done.ID != 101 || r1Done.Event != "done" || !r1Done.OK {
+		t.Fatalf("unexpected req1 done event: %+v", r1Done)
+	}
+
+	_ = inW.Close()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("serveIPC returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("serveIPC did not exit after stdin EOF")
+	}
+}
+
+func TestNormalizeProxySettingAndDiscoverDirect(t *testing.T) {
+	for _, raw := range []string{"", "  ", "direct", "DIRECT", "none", "Off", "false", "0"} {
+		if got := normalizeProxySetting(raw); got != "" {
+			t.Fatalf("normalizeProxySetting(%q) = %q, want empty", raw, got)
+		}
+	}
+	if got := normalizeProxySetting("  http://127.0.0.1:7897 "); got != "http://127.0.0.1:7897" {
+		t.Fatalf("normalizeProxySetting(proxy) = %q", got)
+	}
+
+	t.Setenv("AISTUDIO_PROXY", "direct")
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:7897")
+	if got := discoverProxy(); got != "" {
+		t.Fatalf("discoverProxy() with AISTUDIO_PROXY=direct returned %q, want empty", got)
+	}
+}
+
+func TestReadBoundedLineOversizedPreservesPrefixID(t *testing.T) {
+	raw := `{"id":42,"method":"rpc.send","params":{"body":"` + strings.Repeat("x", 2048) + `"}}` + "\n"
+	reader := bufio.NewReaderSize(strings.NewReader(raw), 128)
+	prefix, err := readBoundedLine(reader, 512)
+	if !errors.Is(err, errIPCLineTooLong) {
+		t.Fatalf("expected errIPCLineTooLong, got %v", err)
+	}
+	if !strings.Contains(string(prefix), `"id":42`) {
+		t.Fatalf("expected prefix to retain request id, got %q", string(prefix))
+	}
+}
+
+type chunkedSlowReader struct {
+	ctx      context.Context
+	chunks   []string
+	delay    time.Duration
+	idx      int
+}
+
+func (r *chunkedSlowReader) Read(p []byte) (int, error) {
+	if r.idx >= len(r.chunks) {
+		return 0, io.EOF
+	}
+	select {
+	case <-time.After(r.delay):
+	case <-r.ctx.Done():
+		return 0, r.ctx.Err()
+	}
+	n := copy(p, r.chunks[r.idx])
+	r.idx++
+	return n, nil
+}
+
+func (r *chunkedSlowReader) Close() error { return nil }
+
+func TestServeIPCStreamIdleTimeoutResetsOnChunk(t *testing.T) {
+	pool, _ := newOfflinePool()
+	pool.factory = func(context.Context, string, camoufoxnative.Options, aistudio.StorageState) (poolWorker, error) {
+		w := &fakePoolWorker{}
+		w.onSend = func(ctx context.Context, req aistudio.ProtectedRequest) (*aistudio.RPCResponse, error) {
+			return &aistudio.RPCResponse{
+				StatusCode: 200,
+				Header:     http.Header{"Content-Type": []string{"text/plain"}},
+				Body: &chunkedSlowReader{
+					ctx:    ctx,
+					chunks: []string{"c1", "c2", "c3", "c4"},
+					delay:  70 * time.Millisecond, // 4 * 70ms = 280ms > 150ms idle timeout
+				},
+				Proof: req.Proof,
+			}, nil
+		}
+		return w, nil
+	}
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- serveIPC(ctx, inR, outW, pool)
+		_ = outW.Close()
+	}()
+
+	dec := json.NewDecoder(outR)
+	var ready ipcResponse
+	if err := dec.Decode(&ready); err != nil || ready.Event != "ready" {
+		t.Fatalf("unexpected ready: %+v err=%v", ready, err)
+	}
+
+	enc, _ := json.Marshal(map[string]any{
+		"id":     77,
+		"method": "rpc.send",
+		"params": map[string]any{
+			"cookies":   offlineCookies,
+			"authUser":  0,
+			"url":       generateContentURL,
+			"body":      `["models/gemini-4-neon","hi",null,"!p"]`,
+			"proof":     "!p",
+			"stream":    true,
+			"timeoutMs": 150,
+		},
+	})
+	_, _ = inW.Write(append(enc, '\n'))
+
+	var gotData strings.Builder
+	for {
+		var resp ipcResponse
+		if err := dec.Decode(&resp); err != nil {
+			t.Fatalf("decode failed: %v", err)
+		}
+		if resp.Event == "chunk" {
+			gotData.WriteString(resp.Data)
+		} else if resp.Event == "error" {
+			t.Fatalf("stream should have reset idle timer and succeeded, got error: %s", resp.Error)
+		} else if resp.Event == "done" {
+			break
+		}
+	}
+	if gotData.String() != "c1c2c3c4" {
+		t.Fatalf("got %q, want c1c2c3c4", gotData.String())
+	}
+
+	_ = inW.Close()
+	<-errCh
+}
+
+func TestServeIPCControlPlaneNotBlockedAtCapacity(t *testing.T) {
+	pool, _ := newOfflinePool()
+	release := make(chan struct{})
+	pool.factory = func(context.Context, string, camoufoxnative.Options, aistudio.StorageState) (poolWorker, error) {
+		w := &fakePoolWorker{}
+		w.onSend = func(ctx context.Context, req aistudio.ProtectedRequest) (*aistudio.RPCResponse, error) {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-release:
+				return &aistudio.RPCResponse{
+					StatusCode: 200,
+					Header:     http.Header{"Content-Type": []string{"text/plain"}},
+					Body:       io.NopCloser(strings.NewReader("ok")),
+					Proof:      req.Proof,
+				}, nil
+			}
+		}
+		return w, nil
+	}
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- serveIPC(ctx, inR, outW, pool)
+		_ = outW.Close()
+	}()
+
+	respCh := make(chan ipcResponse, 256)
+	go func() {
+		defer close(respCh)
+		dec := json.NewDecoder(outR)
+		for {
+			var r ipcResponse
+			if err := dec.Decode(&r); err != nil {
+				return
+			}
+			respCh <- r
+		}
+	}()
+
+	ready := <-respCh
+	if ready.Event != "ready" {
+		t.Fatalf("expected ready, got %+v", ready)
+	}
+
+	writeReq := func(payload map[string]any) {
+		raw, _ := json.Marshal(payload)
+		_, _ = inW.Write(append(raw, '\n'))
+	}
+
+	// Fill all 64 slots + 1 queued 65th request
+	for i := 1; i <= maxIPCConcurrent+1; i++ {
+		writeReq(map[string]any{
+			"id":     i,
+			"method": "rpc.send",
+			"params": map[string]any{
+				"cookies":  offlineCookies,
+				"authUser": 0,
+				"url":      generateContentURL,
+				"body":     `["models/gemini-4-neon","hi",null,"!p"]`,
+				"proof":    "!p",
+				"stream":   true,
+			},
+		})
+	}
+
+	// Control plane health & rpc.cancel MUST still be served immediately even when 65 requests are in flight!
+	writeReq(map[string]any{"id": 999, "method": "health"})
+	writeReq(map[string]any{"id": 1000, "method": "rpc.cancel", "params": map[string]any{"targetId": 1}})
+
+	gotHealth := false
+	gotCancel := false
+	deadline := time.After(3 * time.Second)
+	for !(gotHealth && gotCancel) {
+		select {
+		case r := <-respCh:
+			if r.ID == 999 && r.OK {
+				gotHealth = true
+			}
+			if r.ID == 1000 && r.OK {
+				gotCancel = true
+			}
+		case <-deadline:
+			t.Fatalf("control plane deadlocked at capacity: gotHealth=%v gotCancel=%v", gotHealth, gotCancel)
+		}
+	}
+
+	close(release)
+	writeReq(map[string]any{"id": 1001, "method": "shutdown"})
+	_ = inW.Close()
+	select {
+	case <-errCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("serveIPC did not exit cleanly")
 	}
 }

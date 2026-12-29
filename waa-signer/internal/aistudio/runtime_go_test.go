@@ -2,13 +2,19 @@ package aistudio
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
+	"github.com/Mag1cFall/fhttp/http2"
 )
 
 func newTestClientNoRedirect(srv *httptest.Server) *http.Client {
@@ -59,4 +65,134 @@ func TestLoadPageDiagnostics(t *testing.T) {
 			t.Fatalf("expected title in error, got %v", err)
 		}
 	})
+}
+
+func TestBrowserRoundTripperConcurrentHTTP2Streams(t *testing.T) {
+	req1Entered := make(chan struct{})
+	releaseReq1 := make(chan struct{})
+	var req1Once sync.Once
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/slow" {
+			req1Once.Do(func() { close(req1Entered) })
+			select {
+			case <-releaseReq1:
+			case <-r.Context().Done():
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("slow-ok"))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("fast-ok"))
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	pool := &firefoxConnPool{
+		dial: func(ctx context.Context, address string, _ bool, _ *connectionTiming) (net.Conn, error) {
+			d := &tls.Dialer{
+				Config: &tls.Config{
+					InsecureSkipVerify: true,
+					NextProtos:         []string{http2.NextProtoTLS},
+				},
+			}
+			return d.DialContext(ctx, "tcp", address)
+		},
+		conns:       map[string][]*http2.ClientConn{},
+		experienced: map[*http2.ClientConn]bool{},
+		dialing:     map[string]int{},
+		added:       make(chan struct{}),
+	}
+	pool.transport = &http2.Transport{
+		ConnPool:                   pool,
+		ConnectionFlow:             firefoxConnectionWindowUpdate,
+		IdleConnTimeout:            browserIdleConnTimeout,
+		InitialStreamID:            firefoxInitialStreamID,
+		PingTimeout:                firefoxPingTimeout,
+		PseudoHeaderOrder:          firefoxPseudoHeaderOrder,
+		PushHandler:                &http2.DefaultPushHandler{},
+		ReadIdleTimeout:            firefoxPingThreshold,
+		Settings:                   firefoxHTTP2Settings,
+		SettingsOrder:              firefoxHTTP2SettingsOrder,
+		StrictMaxConcurrentStreams: true,
+		StreamWindowUpdate:         firefoxStreamWindowUpdate,
+		WindowUpdateThreshold:      firefoxWindowUpdateThreshold,
+	}
+	rt := &browserRoundTripper{
+		preflights: map[string]preflightGrant{},
+		transport:  pool.transport,
+		pool:       pool,
+	}
+	defer rt.CloseIdleConnections()
+
+	client := &http.Client{Transport: rt}
+	req1Err := make(chan error, 1)
+	go func() {
+		resp, err := client.Post(srv.URL+"/slow", "application/json", strings.NewReader(`["slow"]`))
+		if err != nil {
+			req1Err <- err
+			return
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			req1Err <- readErr
+			return
+		}
+		if string(body) != "slow-ok" {
+			req1Err <- errors.New("unexpected slow body: " + string(body))
+			return
+		}
+		req1Err <- nil
+	}()
+
+	select {
+	case <-req1Entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("slow H2 request never reached test server")
+	}
+
+	// While slow request #1 is still blocked before response headers, fast request #2 must succeed concurrently!
+	fastDone := make(chan error, 1)
+	go func() {
+		resp, err := client.Post(srv.URL+"/fast", "application/json", strings.NewReader(`["fast"]`))
+		if err != nil {
+			fastDone <- err
+			return
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			fastDone <- readErr
+			return
+		}
+		if string(body) != "fast-ok" {
+			fastDone <- errors.New("unexpected fast body: " + string(body))
+			return
+		}
+		fastDone <- nil
+	}()
+
+	select {
+	case err := <-fastDone:
+		if err != nil {
+			t.Fatalf("concurrent fast H2 request failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		close(releaseReq1)
+		t.Fatal("fast H2 request blocked waiting for slow H2 request on browserRoundTripper!")
+	}
+
+	close(releaseReq1)
+	select {
+	case err := <-req1Err:
+		if err != nil {
+			t.Fatalf("slow H2 request failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("slow H2 request did not finish after release")
+	}
 }

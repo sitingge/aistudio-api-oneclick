@@ -19,15 +19,20 @@ import os
 import signal
 import subprocess
 import sys
+from collections import deque
+from collections.abc import AsyncGenerator
 from pathlib import Path
 
-from aistudio_api.domain.errors import TransportError
+from aistudio_api.domain.errors import RequestError, TransportError
 from aistudio_api.infrastructure.utils.logger import get_logger
 
 logger = get_logger("waa.daemon")
 
 _PR_SET_PDEATHSIG = 1
-_MAX_IPC_LINE_BYTES = 64 * 1024 * 1024
+# 请求行上限与 Go 端 maxIPCLineBytes (64 MiB) 严格对齐；
+# 响应读取行上限设为 192 MiB，完整容纳 Go 端 maxUnaryBodyBytes (128 MiB) 经 base64 编码 (~171 MiB) 后的单行 JSON。
+_MAX_IPC_REQUEST_BYTES = 64 * 1024 * 1024
+_MAX_IPC_LINE_BYTES = 192 * 1024 * 1024
 
 
 def _repo_root() -> Path:
@@ -79,9 +84,12 @@ class LocalSignerProcess:
         self._write_lock: asyncio.Lock | None = None
         self._next_id = 0
         self._pending: dict[int, asyncio.Future[dict[str, object]]] = {}
+        self._streams: dict[int, asyncio.Queue[dict[str, object]]] = {}
+        self._active_rpc_ids: set[int] = set()
         self._ready_future: asyncio.Future[dict[str, object]] | None = None
         self._stdout_task: asyncio.Task[None] | None = None
         self._stderr_task: asyncio.Task[None] | None = None
+        self._stderr_tail: deque[str] = deque(maxlen=30)
         self._active_proxy: str | None = None
 
     def _resolve_binary(self) -> Path:
@@ -97,7 +105,17 @@ class LocalSignerProcess:
 
     @property
     def is_running(self) -> bool:
-        return self._proc is not None and self._proc.returncode is None
+        return (
+            self._proc is not None
+            and self._proc.returncode is None
+            and self._stdout_task is not None
+            and not self._stdout_task.done()
+        )
+
+    @property
+    def has_active_rpcs(self) -> bool:
+        """是否存在正在通过本签名进程传输的流式或非流式 rpc.send 请求。"""
+        return bool(self._streams) or bool(self._active_rpc_ids)
 
     def _build_command(
         self, bin_path: Path, *, proxy_override: str | None = None
@@ -136,6 +154,9 @@ class LocalSignerProcess:
                     self._active_proxy or "直连/TUN",
                     current_proxy or "直连/TUN",
                 )
+                await self._stop_unlocked()
+            elif self._proc is not None:
+                # stdout 读取任务异常退出但子进程残留时，先彻底清理再重建
                 await self._stop_unlocked()
 
             bin_path = self._resolve_binary()
@@ -186,7 +207,7 @@ class LocalSignerProcess:
                     subprocess.CREATE_NEW_PROCESS_GROUP
                     | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
                 )
-            else:
+            elif sys.platform == "linux":
                 popen_kwargs["preexec_fn"] = _set_parent_death_signal
 
             proxy_hint = (
@@ -197,12 +218,23 @@ class LocalSignerProcess:
             )
             ready_future: asyncio.Future[dict[str, object]] = loop.create_future()
             pending: dict[int, asyncio.Future[dict[str, object]]] = {}
+            streams: dict[int, asyncio.Queue[dict[str, object]]] = {}
+            active_rpc_ids: set[int] = set()
             self._ready_future = ready_future
             self._pending = pending
+            self._streams = streams
+            self._active_rpc_ids = active_rpc_ids
+            self._stderr_tail.clear()
             proc = await asyncio.create_subprocess_exec(*cmd, **popen_kwargs)  # type: ignore[arg-type]
             self._proc = proc
             self._stdout_task = asyncio.create_task(
-                self._read_stdout_loop(proc, pending=pending, ready_future=ready_future)
+                self._read_stdout_loop(
+                    proc,
+                    pending=pending,
+                    streams=streams,
+                    active_rpc_ids=active_rpc_ids,
+                    ready_future=ready_future,
+                )
             )
             self._stderr_task = asyncio.create_task(self._read_stderr_loop(proc))
 
@@ -211,17 +243,23 @@ class LocalSignerProcess:
                 logger.info(
                     "本地 WAA IPC 签名进程已就绪 (PID=%d, engine=%s)",
                     proc.pid,
-                    ready.get("engine", "spidermonkey-152"),
+                    ready.get("engine", "spidermonkey-159"),
                 )
             except Exception as exc:
+                tail_hint = "; ".join(list(self._stderr_tail)[-5:])
                 await self._stop_unlocked(target_proc=proc)
-                raise TransportError(f"本地 WAA 签名进程启动失败: {exc}") from exc
+                suffix = f" (stderr: {tail_hint})" if tail_hint else ""
+                raise TransportError(
+                    f"本地 WAA 签名进程启动失败: {exc}{suffix}"
+                ) from exc
 
     async def _read_stdout_loop(
         self,
         proc: asyncio.subprocess.Process,
         *,
         pending: dict[int, asyncio.Future[dict[str, object]]],
+        streams: dict[int, asyncio.Queue[dict[str, object]]],
+        active_rpc_ids: set[int],
         ready_future: asyncio.Future[dict[str, object]] | None,
     ) -> None:
         if proc.stdout is None:
@@ -252,6 +290,12 @@ class LocalSignerProcess:
 
                 raw_id = msg.get("id")
                 if isinstance(raw_id, int):
+                    stream_q = streams.get(raw_id)
+                    if stream_q is not None:
+                        stream_q.put_nowait(msg)
+                        if msg.get("event") in ("done", "error"):
+                            streams.pop(raw_id, None)
+                        continue
                     fut = pending.pop(raw_id, None)
                     if fut is not None and not fut.done():
                         fut.set_result(msg)
@@ -268,6 +312,17 @@ class LocalSignerProcess:
                 if not fut.done():
                     fut.set_exception(TransportError(close_reason))
             pending.clear()
+            for stream_q in list(streams.values()):
+                with contextlib.suppress(Exception):
+                    stream_q.put_nowait(
+                        {"event": "error", "ok": False, "error": close_reason}
+                    )
+            streams.clear()
+            active_rpc_ids.clear()
+            # 读取循环退出后若子进程仍在存活（例如 LimitOverrunError），主动终止避免僵尸进程占用
+            if proc.returncode is None:
+                with contextlib.suppress(Exception):
+                    proc.terminate()
             if self._proc is proc:
                 self._proc = None
 
@@ -285,6 +340,7 @@ class LocalSignerProcess:
                 text = line.decode("utf-8", errors="replace").rstrip()
                 if not text:
                     continue
+                self._stderr_tail.append(text)
                 if "level=ERROR" in text:
                     logger.error("[waa-signer] %s", text)
                 elif "level=WARN" in text:
@@ -308,21 +364,30 @@ class LocalSignerProcess:
         loop = self._ensure_loop_primitives()
         proc = self._proc
         pending = self._pending
+        active_rpc_ids = self._active_rpc_ids
         if proc is None or proc.stdin is None or proc.returncode is not None:
             raise TransportError("本地 WAA 签名进程不可用")
 
         assert self._write_lock is not None
         self._next_id += 1
         req_id = self._next_id
-        fut: asyncio.Future[dict[str, object]] = loop.create_future()
-        pending[req_id] = fut
-
         payload: dict[str, object] = {"id": req_id, "method": method}
         if params is not None:
             payload["params"] = params
         encoded = (json.dumps(payload, separators=(",", ":")) + "\n").encode(
             "utf-8", errors="replace"
         )
+        if len(encoded) > _MAX_IPC_REQUEST_BYTES:
+            raise RequestError(
+                413,
+                f"请求体过大 ({len(encoded) / (1024 * 1024):.1f} MiB)，超过本地 IPC 单行上限 ({_MAX_IPC_REQUEST_BYTES // (1024 * 1024)} MiB)",
+            )
+
+        fut: asyncio.Future[dict[str, object]] = loop.create_future()
+        pending[req_id] = fut
+        is_rpc_send = method == "rpc.send"
+        if is_rpc_send:
+            active_rpc_ids.add(req_id)
 
         try:
             async with self._write_lock:
@@ -331,9 +396,14 @@ class LocalSignerProcess:
             return await asyncio.wait_for(fut, timeout=timeout)
         except asyncio.CancelledError:
             pending.pop(req_id, None)
+            if is_rpc_send:
+                with contextlib.suppress(Exception):
+                    loop.create_task(self._send_cancel(req_id, target_proc=proc))
             raise
         except TimeoutError as exc:
             pending.pop(req_id, None)
+            if is_rpc_send:
+                await self._send_cancel(req_id, target_proc=proc)
             raise TransportError(f"waa-signer IPC 请求超时 ({method})") from exc
         except (BrokenPipeError, ConnectionResetError, OSError) as exc:
             pending.pop(req_id, None)
@@ -342,6 +412,99 @@ class LocalSignerProcess:
         except Exception:
             pending.pop(req_id, None)
             raise
+        finally:
+            if is_rpc_send:
+                active_rpc_ids.discard(req_id)
+
+    async def _send_cancel(
+        self,
+        target_id: int,
+        *,
+        target_proc: asyncio.subprocess.Process | None = None,
+    ) -> None:
+        proc = target_proc or self._proc
+        if (
+            proc is None
+            or proc.stdin is None
+            or proc.returncode is not None
+            or self._write_lock is None
+        ):
+            return
+        self._next_id += 1
+        cancel_id = self._next_id
+        payload = {
+            "id": cancel_id,
+            "method": "rpc.cancel",
+            "params": {"targetId": target_id},
+        }
+        encoded = (json.dumps(payload, separators=(",", ":")) + "\n").encode(
+            "utf-8", errors="replace"
+        )
+        with contextlib.suppress(Exception):
+            async with self._write_lock:
+                proc.stdin.write(encoded)
+                await proc.stdin.drain()
+
+    async def stream_request(
+        self,
+        method: str,
+        params: dict[str, object] | None = None,
+        *,
+        timeout: float = 900.0,
+    ) -> AsyncGenerator[dict[str, object], None]:
+        """Send a streaming IPC request and yield correlated events until done/error."""
+        await self.ensure_started()
+        self._ensure_loop_primitives()
+        proc = self._proc
+        streams = self._streams
+        if proc is None or proc.stdin is None or proc.returncode is not None:
+            raise TransportError("本地 WAA 签名进程不可用")
+
+        assert self._write_lock is not None
+        self._next_id += 1
+        req_id = self._next_id
+        payload: dict[str, object] = {"id": req_id, "method": method}
+        if params is not None:
+            payload["params"] = params
+        encoded = (json.dumps(payload, separators=(",", ":")) + "\n").encode(
+            "utf-8", errors="replace"
+        )
+        if len(encoded) > _MAX_IPC_REQUEST_BYTES:
+            raise RequestError(
+                413,
+                f"请求体过大 ({len(encoded) / (1024 * 1024):.1f} MiB)，超过本地 IPC 单行上限 ({_MAX_IPC_REQUEST_BYTES // (1024 * 1024)} MiB)",
+            )
+
+        queue: asyncio.Queue[dict[str, object]] = asyncio.Queue()
+        streams[req_id] = queue
+
+        finished = False
+        try:
+            async with self._write_lock:
+                proc.stdin.write(encoded)
+                await proc.stdin.drain()
+            while True:
+                msg = await asyncio.wait_for(queue.get(), timeout=timeout)
+                ev = str(msg.get("event") or "")
+                if ev in ("done", "error") or (not ev and "ok" in msg):
+                    finished = True
+                yield msg
+                if finished:
+                    break
+        except TimeoutError as exc:
+            raise TransportError(f"waa-signer IPC 流式请求超时 ({method})") from exc
+        except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+            await self.stop(target_proc=proc)
+            raise TransportError(f"waa-signer IPC 管道中断: {exc}") from exc
+        finally:
+            streams.pop(req_id, None)
+            if not finished:
+                # 协程处于 CancelledError 取消态时，直接 await _send_cancel 会再次被取消中断，
+                # 通过独立后台短任务发取消帧，确保 Go 端及时收到 rpc.cancel 并释放并发槽位。
+                with contextlib.suppress(Exception):
+                    asyncio.get_running_loop().create_task(
+                        self._send_cancel(req_id, target_proc=proc)
+                    )
 
     async def health(self, *, timeout: float = 5.0) -> dict[str, object]:
         """Query local IPC signer health and active worker count."""
@@ -365,23 +528,12 @@ class LocalSignerProcess:
             await self._stop_unlocked()
             return True
 
-    async def stop(
-        self, *, target_proc: asyncio.subprocess.Process | None = None
-    ) -> None:
-        """Gracefully shut down the local waa-signer child process.
-
-        Serialized with ``ensure_started`` via ``_start_lock`` so a late stop
-        on an older pipe error never kills a freshly spawned signer process.
-        """
-        self._ensure_loop_primitives()
-        assert self._start_lock is not None
-        async with self._start_lock:
-            await self._stop_unlocked(target_proc=target_proc)
-
     async def _stop_unlocked(
-        self, *, target_proc: asyncio.subprocess.Process | None = None
+        self,
+        *,
+        target_proc: asyncio.subprocess.Process | None = None,
     ) -> None:
-        """Stop helper requiring ``_start_lock`` to be held by the caller."""
+        """在已持有 _start_lock 时停止子进程并清理状态，防止并发误杀新进程。"""
         if target_proc is not None and self._proc is not target_proc:
             return
         proc = self._proc
@@ -389,6 +541,8 @@ class LocalSignerProcess:
         stdout_task, self._stdout_task = self._stdout_task, None
         stderr_task, self._stderr_task = self._stderr_task, None
         pending, self._pending = self._pending, {}
+        streams, self._streams = self._streams, {}
+        active_rpc_ids, self._active_rpc_ids = self._active_rpc_ids, set()
         ready_future, self._ready_future = self._ready_future, None
         self._active_proxy = None
 
@@ -429,6 +583,24 @@ class LocalSignerProcess:
             if not fut.done():
                 fut.set_exception(stop_err)
         pending.clear()
+        for stream_q in list(streams.values()):
+            with contextlib.suppress(Exception):
+                stream_q.put_nowait(
+                    {"event": "error", "ok": False, "error": "waa-signer stopped"}
+                )
+        streams.clear()
+        active_rpc_ids.clear()
+
+    async def stop(
+        self,
+        *,
+        target_proc: asyncio.subprocess.Process | None = None,
+    ) -> None:
+        """Gracefully shut down the local waa-signer child process under _start_lock."""
+        self._ensure_loop_primitives()
+        assert self._start_lock is not None
+        async with self._start_lock:
+            await self._stop_unlocked(target_proc=target_proc)
 
     def stop_sync(self) -> None:
         """Best-effort synchronous cleanup for interpreter exit (atexit)."""

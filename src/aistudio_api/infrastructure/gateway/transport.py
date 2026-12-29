@@ -6,6 +6,8 @@ using connection pooling and chunk streaming.
 
 from __future__ import annotations
 
+import base64
+import json
 import os
 import time
 from collections.abc import AsyncGenerator
@@ -13,7 +15,18 @@ from collections.abc import AsyncGenerator
 import httpx
 
 from aistudio_api.config import refresh_proxy_on_network_error, settings
-from aistudio_api.domain.errors import TransportError
+from aistudio_api.domain.errors import (
+    AccountRestrictedError,
+    AccountVerificationRequiredError,
+    RegionNotSupportedError,
+    RequestError,
+    SessionExpiredError,
+    TransportError,
+    is_account_restricted_payload,
+    is_account_verification_required_payload,
+    is_login_redirect_payload,
+    is_region_restricted_payload,
+)
 from aistudio_api.infrastructure.account.cookie_parser import (
     apply_set_cookies,
     calculate_sapisid_hash,
@@ -30,8 +43,17 @@ from aistudio_api.infrastructure.gateway.h2_keepalive import (
     _install_http2_ping_keepalive,
 )
 from aistudio_api.infrastructure.utils.logger import get_logger
+from aistudio_api.infrastructure.waa.daemon import (
+    LocalSignerProcess,
+    get_signer_process,
+)
 
 logger = get_logger("transport")
+
+_PROOF_INDEX_GENERATE_CONTENT = 4
+_PROOF_INDEX_CREATE_DECISION = 4
+_PROOF_INDEX_GENERATE_IMAGE = 2
+_PROOF_INDEX_INTERACTION = 1
 
 # 连接层故障：TLS 读端被对端直接关闭（SSLEOFError / UNEXPECTED_EOF_WHILE_READING）、
 # 协议帧错乱、连接被重置。这类异常意味着「这条 TCP 已经死了」，不是请求本身有问题。
@@ -165,14 +187,15 @@ def _get_active_account_tier() -> str:
     return _get_active_account_tier_info()[0]
 
 
-def _sync_response_cookies(
-    resp: httpx.Response,
+def _sync_set_cookies(
+    set_cookies: list[str] | tuple[str, ...],
+    *,
     auth_file: str | None = None,
     cookies: dict[str, str] | None = None,
     expected_cookie_id: str | None = None,
+    source: str = "上游",
 ) -> None:
-    """捕获上游响应中的 Set-Cookie 并同步回内存与 AccountStore。"""
-    set_cookies = resp.headers.get_list("set-cookie")
+    """将 Set-Cookie 列表合并回内存与 AccountStore。"""
     if not set_cookies:
         return
     target_map = (
@@ -183,7 +206,7 @@ def _sync_response_cookies(
     updated = apply_set_cookies(target_map, set_cookies)
     if not updated:
         return
-    logger.debug("捕获上游 Set-Cookie 更新: %s", updated)
+    logger.debug("捕获%s Set-Cookie 更新: %s", source, updated)
     try:
         from aistudio_api.infrastructure.account.account_store import AccountStore
 
@@ -193,7 +216,124 @@ def _sync_response_cookies(
             expected_cookie_id=expected_cookie_id,
         )
     except Exception as e:
-        logger.debug("持久化 Set-Cookie 失败: %s", e)
+        logger.debug("持久化%s Set-Cookie 失败: %s", source, e)
+
+
+def _sync_response_cookies(
+    resp: httpx.Response,
+    auth_file: str | None = None,
+    cookies: dict[str, str] | None = None,
+    expected_cookie_id: str | None = None,
+) -> None:
+    """捕获上游响应中的 Set-Cookie 并同步回内存与 AccountStore。"""
+    _sync_set_cookies(
+        resp.headers.get_list("set-cookie"),
+        auth_file=auth_file,
+        cookies=cookies,
+        expected_cookie_id=expected_cookie_id,
+        source="上游",
+    )
+
+
+def _sync_raw_set_cookies(
+    set_cookies: list[str] | tuple[str, ...],
+    auth_file: str | None = None,
+    cookies: dict[str, str] | None = None,
+    expected_cookie_id: str | None = None,
+) -> None:
+    """将 IPC 返回的 Set-Cookie 列表合并回内存与 AccountStore。"""
+    _sync_set_cookies(
+        set_cookies,
+        auth_file=auth_file,
+        cookies=cookies,
+        expected_cookie_id=expected_cookie_id,
+        source=" IPC",
+    )
+
+
+def _extract_proof_from_body(url: str, body: str) -> str:
+    """Extract pre-minted WAA proof from top-level JSPB array when already embedded."""
+    if not body or not body.lstrip().startswith("["):
+        return ""
+    proof_idx: int | None = None
+    if url.endswith(("/GenerateContent", "/StreamGenerateContent")):
+        proof_idx = _PROOF_INDEX_GENERATE_CONTENT
+    elif url.endswith("/CreateDecision"):
+        proof_idx = _PROOF_INDEX_CREATE_DECISION
+    elif url.endswith("/GenerateImage"):
+        proof_idx = _PROOF_INDEX_GENERATE_IMAGE
+    elif url.endswith(
+        (
+            "/CreateInteraction",
+            "/CreateInteractionStream",
+            "/GetInteractionStream",
+            "/CancelInteraction",
+        )
+    ):
+        proof_idx = _PROOF_INDEX_INTERACTION
+    if proof_idx is None:
+        return ""
+    try:
+        arr = json.loads(body)
+        if isinstance(arr, list) and len(arr) > proof_idx:
+            val = arr[proof_idx]
+            if isinstance(val, str) and val.startswith("!"):
+                return val
+    except (TypeError, ValueError) as exc:
+        logger.debug("从请求体提取 WAA proof 失败: %s", exc)
+    return ""
+
+
+async def _classify_ipc_rpc_error(
+    err_msg: str, *, failed_proxy: str | None = None
+) -> Exception:
+    """将 Go waa-signer rpc.send 错误分类为准确领域异常，并在网络错误时尝试自动切换代理。"""
+    if (
+        "隔离登录态失效" in err_msg
+        or "accounts.google.com" in err_msg.lower()
+        or is_login_redirect_payload(err_msg)
+    ):
+        return SessionExpiredError(f"IPC 请求检测登录态失效: {err_msg}")
+    if is_region_restricted_payload(err_msg):
+        return RegionNotSupportedError(
+            f"当前出口节点地区不受 AI Studio 支持，请切换代理节点后重试: {err_msg}"
+        )
+    if is_account_verification_required_payload(err_msg):
+        return AccountVerificationRequiredError(
+            f"AI Studio 账号需要身份验证: {err_msg}"
+        )
+    if is_account_restricted_payload(err_msg):
+        return AccountRestrictedError(f"AI Studio 账号服务受限: {err_msg}")
+
+    low = err_msg.lower()
+    if any(
+        hint in low
+        for hint in (
+            "unexpected eof",
+            "connection refused",
+            "connection reset",
+            "i/o timeout",
+            "proxyconnect",
+            "wsarecv",
+            "wsasend",
+            "no such host",
+            "tls handshake",
+            "broken pipe",
+            "forcibly closed",
+            "connectex",
+            "dial tcp",
+            "server disconnected",
+        )
+    ):
+        new_proxy, changed = refresh_proxy_on_network_error(failed_proxy=failed_proxy)
+        if changed:
+            logger.info(
+                "IPC rpc.send 网络异常后检测到代理切换: %s -> %s",
+                failed_proxy or "直连/TUN",
+                new_proxy or "直连/TUN",
+            )
+            await _sync_signer_proxy_after_switch(new_proxy)
+    return TransportError(f"HTTP request failed: {err_msg}")
 
 
 async def _ensure_authorization_header(
@@ -264,29 +404,136 @@ _UNSET_PROXY: object = object()
 
 
 class HTTPStreamTransport:
-    """Direct HTTP streaming and non-streaming transport layer."""
+    """Direct HTTP streaming and non-streaming transport layer (prefers Firefox 159 uTLS via IPC rpc.send)."""
 
-    def __init__(self, proxy_url: str | None = None, timeout: float = 900.0) -> None:
+    def __init__(
+        self,
+        proxy_url: str | None = None,
+        timeout: float = 900.0,
+        *,
+        ipc_process: LocalSignerProcess | None = None,
+        use_ipc: bool = True,
+    ) -> None:
         self._explicit_proxy_url = proxy_url
         self.proxy_url = proxy_url if proxy_url is not None else settings.proxy_url
         self.timeout = timeout
+        self._ipc_process = ipc_process
+        self._use_ipc = use_ipc and not bool(
+            (os.getenv("AISTUDIO_DISABLE_IPC_TRANSPORT") or "").strip()
+        )
         self._client: httpx.AsyncClient | None = None
+        self._client_is_internal: bool = False
         self._client_proxy: object = _UNSET_PROXY
-        self._client_refs: dict[int, int] = {}
-        self._retired_clients: dict[int, httpx.AsyncClient] = {}
+        self._httpx_refs: dict[int, tuple[httpx.AsyncClient, int]] = {}
+        self._retired_httpx: dict[int, httpx.AsyncClient] = {}
 
-    def _retain_client(self, client: httpx.AsyncClient) -> None:
-        cid = id(client)
-        self._client_refs[cid] = self._client_refs.get(cid, 0) + 1
+    def _effective_proxy_url(self) -> str | None:
+        effective = (
+            self._explicit_proxy_url
+            if self._explicit_proxy_url is not None
+            else settings.proxy_url
+        )
+        self.proxy_url = effective
+        return effective
 
-    async def _release_client(self, client: httpx.AsyncClient) -> None:
+    def _resolve_ipc_process(
+        self, url: str, request_cookies: dict[str, str]
+    ) -> LocalSignerProcess | None:
+        if (
+            not self._use_ipc
+            or (self._client is not None and not self._client_is_internal)
+            or not url.startswith(
+                "https://alkalimakersuite-pa.clients6.google.com/$rpc/"
+            )
+        ):
+            return None
+        min_cookies = filter_minimal_cookies(request_cookies)
+        if not min_cookies:
+            return None
+        if self._ipc_process is not None:
+            return self._ipc_process
+        proc = get_signer_process()
+        return proc if proc.is_running else None
+
+    def _build_ipc_send_params(
+        self,
+        *,
+        url: str,
+        headers: dict[str, str],
+        body: str,
+        auth_user: str,
+        tier: str | None,
+        is_trial: bool | None = None,
+        auth_file: str | None = None,
+        request_cookies: dict[str, str],
+        stream: bool,
+    ) -> dict[str, object]:
+        min_cookies = filter_minimal_cookies(request_cookies)
+        cookie_header = "; ".join(f"{k}={v}" for k, v in min_cookies.items() if v)
+        if tier is not None:
+            effective_tier = tier
+            if is_trial is not None:
+                effective_is_trial = bool(is_trial)
+            elif auth_file:
+                from aistudio_api.infrastructure.account.cookie_parser import (
+                    get_is_trial_from_meta,
+                )
+
+                effective_is_trial = get_is_trial_from_meta(auth_file)
+            else:
+                effective_is_trial = False
+        else:
+            effective_tier, active_is_trial = _get_active_account_tier_info()
+            effective_is_trial = (
+                bool(is_trial) if is_trial is not None else active_is_trial
+            )
+        g1_tier = get_tier_header_value(effective_tier, is_trial=effective_is_trial) or ""
+        embedded_proof = _extract_proof_from_body(url, body)
+        caller_headers: dict[str, str] = {}
+        for k, v in headers.items():
+            if k.lower() in _DROPPED_HEADER_NAMES or k.lower() == "cookie":
+                continue
+            merge_header_case_insensitive(caller_headers, str(k), str(v))
+        merge_header_case_insensitive(
+            caller_headers, "X-Goog-AuthUser", str(auth_user or "0")
+        )
+        if g1_tier:
+            merge_header_case_insensitive(caller_headers, "X-AIStudio-G1-Tier", g1_tier)
+        if stream or url.endswith("/GenerateContent"):
+            merge_header_case_insensitive(caller_headers, "Accept-Encoding", "identity")
+        ipc_params: dict[str, object] = {
+            "cookies": cookie_header,
+            "authUser": int(auth_user) if str(auth_user).isdigit() else 0,
+            "g1Tier": g1_tier,
+            "url": url,
+            "headers": caller_headers,
+            "body": body,
+            "proofField": 0,
+            "proof": embedded_proof,
+            "stream": stream,
+            "timeoutMs": int(self.timeout * 1000),
+        }
+        effective_proxy = self._effective_proxy_url()
+        if effective_proxy:
+            ipc_params["proxy"] = effective_proxy
+        return ipc_params
+
+    def _retain_httpx_client(self, client: httpx.AsyncClient) -> None:
         cid = id(client)
-        remaining = self._client_refs.get(cid, 1) - 1
-        if remaining > 0:
-            self._client_refs[cid] = remaining
-            return
-        self._client_refs.pop(cid, None)
-        retired = self._retired_clients.pop(cid, None)
+        _, cnt = self._httpx_refs.get(cid, (client, 0))
+        self._httpx_refs[cid] = (client, cnt + 1)
+
+    async def _release_httpx_client(self, client: httpx.AsyncClient) -> None:
+        cid = id(client)
+        entry = self._httpx_refs.get(cid)
+        if entry is not None:
+            _, cnt = entry
+            if cnt <= 1:
+                self._httpx_refs.pop(cid, None)
+            else:
+                self._httpx_refs[cid] = (client, cnt - 1)
+                return
+        retired = self._retired_httpx.pop(cid, None)
         if retired is not None and not retired.is_closed:
             try:
                 await retired.aclose()
@@ -294,41 +541,34 @@ class HTTPStreamTransport:
                 pass
 
     async def close(self) -> None:
-        clients: list[httpx.AsyncClient] = []
-        if self._client is not None:
-            clients.append(self._client)
-            self._client = None
-        clients.extend(self._retired_clients.values())
-        self._retired_clients.clear()
-        self._client_refs.clear()
-        for client in clients:
-            if not client.is_closed:
+        client, self._client = self._client, None
+        self._client_is_internal = False
+        to_close: list[httpx.AsyncClient] = list(self._retired_httpx.values())
+        self._retired_httpx.clear()
+        self._httpx_refs.clear()
+        if client is not None and client not in to_close:
+            to_close.append(client)
+        for cli in to_close:
+            if not cli.is_closed:
                 try:
-                    await client.aclose()
+                    await cli.aclose()
                 except Exception:
                     pass
 
-    async def _drop_client(
-        self, reason: str, *, target: httpx.AsyncClient | None = None
-    ) -> None:
-        """TLS / 协议层异常后作废当前连接池，下一次请求重新握手。
+    async def _drop_client(self, reason: str) -> None:
+        """TLS / 协议层异常后作废整条连接池，下一次请求重新握手。
 
-        若仍有其他并发请求持有该 client，则仅从活跃槽位摘除并标记为待退役，
-        等最后一个并发请求结束后再 ``aclose()``，避免误杀并发中的兄弟流。
+        若有其他并发请求正在复用该连接池，先摘除引用并延后至最后一个在途请求结束再关闭，
+        避免一笔断连直接强杀同池其他并发流。
         """
-        if target is not None and self._client is not target:
-            return
         client, self._client = self._client, None
+        self._client_is_internal = False
         if client is None or client.is_closed:
             return
         cid = id(client)
-        if self._client_refs.get(cid, 0) > 0:
-            self._retired_clients[cid] = client
-            logger.debug(
-                "连接池已摘除并等待 %d 个活跃请求结束后关闭: %s",
-                self._client_refs[cid],
-                reason,
-            )
+        if cid in self._httpx_refs:
+            self._retired_httpx[cid] = client
+            logger.debug("连接池尚有在途并发流，已标记延后退役: %s", reason)
             return
         try:
             await client.aclose()
@@ -402,6 +642,7 @@ class HTTPStreamTransport:
                 transport=transport,
                 mounts=mounts,
             )
+            self._client_is_internal = True
         assert self._client is not None
         return self._client, reused
 
@@ -429,6 +670,40 @@ class HTTPStreamTransport:
             if expected_cookie_id is not None
             else get_cookie_id_from_meta(auth_file)
         )
+        ipc_proc = self._resolve_ipc_process(url, request_cookies)
+        if ipc_proc is not None:
+            ipc_params = self._build_ipc_send_params(
+                url=url,
+                headers=headers,
+                body=body,
+                auth_user=auth_user,
+                tier=tier,
+                is_trial=is_trial,
+                auth_file=auth_file,
+                request_cookies=request_cookies,
+                stream=False,
+            )
+            data = await ipc_proc.request(
+                "rpc.send", ipc_params, timeout=self.timeout + 5.0
+            )
+            if not data.get("ok"):
+                err_msg = str(data.get("error") or "IPC rpc.send failed")
+                raise await _classify_ipc_rpc_error(
+                    err_msg, failed_proxy=self._effective_proxy_url()
+                )
+            raw_sc = data.get("setCookie")
+            if isinstance(raw_sc, list):
+                _sync_raw_set_cookies(
+                    [str(x) for x in raw_sc if x],
+                    auth_file=auth_file,
+                    cookies=request_cookies,
+                    expected_cookie_id=cookie_id,
+                )
+            status_code = int(str(data.get("status") or 200))
+            b64_body = str(data.get("body") or "")
+            raw_bytes = base64.b64decode(b64_body) if b64_body else b""
+            return status_code, raw_bytes
+
         clean_headers = await _ensure_authorization_header(
             headers,
             auth_user=auth_user,
@@ -452,7 +727,7 @@ class HTTPStreamTransport:
         for attempt in range(2):
             attempt_t0 = time.perf_counter()
             client, reused = await self._get_client(force_http1=force_http1)
-            self._retain_client(client)
+            self._retain_httpx_client(client)
             status_received = False
             try:
                 if is_generate_content:
@@ -512,7 +787,7 @@ class HTTPStreamTransport:
                 failed_proxy = (
                     self._client_proxy if isinstance(self._client_proxy, str) else None
                 )
-                await self._drop_client(err_detail, target=client)
+                await self._drop_client(err_detail)
                 proxy_changed = False
                 if self._explicit_proxy_url is None:
                     new_proxy, proxy_changed = refresh_proxy_on_network_error(
@@ -564,7 +839,7 @@ class HTTPStreamTransport:
                 logger.error("HTTP 请求失败: url=%s, error=%s", url, err_detail)
                 raise TransportError(f"HTTP request failed: {err_detail}") from exc
             finally:
-                await self._release_client(client)
+                await self._release_httpx_client(client)
         raise TransportError("HTTP request failed: retry exhausted")
 
     async def send_streaming_request(
@@ -590,6 +865,67 @@ class HTTPStreamTransport:
             if expected_cookie_id is not None
             else get_cookie_id_from_meta(auth_file)
         )
+        ipc_proc = self._resolve_ipc_process(url, request_cookies)
+        if ipc_proc is not None:
+            ipc_params = self._build_ipc_send_params(
+                url=url,
+                headers=headers,
+                body=body,
+                auth_user=auth_user,
+                tier=tier,
+                is_trial=is_trial,
+                auth_file=auth_file,
+                request_cookies=request_cookies,
+                stream=True,
+            )
+            try:
+                async for ev in ipc_proc.stream_request(
+                    "rpc.send", ipc_params, timeout=self.timeout + 5.0
+                ):
+                    ev_type = str(ev.get("event") or "")
+                    if ev_type == "response":
+                        raw_sc = ev.get("setCookie")
+                        if isinstance(raw_sc, list):
+                            _sync_raw_set_cookies(
+                                [str(x) for x in raw_sc if x],
+                                auth_file=auth_file,
+                                cookies=request_cookies,
+                                expected_cookie_id=cookie_id,
+                            )
+                        yield ("status", int(str(ev.get("status") or 200)))
+                    elif ev_type == "chunk":
+                        raw_chunk = ev.get("data")
+                        if isinstance(raw_chunk, str) and raw_chunk:
+                            if ev.get("encoding") == "utf8":
+                                yield ("chunk", raw_chunk.encode("utf-8"))
+                            else:
+                                yield ("chunk", base64.b64decode(raw_chunk))
+                    elif ev_type == "error" or not ev.get("ok", True):
+                        err_msg = str(ev.get("error") or "IPC stream failed")
+                        classified = await _classify_ipc_rpc_error(
+                            err_msg, failed_proxy=self._effective_proxy_url()
+                        )
+                        if not isinstance(classified, TransportError):
+                            raise classified
+                        yield ("error", err_msg)
+                        return
+                    elif ev_type == "done":
+                        return
+            except (
+                RequestError,
+                SessionExpiredError,
+                RegionNotSupportedError,
+                AccountVerificationRequiredError,
+                AccountRestrictedError,
+            ):
+                raise
+            except Exception as exc:
+                err_detail = (
+                    f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+                )
+                yield ("error", err_detail)
+            return
+
         clean_headers = await _ensure_authorization_header(
             headers,
             auth_user=auth_user,
@@ -608,7 +944,7 @@ class HTTPStreamTransport:
         for attempt in range(2):
             attempt_t0 = time.perf_counter()
             client, reused = await self._get_client(force_http1=force_http1)
-            self._retain_client(client)
+            self._retain_httpx_client(client)
             resp = None
             status_emitted = False
             try:
@@ -651,7 +987,7 @@ class HTTPStreamTransport:
                 failed_proxy = (
                     self._client_proxy if isinstance(self._client_proxy, str) else None
                 )
-                await self._drop_client(err_detail, target=client)
+                await self._drop_client(err_detail)
                 proxy_changed = False
                 if self._explicit_proxy_url is None:
                     new_proxy, proxy_changed = refresh_proxy_on_network_error(
@@ -711,4 +1047,4 @@ class HTTPStreamTransport:
                         await resp.aclose()
                     except Exception:
                         pass
-                await self._release_client(client)
+                await self._release_httpx_client(client)

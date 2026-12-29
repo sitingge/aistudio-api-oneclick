@@ -11,11 +11,13 @@ from typing import Any
 from aistudio_api.config import refresh_proxy_on_network_error, settings
 from aistudio_api.domain.errors import (
     AccountRestrictedError,
+    AccountVerificationRequiredError,
     AistudioError,
     RegionNotSupportedError,
     SessionExpiredError,
     TransportError,
     is_account_restricted_payload,
+    is_account_verification_required_payload,
     is_login_redirect_payload,
     is_region_restricted_payload,
 )
@@ -36,6 +38,18 @@ from aistudio_api.infrastructure.waa.daemon import (
 logger = get_logger("waa.signer")
 
 
+def _sanitize_surrogates(text: str) -> str:
+    """将 Python 字符串中的孤立 UTF-16 代理项统一替换为标准 U+FFFD，确保签名摘要与发送正文一致。"""
+    if not text:
+        return text
+    # 快速路径：绝大多数文本无代理项，encode("utf-8") 零拷贝成功
+    try:
+        text.encode("utf-8")
+        return text
+    except UnicodeEncodeError:
+        return "".join("\ufffd" if 0xD800 <= ord(ch) <= 0xDFFF else ch for ch in text)
+
+
 def extract_content_digest(contents: list[AistudioContent]) -> tuple[str, str]:
     """Strictly extract contents for SHA-256 digest calculation.
 
@@ -49,7 +63,7 @@ def extract_content_digest(contents: list[AistudioContent]) -> tuple[str, str]:
     for content in contents:
         for part in content.parts:
             if part.file_id is not None:
-                hash_parts.append(str(part.file_id))
+                hash_parts.append(_sanitize_surrogates(str(part.file_id)))
             elif part.inline_data is not None:
                 hash_parts.append(_normalize_standard_base64(str(part.inline_data[1])))
             elif (
@@ -61,12 +75,34 @@ def extract_content_digest(contents: list[AistudioContent]) -> tuple[str, str]:
             ):
                 hash_parts.append("")
             elif part.text is not None:
-                hash_parts.append(str(part.text))
+                hash_parts.append(_sanitize_surrogates(str(part.text)))
             else:
                 hash_parts.append("")
     prompt = " ".join(hash_parts)
-    content_hash = hashlib.sha256(prompt.encode("utf-8", errors="replace")).hexdigest()
+    content_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
     return prompt, content_hash
+
+
+def extract_page_prompt(contents: list[AistudioContent]) -> str:
+    """Extract non-thought text parts from the final turn for WAA page state sync."""
+    if not contents:
+        return ""
+    last_turn = contents[-1]
+    return " ".join(
+        str(part.text)
+        for part in last_turn.parts
+        if (
+            not part.thought
+            and part.text
+            and part.inline_data is None
+            and part.file_id is None
+            and part.function_call is None
+            and part.function_response is None
+            and part.executable_code is None
+            and part.code_execution_result is None
+            and part.video_metadata is None
+        )
+    )
 
 
 _WAA_NETWORK_ERROR_HINTS: tuple[str, ...] = (
@@ -94,7 +130,7 @@ def _is_waa_network_error(err_msg: str) -> bool:
 
 
 class LocalIpcProofSigner:
-    """Signs requests via the local SpiderMonkey 152 waa-signer stdio IPC child."""
+    """Signs requests via the local SpiderMonkey 159 waa-signer stdio IPC child."""
 
     def __init__(
         self,
@@ -119,6 +155,8 @@ class LocalIpcProofSigner:
         is_trial: bool = False,
         model: str = "models/gemini-3.7-flash",
         prompt: str = "",
+        page_prompt: str | None = None,
+        digest: str | None = None,
         wire_contents: list[Any] | None = None,
         force_recreate: bool = False,
     ) -> str:
@@ -128,7 +166,7 @@ class LocalIpcProofSigner:
         if not cookie_header:
             raise ValueError("Cannot mint proof: cookies are empty")
 
-        g1_tier = get_tier_header_value(tier, is_trial=is_trial) or "TIER0"
+        g1_tier = get_tier_header_value(tier, is_trial=is_trial) or ""
         normalized_model = model if model.startswith("models/") else f"models/{model}"
 
         payload: dict[str, object] = {
@@ -138,6 +176,10 @@ class LocalIpcProofSigner:
             "model": normalized_model,
             "prompt": prompt,
         }
+        if page_prompt is not None:
+            payload["pagePrompt"] = page_prompt
+        if digest:
+            payload["digest"] = digest
         if wire_contents is not None:
             payload["wireContents"] = wire_contents
         if force_recreate:
@@ -171,7 +213,11 @@ class LocalIpcProofSigner:
                         raise SessionExpiredError(f"WAA 签名检测登录态失效: {err_msg}")
                     if is_region_restricted_payload(err_msg):
                         raise RegionNotSupportedError(
-                            f"当前代理出口地区不支持访问 AI Studio: {err_msg}"
+                            f"当前出口节点地区不受 AI Studio 支持，请切换代理节点后重试: {err_msg}"
+                        )
+                    if is_account_verification_required_payload(err_msg):
+                        raise AccountVerificationRequiredError(
+                            f"AI Studio 账号需要身份验证: {err_msg}"
                         )
                     if is_account_restricted_payload(err_msg):
                         raise AccountRestrictedError(
@@ -191,20 +237,31 @@ class LocalIpcProofSigner:
                             payload["forceRecreate"] = True
                             continue
                         # 代理端口未变更，但首次冷启动/代理冷节点握手可能卡死（不消耗模型额度）；
-                        # 主动重启 waa-signer 清理半死连接后原地重试一次，等效于“切代理重建连接”。
-                        logger.warning(
-                            "WAA 签名初始化网络超时/断连（代理 %s 未变更，未消耗模型额度），重启签名进程并重试一次: %s",
-                            current_proxy or "直连/TUN",
-                            err_msg,
+                        # 若当前有其他在途请求，绝不重启整进程以免打断他人回复，仅重建当前账号 Worker 重试；
+                        # 完全空闲时才重启 waa-signer 清理半死连接。
+                        has_active_rpcs = bool(
+                            getattr(self._process, "has_active_rpcs", False)
                         )
-                        stop_fn = getattr(self._process, "stop", None)
-                        if callable(stop_fn):
-                            try:
-                                stop_res = stop_fn()
-                                if inspect.isawaitable(stop_res):
-                                    await stop_res
-                            except Exception:
-                                pass
+                        if has_active_rpcs:
+                            logger.warning(
+                                "WAA 签名初始化网络超时/断连（代理 %s 未变更），当前存在其他在途请求，跳过重启整进程，仅重建当前账号 Worker 重试一次: %s",
+                                current_proxy or "直连/TUN",
+                                err_msg,
+                            )
+                        else:
+                            logger.warning(
+                                "WAA 签名初始化网络超时/断连（代理 %s 未变更，未消耗模型额度），重启签名进程并重试一次: %s",
+                                current_proxy or "直连/TUN",
+                                err_msg,
+                            )
+                            stop_fn = getattr(self._process, "stop", None)
+                            if callable(stop_fn):
+                                try:
+                                    stop_res = stop_fn()
+                                    if inspect.isawaitable(stop_res):
+                                        await stop_res
+                                except Exception:
+                                    pass
                         await asyncio.sleep(0.3)
                         payload["forceRecreate"] = True
                         continue
@@ -226,7 +283,12 @@ class LocalIpcProofSigner:
                     elapsed_ms,
                 )
                 return proof
-            except (SessionExpiredError, AccountRestrictedError):
+            except (
+                SessionExpiredError,
+                AccountVerificationRequiredError,
+                AccountRestrictedError,
+                RegionNotSupportedError,
+            ):
                 raise
             except TransportError as exc:
                 # Only retry transient IPC pipe/startup failures, not WAA logical errors
@@ -311,13 +373,14 @@ class WaaSigner:
         model: str = "models/gemini-3.7-flash",
         force_recreate: bool = False,
     ) -> str:
-        """Compute content hash and generate fresh WAA proof token."""
+        """Compute content hash and generate fresh WAA proof token without sending full wireContents over IPC."""
         prompt, content_hash = extract_content_digest(contents)
-        wire_contents = [c.to_wire() for c in contents]
+        page_prompt = extract_page_prompt(contents)
         logger.debug(
-            "计算请求摘要: hash=%s, prompt_len=%d, u/%s",
+            "计算请求摘要: hash=%s, prompt_len=%d, page_prompt_len=%d, u/%s",
             content_hash[:8],
             len(prompt),
+            len(page_prompt),
             auth_user,
         )
 
@@ -327,7 +390,8 @@ class WaaSigner:
             tier=tier,
             is_trial=is_trial,
             model=model,
-            prompt=prompt,
-            wire_contents=wire_contents,
+            prompt="",
+            page_prompt=page_prompt,
+            digest=content_hash,
             force_recreate=force_recreate,
         )
