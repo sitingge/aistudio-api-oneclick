@@ -144,7 +144,7 @@ function expiryBadgeInfo(expiresAt?: string | null): {
   const mins = Math.floor(diffMs / 60000)
   const hours = Math.floor(mins / 60)
   const days = Math.floor(hours / 24)
-  let remain = ''
+  let remain: string
   if (days >= 1) {
     remain = `剩 ${days}天${hours % 24 > 0 ? `${hours % 24}小时` : ''}`
   } else if (hours >= 1) {

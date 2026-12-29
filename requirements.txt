@@ -1,8 +1,9 @@
-fastapi>=0.115.0
-httpx[http2,socks]>=0.28.0
+fastapi>=0.115.0,<1.0
+httpx[http2,socks]>=0.28.0,<0.30
+httpcore>=1.0.7,<1.1
 pydantic>=2.10,<3
-uvicorn>=0.30.0
-python-dotenv>=1.0.0
-PyYAML>=6.0.0
-python-multipart>=0.0.9
-tzdata>=2024.1
+uvicorn>=0.30.0,<1.0
+python-dotenv>=1.0.0,<2.0
+PyYAML>=6.0.0,<7.0
+python-multipart>=0.0.9,<1.0
+tzdata>=2024.1,<2028.0

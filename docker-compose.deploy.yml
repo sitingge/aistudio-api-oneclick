@@ -6,6 +6,9 @@ services:
     image: ${AISTUDIO_IMAGE:-aistudio-api-oneclick:local}
     container_name: aistudio-api
     restart: unless-stopped
+    init: true
+    security_opt:
+      - no-new-privileges:true
     ports:
       # 安全默认仅绑定宿主机 127.0.0.1，请用 Nginx / Caddy / Cloudflared 反代对外提供服务
       # 如确需直连公网，请先设置 AISTUDIO_WEB_PASSWORD 与 API Key，再在 .env 中设置 AISTUDIO_BIND_IP=0.0.0.0

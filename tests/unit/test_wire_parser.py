@@ -33,9 +33,13 @@ def test_coerce_int():
 
 
 def test_decode_wire_value_and_struct():
-    # Value with >= 3 items where item[2] is present
-    val = ["skip", "skip", "actual_value"]
+    # Protobuf Value with leading None slots where item[2] is string_value
+    val = [None, None, "actual_value"]
     assert _decode_wire_value(val) == "actual_value"
+
+    # Plain 3-element string array must NOT be misdecoded as scalar string_value (CORE-13)
+    plain_arr = ["skip", "skip", "actual_value"]
+    assert _decode_wire_value(plain_arr) == ["skip", "skip", "actual_value"]
 
     # Struct pairs
     pairs = [["key1", "val1"], ["key2", "val2"]]

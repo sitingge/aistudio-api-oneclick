@@ -17,9 +17,12 @@ Cookie 只在本地使用，不回传任何第三方。
 from __future__ import annotations
 
 import asyncio
+import importlib.util
+import re
 import time
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from aistudio_api.infrastructure.utils.logger import get_logger
 
@@ -27,6 +30,7 @@ logger = get_logger("browser.session")
 
 _AI_STUDIO_URL = "https://aistudio.google.com/"
 _PROFILE_ROOT_NAME = "browser_profiles"
+_SAFE_ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]{0,127}$")
 _lock = asyncio.Lock()
 _tasks: dict[str, dict[str, Any]] = {}
 _background: set[asyncio.Task] = set()
@@ -50,7 +54,18 @@ def start_login_task(account_id: str, *, wait_seconds: float = 240.0) -> dict[st
                 "running": False,
                 "kind": "login",
                 "finished_at": time.time(),
-                **{k: result.get(k) for k in ("ok", "needs_login", "status", "url", "count", "logged_in", "error")},
+                **{
+                    k: result.get(k)
+                    for k in (
+                        "ok",
+                        "needs_login",
+                        "status",
+                        "url",
+                        "count",
+                        "logged_in",
+                        "error",
+                    )
+                },
             }
         except Exception as exc:  # pragma: no cover - 任务异常要落到状态里
             _tasks[account_id] = {
@@ -73,17 +88,34 @@ def _profiles_root() -> Path:
     return Path(settings.data_dir) / _PROFILE_ROOT_NAME
 
 
+def _resolve_safe_profile_path(account_id: str) -> Path:
+    """校验 account_id 合法性并阻断任何路径穿越。"""
+    cleaned = str(account_id or "").strip()
+    if (
+        not cleaned
+        or ".." in cleaned
+        or "/" in cleaned
+        or "\\" in cleaned
+        or "\x00" in cleaned
+        or not _SAFE_ACCOUNT_ID_RE.fullmatch(cleaned)
+    ):
+        raise ValueError("非法的账号 ID，拒绝访问浏览器配置目录")
+    root = _profiles_root().resolve()
+    candidate = (root / cleaned).resolve()
+    if candidate == root or not candidate.is_relative_to(root):
+        raise ValueError("浏览器配置目录越界，已拒绝")
+    return candidate
+
+
 def profile_dir(account_id: str) -> Path:
-    path = _profiles_root() / account_id
+    path = _resolve_safe_profile_path(account_id)
     path.mkdir(parents=True, exist_ok=True)
     return path
 
 
 def _playwright_available() -> tuple[bool, str]:
-    try:
-        import playwright  # noqa: F401
-    except Exception as exc:  # pragma: no cover - 依赖缺失时给用户明确提示
-        return False, f"未安装 playwright（{exc}）"
+    if importlib.util.find_spec("playwright") is None:
+        return False, "未安装 playwright"
     return True, ""
 
 
@@ -174,8 +206,12 @@ def _looks_logged_out(url: str) -> bool:
     return lowered.rstrip("/").endswith("/welcome")
 
 
-def _extract_google_cookies(cookies: list[dict[str, Any]]) -> dict[str, str]:
-    from aistudio_api.infrastructure.browser.browser_cookies import GOOGLE_COOKIE_NAMES
+def _extract_google_cookies(cookies: Sequence[Mapping[str, Any]]) -> dict[str, str]:
+    from aistudio_api.infrastructure.browser.browser_cookies import (
+        GOOGLE_COOKIE_NAMES,
+        _is_allowed_google_host,
+        _is_preferred_google_subhost,
+    )
 
     result: dict[str, str] = {}
     for item in cookies:
@@ -186,16 +222,23 @@ def _extract_google_cookies(cookies: list[dict[str, Any]]) -> dict[str, str]:
         if not value:
             continue
         domain = str(item.get("domain") or "")
-        if name in result and domain.startswith("aistudio"):
+        if domain and not _is_allowed_google_host(domain):
+            continue
+        if name in result and _is_preferred_google_subhost(domain):
             result[name] = value
         else:
             result.setdefault(name, value)
     return result
 
 
-def _extract_google_storage_items(cookies: list[dict[str, Any]]) -> list[dict[str, str]]:
+def _extract_google_storage_items(
+    cookies: Sequence[Mapping[str, Any]],
+) -> list[dict[str, str]]:
     """提取带 domain 的 Google Cookie 列表（供首次登录落盘保留 accounts.google.com 域）。"""
-    from aistudio_api.infrastructure.browser.browser_cookies import GOOGLE_COOKIE_NAMES
+    from aistudio_api.infrastructure.browser.browser_cookies import (
+        GOOGLE_COOKIE_NAMES,
+        _is_allowed_google_host,
+    )
 
     by_key: dict[tuple[str, str], dict[str, str]] = {}
     for item in cookies:
@@ -206,6 +249,8 @@ def _extract_google_storage_items(cookies: list[dict[str, Any]]) -> list[dict[st
         if not value:
             continue
         domain = str(item.get("domain") or _cookie_domain(name))
+        if not _is_allowed_google_host(domain):
+            continue
         by_key[(name, domain)] = {"name": name, "value": value, "domain": domain}
     return list(by_key.values())
 
@@ -229,9 +274,6 @@ async def _drive_browser(
     from aistudio_api.infrastructure.account.cookie_parser import (
         load_cookies_from_auth_file,
     )
-    from aistudio_api.infrastructure.browser.browser_cookies import (
-        pick_profile_with_login,
-    )
 
     user_dir = profile_dir(account_id)
     seeded = dict(cookies)
@@ -244,9 +286,7 @@ async def _drive_browser(
         auth_user = str(acc_meta.auth_user)
     if not seeded:
         # profile 里已有登录态就直接用；否则用账号当前的 Cookie 打底
-        auth_path = (
-            service.get_account_auth_path(account_id) if service else None
-        )
+        auth_path = service.get_account_auth_path(account_id) if service else None
         if auth_path:
             seeded = load_cookies_from_auth_file(auth_path)
 
@@ -268,9 +308,18 @@ async def _drive_browser(
             # 只有未进入手动登录、且确实有外部种子时才注入；
             # 若 profile 内已有真实登录过的新凭据，优先保留 profile 里的新凭据（避免旧 auth.json 覆盖掉它）
             existing_jar = _extract_google_cookies(await context.cookies())
-            if seeded and not (wait_for_login and existing_jar.get("SID") and existing_jar.get("SAPISID")):
-                if not existing_jar.get("SID") or not existing_jar.get("SAPISID"):
-                    await context.add_cookies(_to_playwright_cookies(seeded))
+            if (
+                seeded
+                and not (
+                    wait_for_login
+                    and existing_jar.get("SID")
+                    and existing_jar.get("SAPISID")
+                )
+                and (not existing_jar.get("SID") or not existing_jar.get("SAPISID"))
+            ):
+                await context.add_cookies(
+                    cast("Sequence[Any]", _to_playwright_cookies(seeded))
+                )
             seed_psidts = seeded.get("__Secure-1PSIDTS", "")
             resp = await page.goto(
                 target_url, wait_until="domcontentloaded", timeout=60000
@@ -305,56 +354,7 @@ async def _drive_browser(
     )
     if needs_login:
         logged_in = False
-    if needs_login and wait_for_login:
-        # 人工登录也没成功时，尝试兜底借用本机其它浏览器登录态：
-        # 若目标账号已有登记邮箱，必须核对借用 Cookie 对应邮箱一致才允许写回，严禁串号！
-        external, prof = pick_profile_with_login()
-        if external:
-            expected_email = ""
-            acc_auth_user = "0"
-            try:
-                from aistudio_api.api.state import runtime_state
-
-                svc = runtime_state.account_service
-                meta = svc.get_account(account_id) if svc is not None else None
-                if meta is not None:
-                    expected_email = (meta.email or "").strip().lower()
-                    acc_auth_user = str(meta.auth_user or "0")
-            except Exception:
-                expected_email = ""
-            can_borrow = True
-            if expected_email:
-                can_borrow = False
-                try:
-                    from aistudio_api.infrastructure.account.cookie_parser import (
-                        probe_account_emails_map,
-                    )
-
-                    emails_map = await probe_account_emails_map(
-                        external, auth_user=acc_auth_user
-                    )
-                    probed_emails = {
-                        str(em).strip().lower()
-                        for em in (emails_map or {}).values()
-                        if em and "@" in str(em)
-                    }
-                    if expected_email in probed_emails:
-                        can_borrow = True
-                    else:
-                        logger.warning(
-                            "拒绝借用本机 %s 的登录态：目标账号邮箱与该浏览器登录账号不一致，避免串号",
-                            prof,
-                        )
-                except Exception as exc:
-                    logger.warning(
-                        "拒绝借用本机 %s 的登录态：无法核对邮箱一致性 (%s)",
-                        prof,
-                        exc,
-                    )
-            if can_borrow:
-                jar = external
-                needs_login = False
-                logger.info("登录窗口未完成，核对一致后改用本机 %s 的登录态", prof)
+    # 遵循 AGENT.md §4.7：绝不跨浏览器盲借其他 Profile 的登录态，登录未完成时直接返回 needs_login=True
     return {
         "ok": not needs_login,
         "needs_login": needs_login,
@@ -368,7 +368,9 @@ async def _drive_browser(
     }
 
 
-def _persist(account_id: str, cookies: dict[str, str], *, rotated_at: float | None = None) -> list[str]:
+def _persist(
+    account_id: str, cookies: dict[str, str], *, rotated_at: float | None = None
+) -> list[str]:
     """把浏览器里拿到的 Cookie 回写到账号（含同源 u/N 兄弟账号）。"""
     from aistudio_api.api.state import runtime_state
 
@@ -512,7 +514,9 @@ async def open_login_window(
                     st = runtime_state.rotator.get_account_stats(aid)
                     if st is not None and st.session_expired:
                         runtime_state.rotator.clear_cooldown(aid, preserve_drip=True)
-            logger.info("浏览器登录完成并回写: account=%s, 同步=%d", account_id, len(updated))
+            logger.info(
+                "浏览器登录完成并回写: account=%s, 同步=%d", account_id, len(updated)
+            )
         return result
 
 
@@ -530,7 +534,10 @@ def _current_cookies(account_id: str) -> dict[str, str]:
 
 
 def has_profile(account_id: str) -> bool:
-    path = _profiles_root() / account_id
+    try:
+        path = _resolve_safe_profile_path(account_id)
+    except ValueError:
+        return False
     return path.is_dir() and any(path.iterdir())
 
 

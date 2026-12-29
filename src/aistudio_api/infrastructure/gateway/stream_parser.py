@@ -6,6 +6,7 @@ import json
 import re
 from collections.abc import Generator
 
+from aistudio_api.domain.jspb_utils import normalize_sparse_jspb
 from aistudio_api.infrastructure.gateway.wire_parser import (
     WIRE_RESPONSE_ID_INDEX,
     parse_chunk_usage,
@@ -134,7 +135,7 @@ def _repair_truncated_json(fragment: str) -> object | None:
     if not isinstance(fragment, str) or not fragment.strip():
         return None
 
-    candidate = fragment
+    candidate = normalize_sparse_jspb(fragment)
     for _ in range(8):
         repaired = _close_json_fragment(candidate)
         if repaired is not None:
@@ -158,84 +159,99 @@ class IncrementalJSONStreamParser:
     """
 
     def __init__(self) -> None:
-        self.buffer: str = ""
+        self._preamble_parts: list[str] = []
+        self._chunk_parts: list[str] = []
         self.depth: int = 0
         self.in_string: bool = False
         self.escape: bool = False
         self.chunk_start: int | None = None
         self.preamble_skipped: bool = False
-        self._pos: int = 0
+
+    @property
+    def buffer(self) -> str:
+        """返回当前尚未闭合的缓冲内容（仅按需合并，避免热路径 O(N^2) 拼接）。"""
+        if not self.preamble_skipped:
+            return "".join(self._preamble_parts)
+        return "".join(self._chunk_parts)
 
     @staticmethod
     def _parse_chunk(chunk_str: str) -> object | None:
         try:
             return json.loads(chunk_str)
         except (TypeError, ValueError):
-            return _repair_truncated_json(chunk_str)
+            normalized = normalize_sparse_jspb(chunk_str)
+            try:
+                return json.loads(normalized)
+            except (TypeError, ValueError):
+                return _repair_truncated_json(normalized)
 
     def feed(self, data: str) -> Generator[list[object], None, None]:
-        self.buffer += data
+        if not data:
+            return
 
-        while True:
-            if not self.preamble_skipped:
-                if self.buffer.startswith(XSSI_PREFIX):
-                    self.buffer = self.buffer[len(XSSI_PREFIX) :].lstrip()
-                elif XSSI_PREFIX.startswith(self.buffer):
-                    break
+        scan_text = data
+        if not self.preamble_skipped:
+            self._preamble_parts.append(data)
+            combined = "".join(self._preamble_parts)
+            if combined.startswith(XSSI_PREFIX):
+                scan_text = combined[len(XSSI_PREFIX) :].lstrip()
+                self._preamble_parts.clear()
+                self.preamble_skipped = True
+            elif XSSI_PREFIX.startswith(combined):
+                return
+            else:
+                scan_text = combined
+                self._preamble_parts.clear()
                 self.preamble_skipped = True
 
-            made_progress = False
-            while self._pos < len(self.buffer):
-                ch = self.buffer[self._pos]
+        if not scan_text:
+            return
 
-                if self.escape:
-                    self.escape = False
-                    self._pos += 1
-                    continue
+        # 若上一个 feed 结束时正处于 chunk 收集态（depth >= 3），本片段从索引 0 开始均属于当前 chunk
+        seg_start: int | None = 0 if self.chunk_start is not None else None
 
-                if ch == "\\" and self.in_string:
-                    self.escape = True
-                    self._pos += 1
-                    continue
+        for idx, ch in enumerate(scan_text):
+            if self.escape:
+                self.escape = False
+                continue
 
-                if ch == '"' and not self.escape:
-                    self.in_string = not self.in_string
-                    self._pos += 1
-                    continue
+            if ch == "\\" and self.in_string:
+                self.escape = True
+                continue
 
-                if self.in_string:
-                    self._pos += 1
-                    continue
+            if ch == '"':
+                self.in_string = not self.in_string
+                continue
 
-                if ch == "[":
-                    self.depth += 1
-                    if self.depth == 3 and self.chunk_start is None:
-                        self.chunk_start = self._pos
-                elif ch == "]":
-                    self.depth -= 1
-                    if self.depth == 2 and self.chunk_start is not None:
-                        chunk_str = self.buffer[self.chunk_start : self._pos + 1]
-                        parsed = self._parse_chunk(chunk_str)
-                        self.buffer = self.buffer[self._pos + 1 :]
-                        self._pos = 0
-                        self.chunk_start = None
-                        made_progress = True
-                        if isinstance(parsed, list):
-                            yield parsed
-                        continue
+            if self.in_string:
+                continue
 
-                self._pos += 1
+            if ch == "[":
+                self.depth += 1
+                if self.depth == 3 and self.chunk_start is None:
+                    self.chunk_start = 0
+                    seg_start = idx
+            elif ch == "]":
+                self.depth = max(0, self.depth - 1)
+                if self.depth == 2 and self.chunk_start is not None:
+                    if seg_start is not None:
+                        self._chunk_parts.append(scan_text[seg_start : idx + 1])
+                    chunk_str = "".join(self._chunk_parts)
+                    self._chunk_parts.clear()
+                    self.chunk_start = None
+                    seg_start = None
+                    parsed = self._parse_chunk(chunk_str)
+                    if isinstance(parsed, list):
+                        yield parsed
 
-            if not made_progress:
-                break
+        if self.chunk_start is not None and seg_start is not None:
+            self._chunk_parts.append(scan_text[seg_start:])
 
     def finish(self) -> Generator[list[object], None, None]:
         """流结束：把缓冲区里最后一个不完整的分块修复后交出去，防止丢字/丢finish/丢usage。"""
-        fragment = ""
-        if self.chunk_start is not None:
-            fragment = self.buffer[self.chunk_start :]
-        self.buffer = ""
-        self._pos = 0
+        fragment = "".join(self._chunk_parts) if self.chunk_start is not None else ""
+        self._preamble_parts.clear()
+        self._chunk_parts.clear()
         self.chunk_start = None
         self.depth = 0
         self.in_string = False

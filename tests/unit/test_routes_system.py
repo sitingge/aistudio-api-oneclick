@@ -102,8 +102,8 @@ async def test_rotation_status_and_clear_cooldown():
         )
         assert resp_clear.status_code == 200
         mock_rotator.clear_cooldown.assert_called_once_with(
-        "acc_1", model=None, reset_network=True
-    )
+            "acc_1", model=None, reset_network=True
+        )
 
 
 @pytest.mark.asyncio
@@ -211,11 +211,13 @@ tier_quotas:
 
 @pytest.mark.asyncio
 async def test_network_info_and_api_cors():
+    from aistudio_api.config import _default_listen_host
+
     async with _client() as client:
         resp = await client.get("/pool/network-info")
         assert resp.status_code == 200
         info = resp.json()
-        assert info["listen_host"] == "0.0.0.0"
+        assert info["listen_host"] == _default_listen_host()
         assert isinstance(info["port"], int)
         assert isinstance(info["lan_ips"], list)
         assert "firewall_cmd_ps" in info
@@ -228,12 +230,18 @@ async def test_network_info_and_api_cors():
         assert preflight.status_code == 204
         assert preflight.headers.get("access-control-allow-origin") == "*"
 
-        # 管理端点不对普通网页放开 CORS，只放行浏览器扩展
+        # 管理端点不对普通网页或扩展放开 CORS（严格收窄至 5 个同步路径）
         pool_preflight = await client.options(
             "/pool/overview",
             headers={"Origin": "https://evil.example.com"},
         )
         assert pool_preflight.headers.get("access-control-allow-origin") is None
+
+        chrome_pool_preflight = await client.options(
+            "/pool/overview",
+            headers={"Origin": "chrome-extension://pofkahaefknkpngnlamncaghpekkdola"},
+        )
+        assert chrome_pool_preflight.headers.get("access-control-allow-origin") is None
 
         ext_preflight = await client.options(
             "/pool/extension/sync",
@@ -243,6 +251,9 @@ async def test_network_info_and_api_cors():
         assert (
             ext_preflight.headers.get("access-control-allow-origin")
             == "chrome-extension://pofkahaefknkpngnlamncaghpekkdola"
+        )
+        assert "Authorization" in (
+            ext_preflight.headers.get("access-control-allow-headers") or ""
         )
 
 
@@ -345,8 +356,19 @@ async def test_system_update_check_and_apply_endpoints(
             "app_version": "0.1.0",
             "repo": "sitingge/aistudio-api-oneclick",
             "branch": "save",
-            "local": {"commit_sha": "1111111", "short_sha": "1111111", "updated_at": "", "source": "update_state"},
-            "remote": {"commit_sha": "2222222", "short_sha": "2222222", "date_iso": "", "date_local": "", "message": "feat: test"},
+            "local": {
+                "commit_sha": "1111111",
+                "short_sha": "1111111",
+                "updated_at": "",
+                "source": "update_state",
+            },
+            "remote": {
+                "commit_sha": "2222222",
+                "short_sha": "2222222",
+                "date_iso": "",
+                "date_local": "",
+                "message": "feat: test",
+            },
             "commits": [{"sha": "2222222", "date": "", "message": "feat: test"}],
             "changed_files": [{"status": "modified", "filename": "scripts/updater.py"}],
         }
@@ -385,8 +407,12 @@ async def test_system_update_check_and_apply_endpoints(
 
         restart_calls: list[dict[str, object]] = []
 
-        def _fake_schedule_restart(project_root, *, port: int, delay_seconds: float = 0.8) -> bool:
-            restart_calls.append({"root": project_root, "port": port, "delay": delay_seconds})
+        def _fake_schedule_restart(
+            project_root, *, port: int, delay_seconds: float = 0.8
+        ) -> bool:
+            restart_calls.append(
+                {"root": project_root, "port": port, "delay": delay_seconds}
+            )
             return True
 
         monkeypatch.setattr(
@@ -400,7 +426,9 @@ async def test_system_update_check_and_apply_endpoints(
         assert r_apply.json()["restarting"] is True
         assert len(restart_calls) == 1
 
-        r_apply_no_restart = await client.post("/system/update/apply?auto_restart=false")
+        r_apply_no_restart = await client.post(
+            "/system/update/apply?auto_restart=false"
+        )
         assert r_apply_no_restart.status_code == 200
         assert r_apply_no_restart.json()["restarting"] is False
         assert len(restart_calls) == 1
@@ -450,7 +478,3 @@ async def test_pool_network_access_autosave_roundtrip(
             "public_host": "123.45.67.89:18080",
             "custom_domain": "api.my-domain.com",
         }
-
-
-
-

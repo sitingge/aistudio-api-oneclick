@@ -22,6 +22,9 @@ export default defineConfig({
       '/config': 'http://localhost:8080',
       '/api-keys': 'http://localhost:8080',
       '/health': 'http://localhost:8080',
+      '/pool': 'http://localhost:8080',
+      '/admin': 'http://localhost:8080',
+      '/system': 'http://localhost:8080',
     },
   },
   build: {

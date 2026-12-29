@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import socket
 import sys
 import tempfile
@@ -82,6 +81,8 @@ def resolve_config_file(config_path: str | os.PathLike[str] | None = None) -> Pa
         target = Path(override) if override else _DEFAULT_CONFIG_PATH
 
     if not target.exists():
+        from aistudio_api.infrastructure.utils.common import atomic_write_text
+
         for template in _TEMPLATE_CONFIG_PATHS:
             if template.is_file():
                 try:
@@ -91,7 +92,11 @@ def resolve_config_file(config_path: str | os.PathLike[str] | None = None) -> Pa
                     pass
                 try:
                     target.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(template, target)
+                    atomic_write_text(
+                        target,
+                        template.read_text(encoding="utf-8"),
+                        mode=0o600,
+                    )
                     break
                 except OSError:
                     pass
@@ -284,26 +289,56 @@ def _is_local_proxy_reachable(proxy_url: str | None, *, timeout: float = 0.08) -
 
 
 def _extract_proxy_from_pac(pac_url: str) -> str | None:
-    """兼容 PAC / AutoConfigURL 模式：快速解析本地 PAC 脚本中的代理端口。"""
+    """兼容 PAC / AutoConfigURL 模式：仅允许 http/https 本机回环 PAC 并禁止外部重定向。"""
     url = (pac_url or "").strip()
     if not url:
         return None
     try:
         parsed = urlparse(url)
+        scheme = (parsed.scheme or "").strip().lower()
         host = (parsed.hostname or "").strip().lower()
-        if host in ("127.0.0.1", "localhost", "::1"):
-            import urllib.request
+        if scheme not in ("http", "https") or host not in (
+            "127.0.0.1",
+            "localhost",
+            "::1",
+        ):
+            return None
 
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            with opener.open(url, timeout=0.6) as resp:
-                body = resp.read(65536).decode("utf-8", errors="ignore")
-            for match in _PAC_PROXY_RE.finditer(body):
-                kind = match.group(1).upper()
-                addr = match.group(2).strip()
-                scheme = "socks5" if kind.startswith("SOCKS") else "http"
-                cand = _normalize_proxy_url(addr, default_scheme=scheme)
-                if cand and _is_local_proxy_reachable(cand):
-                    return cand
+        import urllib.error
+        import urllib.request
+
+        class _NoExternalRedirectHandler(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                redir = urlparse(newurl)
+                r_scheme = (redir.scheme or "").strip().lower()
+                r_host = (redir.hostname or "").strip().lower()
+                if r_scheme not in ("http", "https") or r_host not in (
+                    "127.0.0.1",
+                    "localhost",
+                    "::1",
+                ):
+                    raise urllib.error.HTTPError(
+                        newurl,
+                        code,
+                        "Blocked non-loopback or non-HTTP(S) PAC redirect",
+                        headers,
+                        fp,
+                    )
+                return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _NoExternalRedirectHandler(),
+        )
+        with opener.open(url, timeout=0.6) as resp:
+            body = resp.read(65536).decode("utf-8", errors="ignore")
+        for match in _PAC_PROXY_RE.finditer(body):
+            kind = match.group(1).upper()
+            addr = match.group(2).strip()
+            proxy_scheme = "socks5" if kind.startswith("SOCKS") else "http"
+            cand = _normalize_proxy_url(addr, default_scheme=proxy_scheme)
+            if cand and _is_local_proxy_reachable(cand):
+                return cand
     except Exception:
         pass
     return None
@@ -730,10 +765,14 @@ def start_windows_proxy_watcher() -> bool:
                         prev_proxy = _PROXY_STATE_VALUE
                         new_proxy = get_current_proxy_url(force_refresh=True)
                         if new_proxy != prev_proxy:
+                            from aistudio_api.infrastructure.utils.common import (
+                                redact_proxy_url,
+                            )
+
                             log.info(
                                 "监听到 Windows 系统代理切换，已自动检测端口: %s -> %s",
-                                prev_proxy or "直连/TUN",
-                                new_proxy or "直连/TUN",
+                                redact_proxy_url(prev_proxy) or "直连/TUN",
+                                redact_proxy_url(new_proxy) or "直连/TUN",
                             )
             except Exception as exc:
                 log.debug("Windows 系统代理监听结束: %s", exc)
@@ -806,6 +845,20 @@ def _read_server_config_from_yaml() -> dict[str, object]:
     return {}
 
 
+def _is_docker_runtime() -> bool:
+    """检测当前是否运行于 Docker/容器环境中。"""
+    return (
+        Path("/.dockerenv").exists()
+        or Path("/run/.containerenv").exists()
+        or os.getenv("AISTUDIO_DOCKER_SUPERVISED") == "1"
+    )
+
+
+def _default_listen_host() -> str:
+    """默认监听 0.0.0.0（保持开箱即用的本机/局域网访问体验，可按需通过 AISTUDIO_HOST 或 config.yaml 收紧为 127.0.0.1）。"""
+    return "0.0.0.0"
+
+
 def normalize_listen_host(raw: object, *, strict: bool = False) -> str:
     """校验并规范化服务监听地址（支持 0.0.0.0 / 127.0.0.1 / :: / ::1 / 合法 IP / localhost）。"""
     import ipaddress
@@ -814,7 +867,7 @@ def normalize_listen_host(raw: object, *, strict: bool = False) -> str:
     if not text:
         if strict:
             raise ValueError("监听地址不能为空")
-        return "0.0.0.0"
+        return _default_listen_host()
     if text.lower() == "localhost":
         return "127.0.0.1"
     try:
@@ -825,7 +878,7 @@ def normalize_listen_host(raw: object, *, strict: bool = False) -> str:
             raise ValueError(
                 f"无效的监听地址: {text}（请填写 0.0.0.0、127.0.0.1 或合法本机 IP）"
             ) from exc
-        return "0.0.0.0"
+        return _default_listen_host()
 
 
 def normalize_listen_port(raw: object, *, strict: bool = False) -> int:
@@ -859,14 +912,14 @@ def resolve_server_port() -> int:
 
 
 def resolve_server_host() -> str:
-    """解析默认监听地址：优先 AISTUDIO_HOST 环境变量，其次 config.yaml 的 server.host，默认 0.0.0.0。"""
-    env_val = _load_env("AISTUDIO_HOST")
+    """解析默认监听地址：优先 AISTUDIO_HOST / AISTUDIO_BIND_IP 环境变量，其次 config.yaml 的 server.host，非容器默认 127.0.0.1。"""
+    env_val = _load_env("AISTUDIO_HOST", "AISTUDIO_BIND_IP")
     if env_val is not None:
         return normalize_listen_host(env_val, strict=False)
     server_cfg = _read_server_config_from_yaml()
     if "host" in server_cfg and server_cfg["host"] is not None:
         return normalize_listen_host(server_cfg["host"], strict=False)
-    return "0.0.0.0"
+    return _default_listen_host()
 
 
 @dataclass(slots=True)
@@ -962,8 +1015,11 @@ def _classify_proxy_source(effective_url: str | None) -> tuple[str, str]:
 
 
 def get_proxy_status() -> dict[str, object]:
-    """返回当前生效代理、来源与运行时强直连状态，供 /config 和诊断 UI 展示。"""
+    """返回当前生效代理（已脱敏账密）、来源与运行时强直连状态，供 /config 和诊断 UI 展示。"""
+    from aistudio_api.infrastructure.utils.common import redact_proxy_url
+
     effective_url = settings.proxy_url
+    safe_url = redact_proxy_url(effective_url)
     source, source_label = _classify_proxy_source(effective_url)
     env_kind, env_raw = _read_env_proxy_signature()
     runtime_direct = (
@@ -973,7 +1029,7 @@ def get_proxy_status() -> dict[str, object]:
     env_direct = env_kind == "explicit" and _normalize_proxy_url(env_raw) is None
     win_sig = _read_windows_system_proxy_signature()
     return {
-        "url": effective_url,
+        "url": safe_url,
         "configured": bool(effective_url),
         "source": source,
         "source_label": source_label,

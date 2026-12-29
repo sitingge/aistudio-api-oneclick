@@ -60,15 +60,20 @@ const ADMIN_BLOCKED_CODES = new Set([
   'admin_config_corrupted',
 ])
 
-export async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
-  const headers = new Headers(options.headers || {})
+export interface RequestOptions extends RequestInit {
+  skipAuthRedirect?: boolean
+}
+
+export async function request<T>(url: string, options: RequestOptions = {}): Promise<T> {
+  const { skipAuthRedirect = false, ...fetchOptions } = options
+  const headers = new Headers(fetchOptions.headers || {})
   const token = getToken()
 
   if (token && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${encodeHeaderToken(token)}`)
   }
 
-  if (!headers.has('Content-Type') && !(options.body instanceof FormData)) {
+  if (!headers.has('Content-Type') && !(fetchOptions.body instanceof FormData)) {
     headers.set('Content-Type', 'application/json')
   }
 
@@ -79,7 +84,7 @@ export async function request<T>(url: string, options: RequestInit = {}): Promis
   const sentAuthorization = headers.get('Authorization') || ''
 
   const response = await fetch(url, {
-    ...options,
+    ...fetchOptions,
     headers,
   })
 
@@ -113,7 +118,7 @@ export async function request<T>(url: string, options: RequestInit = {}): Promis
     const tokenReplaced =
       savedToken !== '' && sentAuthorization !== `Bearer ${encodeHeaderToken(savedToken)}`
 
-    if (response.status === 401 && !tokenReplaced) {
+    if (!skipAuthRedirect && response.status === 401 && !tokenReplaced) {
       clearToken()
       if (onUnauthorizedHandler) {
         onUnauthorizedHandler()
@@ -122,10 +127,13 @@ export async function request<T>(url: string, options: RequestInit = {}): Promis
         window.location.href = `/login?redirect=${redirect}`
       }
     } else if (
+      !skipAuthRedirect &&
       (response.status === 403 || response.status === 503) &&
       ADMIN_BLOCKED_CODES.has(errorCode)
     ) {
-      if (typeof window !== 'undefined' && !window.location.pathname.startsWith('/login')) {
+      if (onUnauthorizedHandler) {
+        onUnauthorizedHandler()
+      } else if (typeof window !== 'undefined' && !window.location.pathname.startsWith('/login')) {
         const redirect = encodeURIComponent(window.location.pathname + window.location.search)
         window.location.href = `/login?redirect=${redirect}`
       }

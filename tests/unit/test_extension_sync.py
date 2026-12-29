@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
+from typing import Any
 
+import pytest
+from starlette.requests import Request
+
+from aistudio_api.api.state import RuntimeState
 from aistudio_api.application.account_rotator import AccountRotator
 from aistudio_api.application.account_service import AccountService
 from aistudio_api.infrastructure.account.account_store import AccountStore
@@ -13,6 +18,47 @@ from aistudio_api.infrastructure.account.cookie_parser import (
     load_cookies_from_auth_file,
 )
 from aistudio_api.infrastructure.browser import extension_bridge
+
+
+@pytest.fixture(autouse=True)
+def _isolate_extension_bridge_globals():
+    """隔离并还原 extension_bridge 模块级全局状态，防止污染同进程后续测试。"""
+    orig_state = dict(extension_bridge._state)
+    orig_instances = dict(extension_bridge._instances)
+    orig_futures = dict(extension_bridge._pending_futures)
+    orig_reloaded = set(extension_bridge._auto_reload_dispatched)
+    orig_consent = {
+        **extension_bridge._consent_cache,
+        "declined_instances": set(
+            extension_bridge._consent_cache.get("declined_instances") or ()
+        ),
+    }
+    extension_bridge._state.update(
+        {
+            "last_seen_at": None,
+            "extension_version": None,
+            "browser_hint": None,
+            "last_sync_at": None,
+            "last_sync_result": None,
+        }
+    )
+    extension_bridge._instances.clear()
+    extension_bridge._pending_futures.clear()
+    extension_bridge._auto_reload_dispatched.clear()
+    extension_bridge._consent_cache["mtime"] = -1.0
+    try:
+        yield
+    finally:
+        extension_bridge._state.clear()
+        extension_bridge._state.update(orig_state)
+        extension_bridge._instances.clear()
+        extension_bridge._instances.update(orig_instances)
+        extension_bridge._pending_futures.clear()
+        extension_bridge._pending_futures.update(orig_futures)
+        extension_bridge._auto_reload_dispatched.clear()
+        extension_bridge._auto_reload_dispatched.update(orig_reloaded)
+        extension_bridge._consent_cache.clear()
+        extension_bridge._consent_cache.update(orig_consent)
 
 
 def _make_runtime(tmp_path, monkeypatch):
@@ -26,7 +72,10 @@ def _make_runtime(tmp_path, monkeypatch):
     store = AccountStore(accounts_dir=accounts_dir)
     service = AccountService(store)
     rotator = AccountRotator(store)
-    rt = SimpleNamespace(account_service=service, rotator=rotator, client=None)
+    rt = RuntimeState()
+    rt.account_service = service
+    rt.rotator = rotator
+    rt.client = None
     return store, service, rotator, rt
 
 
@@ -70,7 +119,9 @@ def test_extension_sync_updates_only_existing_pool_accounts_by_anchor(
     assert res["updated_count"] == 1
     assert res["skipped_unmatched"] is False
     assert len(service.list_accounts()) == 1
-    assert rotator.get_account_stats(acc.id).session_expired is False
+    stats = rotator.get_account_stats(acc.id)
+    assert stats is not None
+    assert stats.session_expired is False
 
     stored = load_cookies_from_auth_file(service.get_account_auth_path(acc.id))
     assert stored["__Secure-1PSIDTS"] == "psidts-new"
@@ -406,7 +457,9 @@ def test_open_account_in_bound_browser_rejects_missing_binding(tmp_path, monkeyp
 
 def test_open_pg_does_not_fallback_when_bound_browser_executable_missing(monkeypatch):
     monkeypatch.setattr(
-        extension_bridge, "find_real_browser_executable", lambda _name: None
+        extension_bridge,
+        "find_real_browser_executable",
+        lambda _name=None, **_kw: (None, None),
     )
     res = extension_bridge.open_pg_in_real_browser(
         "https://aistudio.google.com/u/2/prompts/new_chat",
@@ -443,8 +496,16 @@ def test_open_account_browser_route_returns_bound_browser_metadata(
         }
 
     monkeypatch.setattr(extension_bridge, "open_account_in_bound_browser", _fake_open)
+    local_req = Request(
+        {
+            "type": "http",
+            "client": ("127.0.0.1", 12345),
+            "headers": [(b"host", b"127.0.0.1:8080")],
+        }
+    )
     res = asyncio.run(
         routes_accounts.open_account_browser(
+            local_req,
             account.id,
             account_service=service,
             runtime_state=rt,
@@ -473,8 +534,8 @@ def test_pool_logs_and_model_quotas_endpoints(tmp_path, monkeypatch):
     store, _service, _rotator, rt = _make_runtime(tmp_path, monkeypatch)
     setup_logging("INFO")
     get_logger("test.diag").info("diag-log-line-check")
-    logs_res = asyncio.run(pool_logs(limit=50, level="INFO"))
-    assert logs_res["count"] >= 1
+    logs_res: dict[str, Any] = asyncio.run(pool_logs(limit=50, level="INFO"))
+    assert int(logs_res["count"]) >= 1
     assert any("diag-log-line-check" in str(x["message"]) for x in logs_res["items"])
 
     store.save_account(
@@ -492,7 +553,9 @@ def test_pool_logs_and_model_quotas_endpoints(tmp_path, monkeypatch):
         ]
 
     monkeypatch.setattr(model_discovery, "get_models", _fake_get_models)
-    quotas_res = asyncio.run(pool_model_quotas(runtime_state=rt, chat_only=True))
+    quotas_res: dict[str, Any] = asyncio.run(
+        pool_model_quotas(runtime_state=rt, chat_only=True)
+    )
     assert quotas_res["ok"] is True
     by_id = {m["id"]: m for m in quotas_res["models"]}
     from aistudio_api.infrastructure.gateway.model_defaults import (
@@ -725,35 +788,64 @@ def test_same_browser_two_profiles_match_exact_instance_ids(tmp_path, monkeypatc
 
 def test_uninstalled_extension_storage_remnants_are_ignored(tmp_path, monkeypatch):
     import json
+
     from aistudio_api.infrastructure.browser import extension_bridge
 
     # 1. Edge: Profile 1 卸载了扩展，但残留 Local Extension Settings/<ID>；Profile 2 仍装有扩展但禁用(state=0)；Profile 3 正常启用
     edge_root = tmp_path / "EdgeUserData"
     p1 = edge_root / "Profile 1"
-    (p1 / "Local Extension Settings" / extension_bridge.EXTENSION_ID).mkdir(parents=True)
-    (p1 / "Secure Preferences").write_text('{"extensions":{"settings":{}}}', encoding="utf-8")
+    (p1 / "Local Extension Settings" / extension_bridge.EXTENSION_ID).mkdir(
+        parents=True
+    )
+    (p1 / "Secure Preferences").write_text(
+        '{"extensions":{"settings":{}}}', encoding="utf-8"
+    )
 
     p2 = edge_root / "Profile 2"
     p2.mkdir(parents=True)
     (p2 / "Secure Preferences").write_text(
-        json.dumps({"extensions": {"settings": {extension_bridge.EXTENSION_ID: {"location": 4, "state": 0}}}}),
+        json.dumps(
+            {
+                "extensions": {
+                    "settings": {
+                        extension_bridge.EXTENSION_ID: {"location": 4, "state": 0}
+                    }
+                }
+            }
+        ),
         encoding="utf-8",
     )
 
     p3 = edge_root / "Profile 3"
     p3.mkdir(parents=True)
     (p3 / "Secure Preferences").write_text(
-        json.dumps({"extensions": {"settings": {extension_bridge.EXTENSION_ID: {"location": 4}}}}),
+        json.dumps(
+            {
+                "extensions": {
+                    "settings": {extension_bridge.EXTENSION_ID: {"location": 4}}
+                }
+            }
+        ),
         encoding="utf-8",
     )
 
     # 2. Firefox: 卸载扩展后仅残留 browser-extension-data/<FF_ID>
     ff_prof = tmp_path / "FirefoxProfiles" / "abc.default-release"
-    (ff_prof / "browser-extension-data" / extension_bridge.FIREFOX_EXTENSION_ID).mkdir(parents=True)
+    (ff_prof / "browser-extension-data" / extension_bridge.FIREFOX_EXTENSION_ID).mkdir(
+        parents=True
+    )
     (ff_prof / "extensions.json").write_text('{"addons":[]}', encoding="utf-8")
 
-    monkeypatch.setattr(extension_bridge, "_browser_roots", lambda: [("edge", "Microsoft Edge", edge_root)])
-    monkeypatch.setattr(extension_bridge, "_iter_firefox_profiles", lambda: [("default-release", ff_prof)])
+    monkeypatch.setattr(
+        extension_bridge,
+        "_browser_roots",
+        lambda: [("edge", "Microsoft Edge", edge_root)],
+    )
+    monkeypatch.setattr(
+        extension_bridge,
+        "_iter_firefox_profiles",
+        lambda: [("default-release", ff_prof)],
+    )
     monkeypatch.setattr(extension_bridge, "load_launcher_prefs", dict)
 
     profiles = extension_bridge.discover_extension_profiles()
@@ -766,8 +858,230 @@ def test_uninstalled_extension_storage_remnants_are_ignored(tmp_path, monkeypatc
     monkeypatch.setattr(
         extension_bridge,
         "open_pg_in_real_browser",
-        lambda url, *, preferred_browser=None, profile_dir=None: launched.append(f"{preferred_browser}:{profile_dir}") or {"ok": True},
+        lambda url, *, preferred_browser=None, profile_dir=None: (
+            launched.append(f"{preferred_browser}:{profile_dir}") or {"ok": True}
+        ),
     )
     res = extension_bridge.launch_enabled_extension_browsers()
     assert launched == ["edge:Profile 3"]
     assert "edge:Profile 2" in res["skipped"]
+
+
+def test_parse_emails_from_ogs_html_extra_attrs_and_no_primary_overwrite():
+    from aistudio_api.infrastructure.account.cookie_parser import (
+        parse_emails_from_ogs_html,
+    )
+
+    html = (
+        '"oPEP7c":"fallback@gmail.com" '
+        '<a href="/?authuser=0" data-au="0" class="item" data-email="alpha@gmail.com">A</a>'
+        "<a data-email='beta&#64;gmail.com' tabindex='0' data-au='1'>B</a>"
+    )
+    assert parse_emails_from_ogs_html(html, "0") == {
+        "0": "alpha@gmail.com",
+        "1": "beta@gmail.com",
+    }
+
+
+def test_extension_sync_repairs_duplicate_u0_slots_on_anchor_match(
+    tmp_path, monkeypatch
+):
+    store, service, _, rt = _make_runtime(tmp_path, monkeypatch)
+    storage = {
+        "cookies": [
+            {"name": "SAPISID", "value": "same-anchor"},
+            {"name": "SID", "value": "same-sid"},
+            {"name": "HSID", "value": "same-hsid"},
+            {"name": "__Secure-1PSIDTS", "value": "ts-old"},
+        ]
+    }
+    acc_a = store.save_account(
+        name="Acc A",
+        email="a@gmail.com",
+        storage_state=storage,
+        auth_user="0",
+        cookie_id="cid_shared",
+    )
+    acc_b = store.save_account(
+        name="Acc B",
+        email="b@gmail.com",
+        storage_state=storage,
+        auth_user="0",  # 模拟两个号都被误写成 u/0
+        cookie_id="cid_shared",
+    )
+
+    refreshed_paths: list[tuple[str, bool]] = []
+
+    class _FakeSession:
+        def __init__(self, path):
+            self.active_context = SimpleNamespace(auth_file=str(path))
+
+        async def transition_to_account(self, auth_file, force_refresh=False):
+            refreshed_paths.append((str(auth_file), bool(force_refresh)))
+
+    rt.client = SimpleNamespace(
+        session=_FakeSession(service.get_account_auth_path(acc_b.id))
+    )
+
+    payload = [
+        {"name": "SAPISID", "value": "same-anchor", "domain": ".google.com"},
+        {"name": "SID", "value": "same-sid", "domain": ".google.com"},
+        {"name": "HSID", "value": "same-hsid", "domain": ".google.com"},
+        {"name": "__Secure-1PSIDTS", "value": "ts-new", "domain": ".google.com"},
+    ]
+    res = asyncio.run(
+        extension_bridge.sync_pool_cookies_only(
+            payload,
+            runtime_state=rt,
+            reason="popup-manual",
+            emails_map={"0": "a@gmail.com", "1": "b@gmail.com"},
+        )
+    )
+    assert res["ok"] is True
+    assert store.get_account(acc_a.id).auth_user == "0"
+    assert store.get_account(acc_b.id).auth_user == "1"
+    assert refreshed_paths and refreshed_paths[0][1] is True
+
+
+def test_extension_sync_manual_probes_when_duplicate_u0_and_no_emails_map(
+    tmp_path, monkeypatch
+):
+    store, _, _, rt = _make_runtime(tmp_path, monkeypatch)
+    storage = {
+        "cookies": [
+            {"name": "SAPISID", "value": "same-anchor-2"},
+            {"name": "SID", "value": "same-sid-2"},
+            {"name": "HSID", "value": "same-hsid-2"},
+            {"name": "__Secure-1PSIDTS", "value": "ts-1"},
+        ]
+    }
+    acc_a = store.save_account(
+        name="Acc A",
+        email="a@gmail.com",
+        storage_state=storage,
+        auth_user="0",
+        cookie_id="cid_dup",
+    )
+    acc_b = store.save_account(
+        name="Acc B",
+        email="b@gmail.com",
+        storage_state=storage,
+        auth_user="0",
+        cookie_id="cid_dup",
+    )
+
+    async def _fake_probe(*args, **kwargs):
+        return {"0": "a@gmail.com", "1": "b@gmail.com"}
+
+    monkeypatch.setattr(
+        "aistudio_api.infrastructure.account.cookie_parser.probe_account_emails_map",
+        _fake_probe,
+    )
+    payload = [
+        {"name": "SAPISID", "value": "same-anchor-2", "domain": ".google.com"},
+        {"name": "SID", "value": "same-sid-2", "domain": ".google.com"},
+        {"name": "HSID", "value": "same-hsid-2", "domain": ".google.com"},
+        {"name": "__Secure-1PSIDTS", "value": "ts-2", "domain": ".google.com"},
+    ]
+    res = asyncio.run(
+        extension_bridge.sync_pool_cookies_only(
+            payload, runtime_state=rt, reason="popup-manual"
+        )
+    )
+    assert res["ok"] is True
+    assert store.get_account(acc_a.id).auth_user == "0"
+    assert store.get_account(acc_b.id).auth_user == "1"
+
+
+def test_extension_sync_blocks_partial_emails_map_from_creating_duplicate_u0(
+    tmp_path, monkeypatch
+):
+    store, _, _, rt = _make_runtime(tmp_path, monkeypatch)
+    storage = {
+        "cookies": [
+            {"name": "SAPISID", "value": "same-anchor-3"},
+            {"name": "SID", "value": "same-sid-3"},
+            {"name": "HSID", "value": "same-hsid-3"},
+            {"name": "__Secure-1PSIDTS", "value": "ts-1"},
+        ]
+    }
+    acc_a = store.save_account(
+        name="Acc A",
+        email="a@gmail.com",
+        storage_state=storage,
+        auth_user="0",
+        cookie_id="cid_safe",
+    )
+    acc_b = store.save_account(
+        name="Acc B",
+        email="b@gmail.com",
+        storage_state=storage,
+        auth_user="1",
+        cookie_id="cid_safe",
+    )
+
+    payload = [
+        {"name": "SAPISID", "value": "same-anchor-3", "domain": ".google.com"},
+        {"name": "SID", "value": "same-sid-3", "domain": ".google.com"},
+        {"name": "HSID", "value": "same-hsid-3", "domain": ".google.com"},
+        {"name": "__Secure-1PSIDTS", "value": "ts-2", "domain": ".google.com"},
+    ]
+    # 模拟异常/不完整的 emails_map 仅上报 B -> 0（缺失 A），绝不能把 B 也写成 u/0 与 A 撞槽！
+    res = asyncio.run(
+        extension_bridge.sync_pool_cookies_only(
+            payload,
+            runtime_state=rt,
+            reason="popup-manual",
+            emails_map={"0": "b@gmail.com"},
+        )
+    )
+    assert res["ok"] is True
+    assert store.get_account(acc_a.id).auth_user == "0"
+    assert store.get_account(acc_b.id).auth_user == "1"
+
+
+def test_extension_import_all_uses_browser_fallback_emails_map_and_distinct_slots(
+    tmp_path, monkeypatch
+):
+    store, _, _, rt = _make_runtime(tmp_path, monkeypatch)
+    seen_fb: list[Any] = []
+
+    async def _fake_probe_infinite(cookie_dict, *, fallback_emails_map=None, **kwargs):
+        seen_fb.append(fallback_emails_map)
+        fb = fallback_emails_map or {}
+        return [
+            {
+                "auth_user": "0",
+                "email": fb.get("0"),
+                "tier": "Pro",
+            },
+            {
+                "auth_user": "1",
+                "email": fb.get("1"),
+                "tier": "Free",
+            },
+        ]
+
+    monkeypatch.setattr(
+        "aistudio_api.infrastructure.account.cookie_parser.probe_google_accounts_infinite",
+        _fake_probe_infinite,
+    )
+    stores = [
+        [
+            {"name": "SAPISID", "value": "imp-anchor", "domain": ".google.com"},
+            {"name": "SID", "value": "imp-sid", "domain": ".google.com"},
+            {"name": "HSID", "value": "imp-hsid", "domain": ".google.com"},
+        ]
+    ]
+    res = asyncio.run(
+        extension_bridge.import_all_from_extension(
+            stores,
+            runtime_state=rt,
+            emails_map={"0": "a@gmail.com", "1": "b@gmail.com"},
+            emails_map_store_index=0,
+        )
+    )
+    assert res["ok"] is True
+    assert seen_fb == [{"0": "a@gmail.com", "1": "b@gmail.com"}]
+    by_email = {a.email: a.auth_user for a in store.list_accounts()}
+    assert by_email == {"a@gmail.com": "0", "b@gmail.com": "1"}

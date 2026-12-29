@@ -8,7 +8,6 @@ from collections.abc import AsyncGenerator
 from contextlib import aclosing
 
 from aistudio_api.domain.errors import (
-    RequestError,
     SessionExpiredError,
     TransportError,
     classify_error,
@@ -238,26 +237,27 @@ class StreamingGateway:
                 "stream ended before HTTP response status arrived (connection failed)"
             )
         if status_code != 200:
-            detail = _summarize_error_body(raw_response)
-            if (
-                status_code in (401, 403, 429)
-                or "[,[" in raw_response
-                or "[null,[" in raw_response
-                or raw_response.lstrip().startswith("[,")
-            ):
-                raise classify_error(status_code, raw_response)
-            if detail:
-                raise RequestError(status_code, detail)
-            raise RequestError(status_code, "")
+            raise classify_error(status_code, raw_response)
         if not has_received_chunks:
             raise TransportError(
                 "stream ended before any data arrived (connection truncated)"
             )
-        if not emitted_any_chunk and head_sample:
-            if is_login_redirect_payload(head_sample):
-                raise SessionExpiredError("登录态已失效: 被重定向至 Google 登录页")
-            if is_html_payload(head_sample):
-                raise TransportError("upstream returned HTML error page on HTTP 200")
+        if (
+            not emitted_any_chunk
+            and latest_usage is None
+            and latest_response_id is None
+            and latest_finish_reason is None
+        ):
+            if head_sample:
+                if is_login_redirect_payload(head_sample):
+                    raise SessionExpiredError("登录态已失效: 被重定向至 Google 登录页")
+                if is_html_payload(head_sample):
+                    raise TransportError(
+                        "upstream returned HTML error page on HTTP 200"
+                    )
+            raise TransportError(
+                "upstream returned truncated or unparseable 200 stream payload"
+            )
         if latest_finish_reason is not None:
             yield ("finish_reason", latest_finish_reason)
         else:

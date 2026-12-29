@@ -62,7 +62,10 @@ def test_check_update_detects_new_commit_and_lists_changes(tmp_path: Path) -> No
             return compare_payload
         return commits_payload
 
-    with patch.object(updater, "_http_get_json", side_effect=fake_get_json):
+    with (
+        patch.object(updater, "_fetch_github_releases", return_value=([], "empty")),
+        patch.object(updater, "_http_get_json", side_effect=fake_get_json),
+    ):
         res = updater.check_upstream_update(
             tmp_path, repo="sitingge/aistudio-api-oneclick", branch="save"
         )
@@ -91,7 +94,10 @@ def test_check_update_reports_up_to_date_when_sha_matches(tmp_path: Path) -> Non
             },
         }
     ]
-    with patch.object(updater, "_http_get_json", return_value=commits_payload):
+    with (
+        patch.object(updater, "_fetch_github_releases", return_value=([], "empty")),
+        patch.object(updater, "_http_get_json", return_value=commits_payload),
+    ):
         res = updater.check_upstream_update(
             tmp_path,
             repo="sitingge/aistudio-api-oneclick",
@@ -106,7 +112,9 @@ def test_check_update_reports_up_to_date_when_sha_matches(tmp_path: Path) -> Non
 def test_apply_update_preserves_user_data_and_records_state(tmp_path: Path) -> None:
     updater = _load_updater_module()
     (tmp_path / "data" / "accounts").mkdir(parents=True)
-    (tmp_path / "data" / "accounts" / "secret.json").write_text("my-secret", encoding="utf-8")
+    (tmp_path / "data" / "accounts" / "secret.json").write_text(
+        "my-secret", encoding="utf-8"
+    )
     (tmp_path / "config.yaml").write_text("api_keys: [my-key]\n", encoding="utf-8")
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "app.py").write_text("old-code", encoding="utf-8")
@@ -139,13 +147,21 @@ def test_apply_update_preserves_user_data_and_records_state(tmp_path: Path) -> N
     assert res["updated_count"] == 2
     assert res["extension_updated"] is True
     assert (tmp_path / "src" / "app.py").read_text(encoding="utf-8") == "new-code"
-    assert (tmp_path / "extension" / "background.js").read_text(encoding="utf-8") == "// v2.1.2"
+    assert (tmp_path / "extension" / "background.js").read_text(
+        encoding="utf-8"
+    ) == "// v2.1.2"
     # User secrets and config must remain untouched
-    assert (tmp_path / "data" / "accounts" / "secret.json").read_text(encoding="utf-8") == "my-secret"
-    assert (tmp_path / "config.yaml").read_text(encoding="utf-8") == "api_keys: [my-key]\n"
+    assert (tmp_path / "data" / "accounts" / "secret.json").read_text(
+        encoding="utf-8"
+    ) == "my-secret"
+    assert (tmp_path / "config.yaml").read_text(
+        encoding="utf-8"
+    ) == "api_keys: [my-key]\n"
     assert not (tmp_path / "waa-signer" / ".deps" / "keep.txt").exists()
 
-    saved = json.loads((tmp_path / "data" / "update_state.json").read_text(encoding="utf-8"))
+    saved = json.loads(
+        (tmp_path / "data" / "update_state.json").read_text(encoding="utf-8")
+    )
     assert saved["commit_sha"] == "3333333ccccccc"
 
 
@@ -251,6 +267,7 @@ def test_git_clone_uses_update_state_after_zip_apply(tmp_path: Path) -> None:
     ]
 
     with (
+        patch.object(updater, "_fetch_github_releases", return_value=([], "empty")),
         patch.object(updater.subprocess, "check_output", side_effect=fake_git_output),
         patch.object(updater, "_http_get_json", return_value=commits_payload),
     ):
@@ -274,8 +291,12 @@ def test_apply_update_does_not_false_trigger_extension_or_deps_when_unchanged(
     updater = _load_updater_module()
     (tmp_path / "extension").mkdir()
     # 本地文件使用 CRLF 换行，上游 zip 使用 LF 换行，内容完全一致
-    (tmp_path / "extension" / "background.js").write_bytes(b"const v = 1;\r\nconsole.log(v);\r\n")
-    (tmp_path / "requirements.txt").write_bytes(b"fastapi>=0.115.0\r\nuvicorn>=0.30.0\r\n")
+    (tmp_path / "extension" / "background.js").write_bytes(
+        b"const v = 1;\r\nconsole.log(v);\r\n"
+    )
+    (tmp_path / "requirements.txt").write_bytes(
+        b"fastapi>=0.115.0\r\nuvicorn>=0.30.0\r\n"
+    )
     (tmp_path / "pyproject.toml").write_text(
         '[project]\nname = "aistudio-api"\nversion = "0.1.0"\ndependencies = ["fastapi>=0.115.0"]\n',
         encoding="utf-8",
@@ -324,6 +345,3 @@ def test_apply_update_does_not_false_trigger_extension_or_deps_when_unchanged(
     assert res2["extension_changed_files"] == ["extension/background.js"]
     assert res2["deps_updated"] is True
     assert set(res2["deps_changed_files"]) == {"requirements.txt", "pyproject.toml"}
-
-
-

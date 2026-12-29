@@ -11,7 +11,6 @@ import pytest
 from fastapi.responses import StreamingResponse
 
 from aistudio_api.api.app import app
-from aistudio_api.api.state import runtime_state
 from aistudio_api.api.response_models import (
     GeminiCandidateResponse,
     GeminiContentResponse,
@@ -20,6 +19,7 @@ from aistudio_api.api.response_models import (
     GeminiPartResponse,
     GeminiUsageMetadata,
 )
+from aistudio_api.api.state import runtime_state
 from aistudio_api.application.chat_service import (
     encode_function_declaration_to_wire,
     encode_schema_to_wire,
@@ -68,9 +68,9 @@ def test_sanitize_json_schema_and_wire_codec_fill_missing_array_items() -> None:
     assert cleaned["properties"]["answers"]["items"] == {"type": "string"}
     assert cleaned["properties"]["tuple_field"]["items"] == {"type": "integer"}
     assert cleaned["properties"]["nested"]["anyOf"][0]["items"] == {"type": "string"}
-    assert cleaned["properties"]["nested"]["anyOf"][1]["properties"]["tags"]["items"] == {
-        "type": "string"
-    }
+    assert cleaned["properties"]["nested"]["anyOf"][1]["properties"]["tags"][
+        "items"
+    ] == {"type": "string"}
 
     # 直接走 Gemini 原生 wire 编码（即使绕过 openai_compat）也会补齐 SchemaIndex.ITEMS
     raw_wire = encode_schema_to_wire({"type": "array"})
@@ -148,7 +148,9 @@ def test_responses_request_to_chat_payload_handles_tools_and_function_outputs() 
     }
     assert gemini_req.generationConfig is not None
     assert gemini_req.generationConfig.maxOutputTokens == 512
-    assert gemini_req.generationConfig.responseSchema["properties"]["answers"]["items"] == {  # type: ignore[index]
+    assert gemini_req.generationConfig.responseSchema["properties"]["answers"][
+        "items"
+    ] == {  # type: ignore[index]
         "type": "string"
     }
 
@@ -280,7 +282,9 @@ async def test_v1_responses_true_streaming_sse_events(
         for ch in chunks:
             yield f"data: {json.dumps(ch, ensure_ascii=False)}\n\n"
 
-    async def fake_handle_stream(model_id, gemini_req, client, *, stream=True, flags=None):
+    async def fake_handle_stream(
+        model_id, gemini_req, client, *, stream=True, flags=None, **_kwargs
+    ):
         del model_id, gemini_req, client, stream, flags
         return StreamingResponse(fake_stream_gen(), media_type="text/event-stream")
 

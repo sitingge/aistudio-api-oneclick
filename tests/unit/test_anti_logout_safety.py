@@ -25,6 +25,47 @@ from aistudio_api.infrastructure.browser import extension_bridge
 from aistudio_api.infrastructure.gateway import model_defaults
 
 
+@pytest.fixture(autouse=True)
+def _isolate_extension_bridge_globals():
+    """隔离并还原 extension_bridge 模块级全局状态，防止污染同进程后续测试。"""
+    orig_state = dict(extension_bridge._state)
+    orig_instances = dict(extension_bridge._instances)
+    orig_futures = dict(extension_bridge._pending_futures)
+    orig_reloaded = set(extension_bridge._auto_reload_dispatched)
+    orig_consent = {
+        **extension_bridge._consent_cache,
+        "declined_instances": set(
+            extension_bridge._consent_cache.get("declined_instances") or ()
+        ),
+    }
+    extension_bridge._state.update(
+        {
+            "last_seen_at": None,
+            "extension_version": None,
+            "browser_hint": None,
+            "last_sync_at": None,
+            "last_sync_result": None,
+        }
+    )
+    extension_bridge._instances.clear()
+    extension_bridge._pending_futures.clear()
+    extension_bridge._auto_reload_dispatched.clear()
+    extension_bridge._consent_cache["mtime"] = -1.0
+    try:
+        yield
+    finally:
+        extension_bridge._state.clear()
+        extension_bridge._state.update(orig_state)
+        extension_bridge._instances.clear()
+        extension_bridge._instances.update(orig_instances)
+        extension_bridge._pending_futures.clear()
+        extension_bridge._pending_futures.update(orig_futures)
+        extension_bridge._auto_reload_dispatched.clear()
+        extension_bridge._auto_reload_dispatched.update(orig_reloaded)
+        extension_bridge._consent_cache.clear()
+        extension_bridge._consent_cache.update(orig_consent)
+
+
 def _setup_pool(tmp_path, monkeypatch):
     accounts_dir = tmp_path / "accounts"
     data_dir = tmp_path / "data"
@@ -79,7 +120,9 @@ async def test_startup_and_keepalive_never_call_python_rotate_by_default(
 
     monkeypatch.setattr(cookie_keepalive.asyncio, "sleep", _fast_sleep)
 
-    rotate_spy = AsyncMock(side_effect=AssertionError("禁止默认调用 Python RotateCookies"))
+    rotate_spy = AsyncMock(
+        side_effect=AssertionError("禁止默认调用 Python RotateCookies")
+    )
     monkeypatch.setattr(service, "rotate_account_cookies", rotate_spy)
     refresh_acc_spy = AsyncMock(
         side_effect=AssertionError("禁止默认触发 refresh_account 直连 Google")
@@ -143,23 +186,43 @@ async def test_passive_extension_sync_never_probes_ogs_and_matches_by_instance_i
         anchor="old-anchor",
     )
 
-    # 3. 用户在同一 Edge 配置文件重登后 SAPISID 变了 -> 按 instance_id 纯本地匹配，0 次请求 Google
+    # 3. 用户在同一 Edge 配置文件重登后 SAPISID 变了：
+    # 3a. 若被动同步未携带邮箱映射，严禁盲覆写原绑定账号（防止切换账号串号），同时绝不探测 Google
     relogin_payload = [
-        {"name": "SAPISID", "value": "new-anchor-after-relogin", "domain": ".google.com"},
+        {
+            "name": "SAPISID",
+            "value": "new-anchor-after-relogin",
+            "domain": ".google.com",
+        },
         {"name": "SID", "value": "new-sid", "domain": ".google.com"},
         {"name": "HSID", "value": "new-hsid", "domain": ".google.com"},
     ]
-    res_relogin = await extension_bridge.sync_pool_cookies_only(
+    res_unverified = await extension_bridge.sync_pool_cookies_only(
         relogin_payload,
         runtime_state=rt,
         reason="cookie-changed",
         instance_id="br_main_edge",
     )
+    assert res_unverified["ok"] is True
+    assert res_unverified["updated_count"] == 0
+    assert res_unverified["anchor_mismatch"] is True
+    probe_spy.assert_not_awaited()
+
+    # 3b. 当浏览器扩展随包上报匹配邮箱时，本地核对通过直接更新（仍 0 次后端探测 Google）
+    res_relogin = await extension_bridge.sync_pool_cookies_only(
+        relogin_payload,
+        runtime_state=rt,
+        reason="cookie-changed",
+        instance_id="br_main_edge",
+        emails_map={"0": "owner@example.com"},
+    )
     assert res_relogin["ok"] is True
     assert res_relogin["updated_count"] == 1
     probe_spy.assert_not_awaited()
 
-    stored = cookie_parser.load_cookies_from_auth_file(service.get_account_auth_path(acc.id))
+    stored = cookie_parser.load_cookies_from_auth_file(
+        service.get_account_auth_path(acc.id)
+    )
     assert stored["SAPISID"] == "new-anchor-after-relogin"
 
 
@@ -187,7 +250,9 @@ async def test_probe_account_emails_strips_device_bound_cookies() -> None:
         "__Host-GAPS": "edge-gaps",
     }
     emails = await cookie_parser.probe_account_emails_map(
-        raw_cookies, auth_user="0", client=_FakeClient()  # type: ignore[arg-type]
+        raw_cookies,
+        auth_user="0",
+        client=_FakeClient(),  # type: ignore[arg-type]
     )
     assert emails == {"0": "tester@example.com"}
     cookie_hdr = captured_headers.get("Cookie", "")

@@ -25,11 +25,11 @@ const categories = [
 ]
 
 const levels = [
-  { val: 1, label: '1 - 严苛', desc: '最强过滤强度', color: 'border-rose-300 text-rose-700 bg-rose-50' },
-  { val: 2, label: '2 - 较严', desc: '较高过滤强度', color: 'border-amber-300 text-amber-700 bg-amber-50' },
-  { val: 3, label: '3 - 中等', desc: '标准中等强度', color: 'border-blue-300 text-blue-700 bg-blue-50' },
-  { val: 4, label: '4 - 宽松', desc: '宽松低强度', color: 'border-emerald-300 text-emerald-700 bg-emerald-50' },
-  { val: 5, label: '5 - 关闭', desc: '完全不拦截', color: 'border-gray-400 text-gray-800 bg-gray-100 font-bold' },
+  { val: 1, label: '1 - 严苛', shortLabel: '严苛', desc: '最强过滤强度', color: 'border-rose-300 text-rose-700 bg-rose-50' },
+  { val: 2, label: '2 - 较严', shortLabel: '较严', desc: '较高过滤强度', color: 'border-amber-300 text-amber-700 bg-amber-50' },
+  { val: 3, label: '3 - 中等', shortLabel: '中等', desc: '标准中等强度', color: 'border-blue-300 text-blue-700 bg-blue-50' },
+  { val: 4, label: '4 - 宽松', shortLabel: '宽松', desc: '宽松低强度', color: 'border-emerald-300 text-emerald-700 bg-emerald-50' },
+  { val: 5, label: '5 - 关闭', shortLabel: '关闭', desc: '完全不拦截', color: 'border-gray-400 text-gray-800 bg-gray-100 font-bold' },
 ]
 
 function getLevel(catKey: string): number {
@@ -128,7 +128,7 @@ function setAll(val: number) {
               {{ lvl.val }}
             </div>
             <div class="text-[9px] truncate">
-              {{ lvl.val === 5 ? '关闭' : lvl.val === 1 ? '最严' : '中等' }}
+              {{ lvl.shortLabel }}
             </div>
           </button>
         </div>

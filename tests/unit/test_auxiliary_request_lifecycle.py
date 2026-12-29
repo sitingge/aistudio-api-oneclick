@@ -218,7 +218,9 @@ async def test_decision_403_staircase_remains_bounded(ready_client: MagicMock) -
         await gemini.handle_gemini_decisions(_decision_request(), ready_client)
 
     assert raised.value.status_code == 403
-    assert ready_client.create_decision.await_count == gemini.AUTH_403_MAX_RETRIES + 1
+    assert ready_client.create_decision.await_count == gemini.AUTH_403_MAX_RETRIES * (
+        gemini.AUTH_403_MAX_FAILOVERS + 1
+    )
 
 
 @pytest.mark.asyncio

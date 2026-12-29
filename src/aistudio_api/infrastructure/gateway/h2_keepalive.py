@@ -132,6 +132,25 @@ def _install_http2_ping_keepalive() -> None:
         business_event_types = ()
 
     orig_read_incoming = getattr(conn_cls, "_read_incoming_data", None)
+    orig_receive_events = getattr(conn_cls, "_receive_events", None)
+
+    def _request_extensions_dict(request: httpcore.Request) -> dict[str, object] | None:
+        ext = getattr(request, "extensions", None)
+        return ext if isinstance(ext, dict) else None
+
+    async def _receive_events_with_stream_tracking(
+        self: object, request: httpcore.Request, stream_id: int | None = None
+    ) -> None:
+        ext = _request_extensions_dict(request)
+        if ext is not None and stream_id is not None:
+            ext["_aistudio_stream_id"] = stream_id
+        assert callable(orig_receive_events)
+        await orig_receive_events(self, request, stream_id)  # type: ignore[misc]
+        # 仅当本流确实收到了自己的业务事件，才清除该请求的静默计时起点；其他流收包不影响本流超时
+        if ext is not None and stream_id is not None:
+            events_map = getattr(self, "_events", None)
+            if isinstance(events_map, dict) and events_map.get(stream_id):
+                ext.pop("_aistudio_silent_since", None)
 
     async def _read_incoming_data_with_ping(
         self: object, request: httpcore.Request
@@ -143,29 +162,27 @@ def _install_http2_ping_keepalive() -> None:
         ):
             return await orig_read_incoming(self, request)  # type: ignore[misc]
 
-        timeouts = request.extensions.get("timeout", {})
-        total_timeout = timeouts.get("read", None)
+        ext = _request_extensions_dict(request)
+        timeouts = ext.get("timeout", {}) if ext is not None else {}
+        if not isinstance(timeouts, dict):
+            timeouts = {}
+        total_timeout = timeouts.get("read")
         write_timeout = timeouts.get("write", 30.0)
 
         read_exc = getattr(self, "_read_exception", None)
         if read_exc is not None:
             raise read_exc
 
-        # 新请求流在复用连接上发出 HEADERS 后，重置本轮读超时起点（保守保留未清零的静默 PING 计数，直至收到服务端业务帧）
-        h2_state = getattr(self, "_h2_state", None)
-        outbound_stream = int(getattr(h2_state, "highest_outbound_stream_id", 0) or 0)
-        if outbound_stream != int(
-            getattr(self, "_aistudio_last_outbound_stream_id", 0) or 0
-        ):
-            self._aistudio_last_outbound_stream_id = outbound_stream  # type: ignore[attr-defined]
-            self._aistudio_silent_since = None  # type: ignore[attr-defined]
-
-        # 使用连接级 _aistudio_silent_since 追踪整段静默等待时间，避免每次 PING ACK 返回重入时无限重置 read 超时
+        # 按单请求维度追踪静默起点与 deadline，彻底消除多路复用下跨流超时污染：
+        # 新流发出 HEADERS 不会重置旧流超时，短超时流也不会继承连接此前已累积的静默时长。
         if total_timeout is not None:
-            silent_since = getattr(self, "_aistudio_silent_since", None)
-            if silent_since is None:
+            silent_since = (
+                ext.get("_aistudio_silent_since") if ext is not None else None
+            )
+            if not isinstance(silent_since, (int, float)):
                 silent_since = time.monotonic()
-                self._aistudio_silent_since = silent_since  # type: ignore[attr-defined]
+                if ext is not None:
+                    ext["_aistudio_silent_since"] = silent_since
             deadline: float | None = float(silent_since) + float(total_timeout)
         else:
             deadline = None
@@ -216,18 +233,36 @@ def _install_http2_ping_keepalive() -> None:
                     self._aistudio_ping_seq = ping_seq  # type: ignore[attr-defined]
                     self._aistudio_silent_pings = silent_pings + 1  # type: ignore[attr-defined]
                     opaque = struct.pack("!Q", ping_seq & 0xFFFFFFFFFFFFFFFF)
-                    async with self._write_lock:  # type: ignore[attr-defined]
-                        self._h2_state.ping(opaque)  # type: ignore[attr-defined]
-                        outgoing = self._h2_state.data_to_send()  # type: ignore[attr-defined]
-                        if outgoing:
-                            await self._network_stream.write(  # type: ignore[attr-defined]
-                                outgoing, write_timeout
-                            )
+                    try:
+                        async with self._write_lock:  # type: ignore[attr-defined]
+                            self._h2_state.ping(opaque)  # type: ignore[attr-defined]
+                            outgoing = self._h2_state.data_to_send()  # type: ignore[attr-defined]
+                            if outgoing:
+                                await self._network_stream.write(  # type: ignore[attr-defined]
+                                    outgoing, write_timeout
+                                )
+                    except Exception as write_exc:
+                        self._write_exception = write_exc  # type: ignore[attr-defined]
+                        raise
                     continue
 
                 if data == b"":
                     raise httpcore.RemoteProtocolError("Server disconnected")
                 break
+        except httpcore.ReadTimeout as exc:
+            # 多路复用存在其他并发流时，单流的短读超时仅终止当前流，不误杀整条连接上的健康流；
+            # 若底层已出现写错误或无其他并发流，则按 httpcore 语义标记连接异常。
+            events_map = getattr(self, "_events", None)
+            has_other_streams = isinstance(events_map, dict) and len(events_map) > 1
+            if (
+                not has_other_streams
+                or getattr(self, "_write_exception", None) is not None
+            ):
+                self._read_exception = exc  # type: ignore[attr-defined]
+                self._connection_error = True  # type: ignore[attr-defined]
+            if ext is not None:
+                ext.pop("_aistudio_silent_since", None)
+            raise exc
         except Exception as exc:
             self._read_exception = exc  # type: ignore[attr-defined]
             self._connection_error = True  # type: ignore[attr-defined]
@@ -237,12 +272,21 @@ def _install_http2_ping_keepalive() -> None:
         if business_event_types and any(
             isinstance(ev, business_event_types) for ev in events
         ):
-            # 仅收到真实业务帧（响应头/数据/流结束等）才清零静默 PING 计数与静默起点；PING ACK 绝不清零
+            # 仅收到真实业务帧才清零连接级静默 PING 计数（防 GFE too_many_pings）；PING ACK 绝不清零
             self._aistudio_silent_pings = 0  # type: ignore[attr-defined]
-            self._aistudio_silent_since = None  # type: ignore[attr-defined]
             self._aistudio_silent_cap_logged = False  # type: ignore[attr-defined]
+            if ext is not None:
+                req_stream_id = ext.get("_aistudio_stream_id")
+                if req_stream_id is None or any(
+                    isinstance(ev, business_event_types)
+                    and getattr(ev, "stream_id", None) == req_stream_id
+                    for ev in events
+                ):
+                    ext.pop("_aistudio_silent_since", None)
         return events
 
     conn_cls._read_incoming_data = _read_incoming_data_with_ping  # type: ignore[method-assign]
+    if callable(orig_receive_events):
+        conn_cls._receive_events = _receive_events_with_stream_tracking  # type: ignore[method-assign]
     conn_cls._aistudio_h2_ping_installed = True
     _h2_ping_installed = True

@@ -11,7 +11,10 @@ from aistudio_api.infrastructure.gateway.wire_types import AistudioImageOutputMo
 
 
 def test_resolve_model_defaults_uses_repo_config_for_gemma():
-    defaults = resolve_model_defaults("models/gemma-4-31b-it")
+    defaults_config = Path(__file__).resolve().parents[2] / "defaults" / "config.yaml"
+    defaults = resolve_model_defaults(
+        "models/gemma-4-31b-it", config_path=defaults_config
+    )
 
     assert defaults.default_tools == ()
     assert defaults.is_image_model is False
@@ -257,11 +260,15 @@ tier_quotas:
 """
     )
 
-    h_free = resolve_tier_quota_limits("Free", "gemini-4-hydrogen", config_path=config_path)
+    h_free = resolve_tier_quota_limits(
+        "Free", "gemini-4-hydrogen", config_path=config_path
+    )
     assert h_free.daily_limit == 50
     assert h_free.daily_token_limit == 10_000_000
 
-    f_free = resolve_tier_quota_limits("Free", "gemini-3.6-flash", config_path=config_path)
+    f_free = resolve_tier_quota_limits(
+        "Free", "gemini-3.6-flash", config_path=config_path
+    )
     assert f_free.daily_limit == 50
     assert f_free.daily_token_limit == 5_000_000
 
@@ -269,24 +276,29 @@ tier_quotas:
     assert a_pro.daily_limit == 50
     assert a_pro.daily_token_limit == 15_000_000
 
-    p_pro = resolve_tier_quota_limits("Pro", "gemini-3.1-pro-preview", config_path=config_path)
+    p_pro = resolve_tier_quota_limits(
+        "Pro", "gemini-3.1-pro-preview", config_path=config_path
+    )
     assert p_pro.daily_limit == 50
     assert p_pro.daily_token_limit == 13_000_000
 
-    ov_obj = resolve_tier_quota_limits("Free", "models/gemini-3.8-flash", config_path=config_path)
+    ov_obj = resolve_tier_quota_limits(
+        "Free", "models/gemini-3.8-flash", config_path=config_path
+    )
     assert ov_obj.daily_limit == 120
     assert ov_obj.daily_token_limit == 8_000_000
 
-    ov_scalar = resolve_tier_quota_limits("Free", "gemini-legacy", config_path=config_path)
+    ov_scalar = resolve_tier_quota_limits(
+        "Free", "gemini-legacy", config_path=config_path
+    )
     assert ov_scalar.daily_limit == 33
     assert ov_scalar.daily_token_limit is None
 
 
 def test_repo_config_matches_playground_quotas_and_paid_tiers(monkeypatch):
     repo_root = Path(__file__).resolve().parents[2]
-    repo_config = repo_root / "config.yaml"
     defaults_config = repo_root / "defaults" / "config.yaml"
-    monkeypatch.setenv("AISTUDIO_CONFIG_FILE", str(repo_config))
+    monkeypatch.setenv("AISTUDIO_CONFIG_FILE", str(defaults_config))
 
     invalidate_config_cache()
 
@@ -337,20 +349,48 @@ def test_repo_config_matches_playground_quotas_and_paid_tiers(monkeypatch):
         ],
     }
 
-    for cfg_file in (repo_config, defaults_config):
-        assert resolve_tier_quota_limits("Free", "gemini-4-hydrogen", config_path=cfg_file) == (
-            resolve_tier_quota_limits("Free", "models/gemini-4-hydrogen", config_path=cfg_file)
+    cfg_file = defaults_config
+    assert resolve_tier_quota_limits(
+        "Free", "gemini-4-hydrogen", config_path=cfg_file
+    ) == (
+        resolve_tier_quota_limits(
+            "Free", "models/gemini-4-hydrogen", config_path=cfg_file
         )
-        for tier, cases in expected_quotas.items():
-            for model_id, expected_daily, expected_tokens in cases:
-                got = resolve_tier_quota_limits(tier, model_id, config_path=cfg_file)
-                assert got.daily_limit == expected_daily, f"{cfg_file.name} {tier}/{model_id}"
-                assert got.daily_token_limit == expected_tokens, f"{cfg_file.name} {tier}/{model_id}"
+    )
+    for tier, cases in expected_quotas.items():
+        for model_id, expected_daily, expected_tokens in cases:
+            got = resolve_tier_quota_limits(tier, model_id, config_path=cfg_file)
+            assert got.daily_limit == expected_daily, (
+                f"{cfg_file.name} {tier}/{model_id}"
+            )
+            assert got.daily_token_limit == expected_tokens, (
+                f"{cfg_file.name} {tier}/{model_id}"
+            )
 
-        assert resolve_tier_quota_limits("Free", "gemini-helium", config_path=cfg_file).daily_limit == 50
-        assert resolve_tier_quota_limits("Pro", "gemini-helium", config_path=cfg_file).daily_limit == 100
-        assert resolve_tier_quota_limits("Ultra", "gemini-helium", config_path=cfg_file).daily_limit == 150
-        assert resolve_tier_quota_limits("Ultra_20X", "gemini-helium", config_path=cfg_file).daily_limit == 150
+    assert (
+        resolve_tier_quota_limits(
+            "Free", "gemini-helium", config_path=cfg_file
+        ).daily_limit
+        == 50
+    )
+    assert (
+        resolve_tier_quota_limits(
+            "Pro", "gemini-helium", config_path=cfg_file
+        ).daily_limit
+        == 100
+    )
+    assert (
+        resolve_tier_quota_limits(
+            "Ultra", "gemini-helium", config_path=cfg_file
+        ).daily_limit
+        == 150
+    )
+    assert (
+        resolve_tier_quota_limits(
+            "Ultra_20X", "gemini-helium", config_path=cfg_file
+        ).daily_limit
+        == 150
+    )
 
     from aistudio_api.application.enhancements import classify_model_category
 
@@ -382,20 +422,35 @@ def test_validate_config_sections_rejects_invalid_quota_and_rotator():
         {
             "tier_quotas": {
                 "Free": {
-                    "flash_models": {"match": {"contains": ["flash"]}, "daily_limit": 50, "daily_token_limit": 5000000},
+                    "flash_models": {
+                        "match": {"contains": ["flash"]},
+                        "daily_limit": 50,
+                        "daily_token_limit": 5000000,
+                    },
                     "default_limit": 20,
                 },
-                "overrides": {"gemini-3.8-flash": {"daily_limit": 60, "daily_token_limit": None}},
+                "overrides": {
+                    "gemini-3.8-flash": {"daily_limit": 60, "daily_token_limit": None}
+                },
             },
             "paid_model_rules": {
-                "ultra_required": {"contains": ["carbon"], "required_tiers": ["Ultra", "Ultra_20X"]}
+                "ultra_required": {
+                    "contains": ["carbon"],
+                    "required_tiers": ["Ultra", "Ultra_20X"],
+                }
             },
-            "rotator": {"strategy": "sticky", "stickiness_threshold": 0.8, "tier_weights": {"Free": 0.0}},
+            "rotator": {
+                "strategy": "sticky",
+                "stickiness_threshold": 0.8,
+                "tier_weights": {"Free": 0.0},
+            },
         }
     )
 
     with pytest.raises(ValueError, match="daily_limit"):
-        validate_config_sections({"tier_quotas": {"Free": {"flash": {"daily_limit": 0}}}})
+        validate_config_sections(
+            {"tier_quotas": {"Free": {"flash": {"daily_limit": 0}}}}
+        )
 
     with pytest.raises(ValueError, match="stickiness_threshold"):
         validate_config_sections({"rotator": {"stickiness_threshold": 1.5}})

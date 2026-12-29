@@ -24,7 +24,9 @@ public_router = APIRouter()
 router = public_router
 
 
-def _resolve_model_limits(model_data: Mapping[str, object], clean_id: str) -> tuple[int, int]:
+def _resolve_model_limits(
+    model_data: Mapping[str, object], clean_id: str
+) -> tuple[int, int]:
     from aistudio_api.application.enhancements import is_image_model_name
     from aistudio_api.infrastructure.gateway.model_defaults import (
         resolve_model_token_limits,
@@ -35,7 +37,9 @@ def _resolve_model_limits(model_data: Mapping[str, object], clean_id: str) -> tu
     raw_out = model_data.get("outputTokenLimit")
     input_tokens = (
         int(raw_in)
-        if isinstance(raw_in, (int, float)) and not isinstance(raw_in, bool) and int(raw_in) > 0
+        if isinstance(raw_in, (int, float))
+        and not isinstance(raw_in, bool)
+        and int(raw_in) > 0
         else default_in
     )
     if (
@@ -46,7 +50,9 @@ def _resolve_model_limits(model_data: Mapping[str, object], clean_id: str) -> tu
         input_tokens = default_in
     output_tokens = (
         int(raw_out)
-        if isinstance(raw_out, (int, float)) and not isinstance(raw_out, bool) and int(raw_out) > 0
+        if isinstance(raw_out, (int, float))
+        and not isinstance(raw_out, bool)
+        and int(raw_out) > 0
         else default_out
     )
     return input_tokens, output_tokens
@@ -214,17 +220,17 @@ async def list_models_compat(
 @router.get("/models/{model_id:path}")
 async def get_model_compat(
     model_id: str,
+    request: Request,
     runtime_state: RuntimeState = Depends(get_runtime_state),
 ) -> dict[str, object]:
     """``/models/{id}`` 兼容形态（OpenAI 字段 + Gemini 字段并存）。"""
     session = runtime_state.client.session if runtime_state.client else None
+    from aistudio_api.application.api_key_policy import filter_model_items_for_request
     from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 
     clean = model_id.removeprefix("models/")
     info = await model_discovery.get_model_by_id(clean, session=session)
-    if info is None:
-        from fastapi import HTTPException
-
+    if info is None or not filter_model_items_for_request(request, [dict(info)]):
         raise HTTPException(status_code=404, detail=f"模型不存在: {clean}")
     gemini_model = _to_gemini_model(info).model_dump(mode="json", exclude_none=True)
     in_lim, out_lim = _resolve_model_limits(info, clean)
@@ -246,14 +252,18 @@ async def get_model_compat(
 @router.get("/v1beta/models/{model_id:path}", response_model=GeminiModelResponse)
 async def get_model(
     model_id: str,
+    request: Request,
     runtime_state: RuntimeState = Depends(get_runtime_state),
 ) -> GeminiModelResponse:
     session = runtime_state.client.session if runtime_state.client else None
+    from aistudio_api.application.api_key_policy import filter_model_items_for_request
     from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 
     model_info = await model_discovery.get_model_by_id(model_id, session=session)
-    if model_info is not None:
+    if model_info is not None and filter_model_items_for_request(
+        request, [dict(model_info)]
+    ):
         logger.debug("返回模型详情: model=%s", model_id)
         return _to_gemini_model(model_info)
-    logger.warning("模型不存在: model=%s", model_id)
+    logger.warning("模型不存在或当前 API Key 无权访问: model=%s", model_id)
     raise HTTPException(status_code=404, detail="Model not found")

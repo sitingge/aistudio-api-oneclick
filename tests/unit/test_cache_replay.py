@@ -91,18 +91,12 @@ def test_cache_replay_default_and_validation() -> None:
     )
 
     # 非法值被拦截
-    with pytest.raises(ValueError, match="cache_replay.enabled"):
-        validate_config_sections(
-            {"enhancements": {"cache_replay": {"enabled": "yes"}}}
-        )
-    with pytest.raises(ValueError, match="cache_replay.ttl_seconds"):
-        validate_config_sections(
-            {"enhancements": {"cache_replay": {"ttl_seconds": 5}}}
-        )
-    with pytest.raises(ValueError, match="cache_replay.max_entries"):
-        validate_config_sections(
-            {"enhancements": {"cache_replay": {"max_entries": 0}}}
-        )
+    with pytest.raises(ValueError, match=r"cache_replay\.enabled"):
+        validate_config_sections({"enhancements": {"cache_replay": {"enabled": "yes"}}})
+    with pytest.raises(ValueError, match=r"cache_replay\.ttl_seconds"):
+        validate_config_sections({"enhancements": {"cache_replay": {"ttl_seconds": 5}}})
+    with pytest.raises(ValueError, match=r"cache_replay\.max_entries"):
+        validate_config_sections({"enhancements": {"cache_replay": {"max_entries": 0}}})
 
 
 @pytest.mark.asyncio
@@ -177,7 +171,12 @@ async def test_pool_enhancements_api_toggles_cache_replay_and_clears_when_disabl
 
 
 @pytest.mark.asyncio
-async def test_stream_replay_disconnect_continues_in_background_and_consumes_once() -> None:
+async def test_stream_replay_disconnect_continues_in_background_and_consumes_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "aistudio_api.application.cache_replay.is_cache_replay_enabled", lambda: True
+    )
     hub = StreamReplayHub()
     calls = 0
     release_rest = asyncio.Event()
@@ -327,7 +326,12 @@ async def test_stream_replay_never_caches_sse_error_frames() -> None:
 
 
 @pytest.mark.asyncio
-async def test_complete_replay_hub_disconnect_preserves_bg_task_and_replays_once() -> None:
+async def test_complete_replay_hub_disconnect_preserves_bg_task_and_replays_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "aistudio_api.application.cache_replay.is_cache_replay_enabled", lambda: True
+    )
     hub = CompleteReplayHub()
     calls = 0
     release = asyncio.Event()
@@ -396,7 +400,11 @@ async def test_openai_and_gemini_routes_respect_cache_replay_toggle() -> None:
             with (
                 patch(
                     "aistudio_api.infrastructure.gateway.model_defaults.get_configured_cache_replay_settings",
-                    return_value={"enabled": False, "ttl_seconds": 600, "max_entries": 20},
+                    return_value={
+                        "enabled": False,
+                        "ttl_seconds": 600,
+                        "max_entries": 20,
+                    },
                 ),
                 patch(
                     "aistudio_api.application.api_service_gemini.generate_complete",
@@ -412,7 +420,11 @@ async def test_openai_and_gemini_routes_respect_cache_replay_toggle() -> None:
             with (
                 patch(
                     "aistudio_api.infrastructure.gateway.model_defaults.get_configured_cache_replay_settings",
-                    return_value={"enabled": True, "ttl_seconds": 600, "max_entries": 20},
+                    return_value={
+                        "enabled": True,
+                        "ttl_seconds": 600,
+                        "max_entries": 20,
+                    },
                 ),
                 patch(
                     "aistudio_api.application.api_service_gemini.generate_complete",
@@ -439,7 +451,11 @@ async def test_openai_and_gemini_routes_respect_cache_replay_toggle() -> None:
             with (
                 patch(
                     "aistudio_api.infrastructure.gateway.model_defaults.get_configured_cache_replay_settings",
-                    return_value={"enabled": True, "ttl_seconds": 600, "max_entries": 20},
+                    return_value={
+                        "enabled": True,
+                        "ttl_seconds": 600,
+                        "max_entries": 20,
+                    },
                 ),
                 patch(
                     "aistudio_api.api.routes_gemini.handle_gemini_generate_content",
@@ -452,7 +468,10 @@ async def test_openai_and_gemini_routes_respect_cache_replay_toggle() -> None:
                 )
                 assert rg.status_code == 200
                 assert rg.headers.get("X-Cache-Replay") == "miss"
-                assert rg.json()["candidates"][0]["content"]["parts"][0]["text"] == "gemini-ok"
+                assert (
+                    rg.json()["candidates"][0]["content"]["parts"][0]["text"]
+                    == "gemini-ok"
+                )
     finally:
         app.dependency_overrides.pop(require_api_key, None)
         app.dependency_overrides.pop(get_client, None)
@@ -474,7 +493,11 @@ async def test_openai_fake_stream_cache_replay_hit_and_one_time_consume() -> Non
             with (
                 patch(
                     "aistudio_api.infrastructure.gateway.model_defaults.get_configured_cache_replay_settings",
-                    return_value={"enabled": True, "ttl_seconds": 600, "max_entries": 20},
+                    return_value={
+                        "enabled": True,
+                        "ttl_seconds": 600,
+                        "max_entries": 20,
+                    },
                 ),
                 patch(
                     "aistudio_api.application.api_service_gemini.generate_complete",

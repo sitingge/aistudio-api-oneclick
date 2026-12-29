@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -51,24 +52,50 @@ class AccountService:
         """设置当前活跃账号。"""
         self._store.set_active_account(account_id)
 
+    def clear_active_account(self) -> None:
+        """清空当前活跃账号记录（无健康候选时调用）。"""
+        self._store.clear_active_account()
+
     async def activate_account(
         self,
         account_id: str,
         session: GatewaySession,
+        *,
+        require_enabled: bool = False,
     ) -> AccountMeta | None:
-        """切换到指定账号。"""
+        """切换到指定账号：先构建并验证 SessionContext 就绪，再提交活跃账号持久化。"""
         account = self._store.get_account(account_id)
         if account is None:
+            if require_enabled:
+                raise ValueError(f"账号不存在: {account_id}")
             return None
+
+        if require_enabled:
+            if account.needs_verification:
+                raise ValueError(f"账号 {account_id} 需要完成身份验证，无法激活")
+            if not account.enabled:
+                raise ValueError(f"账号 {account_id} 已被禁用，无法激活")
 
         auth_path = self._store.get_auth_path_optional(account_id, require_exists=False)
         if auth_path is None:
             logger.error("账号目录不存在: %s", account_id)
+            if require_enabled:
+                raise ValueError(f"账号目录不存在: {account_id}")
             return None
 
+        previous_context = session.active_context
+        try:
+            await session.switch_auth(str(auth_path))
+            await session.ensure_ready()
+            if not session.is_ready:
+                raise RuntimeError(f"账号 {account_id} 会话上下文未就绪")
+        except Exception:
+            if previous_context is not None:
+                with contextlib.suppress(Exception):
+                    session.set_ready_context(previous_context)
+            raise
+
         self._store.set_active_account(account_id)
-        await session.switch_auth(str(auth_path))
-        await session.ensure_ready()
         logger.debug("激活账号会话: %s (%s)", account_id, account.name)
         return account
 
@@ -92,9 +119,7 @@ class AccountService:
         is_trial: bool | None = None,
     ) -> bool:
         """更新账号的订阅权益等级 (Free / Pro / Ultra / Plus) 与试用状态。"""
-        return self._store.update_account_tier(
-            account_id, tier, is_trial=is_trial
-        )
+        return self._store.update_account_tier(account_id, tier, is_trial=is_trial)
 
     def update_account_identity(
         self,
@@ -198,13 +223,33 @@ class AccountService:
                 rotated_at=now_ts,
                 expected_cookie_id=expected_cookie_id,
             )
-            if session is not None and session.active_context is not None:
+            if not self.is_cookie_generation_current(account_id, expected_cookie_id):
+                return {**result, "ok": False, "stale": True, "updated": []}
+            if (
+                updated_ids
+                and session is not None
+                and session.active_context is not None
+                and session.active_context.cookie_id == expected_cookie_id
+            ):
                 active_file = session.active_context.auth_file
-                if active_file and (
-                    str(auth_path) == str(active_file)
-                    or any(uid in str(active_file) for uid in updated_ids)
-                ):
-                    session.active_context.cookies.update(cookies)
+                if active_file:
+                    active_resolved = Path(active_file).resolve()
+                    matched_active = active_resolved == auth_path.resolve()
+                    if not matched_active:
+                        for uid in updated_ids:
+                            uid_path = self._store.get_auth_path_optional(
+                                uid, require_exists=False
+                            )
+                            if (
+                                uid_path is not None
+                                and uid_path.resolve() == active_resolved
+                            ):
+                                matched_active = True
+                                break
+                    if matched_active:
+                        await session.transition_to_account(
+                            str(active_file), force_refresh=True
+                        )
             updated_names = result.get("updated")
             if isinstance(updated_names, list) and updated_names:
                 logger.debug(

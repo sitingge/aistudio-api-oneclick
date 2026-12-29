@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { onMounted, onUnmounted, ref } from 'vue'
 import { poolApi } from '@/api/pool.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import { usePolling } from '@/composables/usePolling.ts'
@@ -32,6 +32,8 @@ const saving = ref(false)
 const switchingConsent = ref(false)
 const importModalOpen = ref(false)
 const formInitialized = ref(false)
+const activeLoginPolls = new Map<string, AbortController>()
+let unmounted = false
 
 const form = ref({
   enabled: true,
@@ -240,9 +242,31 @@ async function browserRefreshOne(accountId: string) {
   }
 }
 
+function abortableSleep(ms: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false)
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve(false)
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve(true)
+    }, ms)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 async function browserLoginOne(accountId: string) {
+  if (activeLoginPolls.has(accountId)) {
+    toast.info('该账号已在等待浏览器登录同步中，请勿重复点击')
+    return
+  }
+  const controller = new AbortController()
+  activeLoginPolls.set(accountId, controller)
   try {
     const res = await poolApi.browserLogin(accountId)
+    if (unmounted || controller.signal.aborted) return
     if (!res.started) {
       toast.error(res.error || '未能启动真实浏览器同步')
       return
@@ -252,8 +276,10 @@ async function browserLoginOne(accountId: string) {
       `已在 ${opened?.browser_label || '账号所属浏览器'} 打开 u/${opened?.auth_user || '0'} 的 Google PG，扩展会自动同步`,
     )
     for (let i = 0; i < 60; i += 1) {
-      await new Promise((r) => setTimeout(r, 2500))
-      const st = await poolApi.browserLoginStatus(accountId)
+      const okSleep = await abortableSleep(2500, controller.signal)
+      if (!okSleep || unmounted || controller.signal.aborted) return
+      const st = await poolApi.browserLoginStatus(accountId, controller.signal)
+      if (unmounted || controller.signal.aborted) return
       if (!st.running) {
         if (st.ok) {
           toast.success('同步成功，号池 Cookie 已更新')
@@ -264,8 +290,16 @@ async function browserLoginOne(accountId: string) {
         return
       }
     }
+    if (!unmounted && !controller.signal.aborted) {
+      toast.error('等待扩展同步超时，请确认浏览器已登录并已开启扩展同步')
+    }
   } catch (err) {
+    if (unmounted || controller.signal.aborted) return
     toast.error(err instanceof Error ? err.message : '打开浏览器失败')
+  } finally {
+    if (activeLoginPolls.get(accountId) === controller) {
+      activeLoginPolls.delete(accountId)
+    }
   }
 }
 
@@ -278,6 +312,13 @@ function cookieAgeText(minutes: number | null | undefined) {
 }
 
 onMounted(() => void loadAll(true))
+onUnmounted(() => {
+  unmounted = true
+  for (const ctrl of activeLoginPolls.values()) {
+    ctrl.abort()
+  }
+  activeLoginPolls.clear()
+})
 usePolling(() => void loadAll(false), 15000)
 </script>
 

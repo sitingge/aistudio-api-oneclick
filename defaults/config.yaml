@@ -1,4 +1,11 @@
-# API 客户端调用鉴权密钥列表 (用于外部客户端调用 /v1beta/... 接口鉴权)
+# aistudio-api 默认配置模板（权威默认配置，切勿在此处写入真实 API Key 或账号凭据）
+
+# HTTP 服务监听地址与端口（默认监听 0.0.0.0，如需仅本机访问可改为 127.0.0.1）
+server:
+  host: "0.0.0.0"
+  port: 8080
+
+# API 客户端调用鉴权密钥列表（用于外部客户端调用 /v1/... 与 /v1beta/... 接口鉴权）
 api_keys: []
 
 # 服务端日志与请求转储调试配置
@@ -8,6 +15,7 @@ logging:
   dump_to_file: false
   dump_dir: dumps
 
+# 多账号轮询与配额冷却调度策略
 rotator:
   max_retries: 5
   strategy: sticky
@@ -24,6 +32,89 @@ rotator:
     rate_limited_short: 60
     rate_limited_drip: 300
     rate_limited_drip_extended: 600
+  quota_reset:
+    timezone: Asia/Shanghai
+    hour: 16
+    minute: 0
+  network:
+    same_account_retries: 2
+    retry_backoff_seconds: 0.8
+    rotate_after: 2
+    avoid_seconds: 20
+  experimental_routing:
+    enabled: false
+    prefer_free_for_unassigned: true
+    same_tier_failover: true
+    independent_model_quotas: true
+    account_models: {}
+
+# 模型别名映射与默认回退模型
+model_aliases:
+  enabled: true
+  fallback: gemini-flash-latest
+  mapping:
+    gemini-3.7-flash: gemini-3.8-flash
+    gemini-3.7-flash-thinking: gemini-3.8-flash
+    gemini-3.6-flash-lite: gemini-3.5-flash-lite
+    gemini-3-pro: gemini-pro-latest
+    gpt-4o: gemini-3.8-flash
+    gpt-4o-mini: gemini-flash-latest
+    gpt-4.1: gemini-3.8-flash
+    gpt-5: gemini-4-argon
+    claude-3-5-sonnet: gemini-3.8-flash
+    claude-sonnet-4: gemini-4-argon
+
+# Cookie 自动保活与浏览器扩展同步周期
+cookie_keepalive:
+  enabled: true
+  interval_minutes: 60
+  refresh_on_expired: true
+  browser_mode: "off"
+  browser_interval_minutes: 60
+  extension_interval_minutes: 30
+
+# 高级增强功能与模型目录开关
+enhancements:
+  anti_truncation:
+    enabled: true
+    tool_name: output_text
+    ignore_client_max_tokens: true
+  fake_stream:
+    enabled: false
+    chunk_chars: 16
+    chunk_delay_ms: 0
+  auto_retry:
+    enabled: false
+    max_retries: 0
+  cache_replay:
+    enabled: false
+    ttl_seconds: 1200
+    max_entries: 20
+  model_list:
+    chat_only: false
+    include_base: false
+    max_entries: 0
+  model_catalog:
+    disabled_categories:
+      - audio_video
+      - live_realtime
+      - research_agent
+      - tts
+    disabled_models: []
+    disabled_variants: {}
+    enabled_thinking_variants: {}
+    image_defaults:
+      gemini-3-pro-image:
+        aspect_ratio: "1:1"
+      gemini-3.1-flash-lite-image:
+        aspect_ratio: "9:16"
+        image_size: 1K
+      gemini-2.5-flash-image:
+        aspect_ratio: "16:9"
+      gemini-3.1-flash-image:
+        aspect_ratio: "9:16"
+        image_size: 1K
+    enabled_image_variants: {}
 
 paid_model_rules:
   ultra_required:
@@ -32,6 +123,7 @@ paid_model_rules:
   pro_required:
     contains: ["argon", "neon", "image", "imagen", "nano-banana", "gemini-3.1-pro"]
     required_tiers: ["Pro", "Ultra", "Ultra_20X"]
+
 model_defaults:
   drop_unsupported_params: false
   profiles:

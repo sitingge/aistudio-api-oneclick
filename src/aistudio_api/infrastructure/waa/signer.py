@@ -31,9 +31,21 @@ from aistudio_api.infrastructure.utils.logger import get_logger
 from aistudio_api.infrastructure.waa.daemon import (
     LocalSignerProcess,
     get_signer_process,
+    redact_proxy_for_log,
 )
 
 logger = get_logger("waa.signer")
+
+
+def _sanitize_surrogates(text: str) -> str:
+    """将 Python 字符串中的孤立 UTF-16 代理项统一替换为标准 U+FFFD，确保签名摘要与发送正文一致。"""
+    if not text:
+        return text
+    try:
+        text.encode("utf-8")
+        return text
+    except UnicodeEncodeError:
+        return "".join("\ufffd" if 0xD800 <= ord(ch) <= 0xDFFF else ch for ch in text)
 
 
 def extract_content_digest(contents: list[AistudioContent]) -> tuple[str, str]:
@@ -49,7 +61,7 @@ def extract_content_digest(contents: list[AistudioContent]) -> tuple[str, str]:
     for content in contents:
         for part in content.parts:
             if part.file_id is not None:
-                hash_parts.append(str(part.file_id))
+                hash_parts.append(_sanitize_surrogates(str(part.file_id)))
             elif part.inline_data is not None:
                 hash_parts.append(_normalize_standard_base64(str(part.inline_data[1])))
             elif (
@@ -61,7 +73,7 @@ def extract_content_digest(contents: list[AistudioContent]) -> tuple[str, str]:
             ):
                 hash_parts.append("")
             elif part.text is not None:
-                hash_parts.append(str(part.text))
+                hash_parts.append(_sanitize_surrogates(str(part.text)))
             else:
                 hash_parts.append("")
     prompt = " ".join(hash_parts)
@@ -184,27 +196,43 @@ class LocalIpcProofSigner:
                         if changed:
                             logger.warning(
                                 "WAA 签名网络异常，检测到代理切换 (%s -> %s)，自动切换代理并重试: %s",
-                                current_proxy or "直连/TUN",
-                                new_proxy or "直连/TUN",
+                                redact_proxy_for_log(current_proxy),
+                                redact_proxy_for_log(new_proxy),
                                 err_msg,
                             )
                             payload["forceRecreate"] = True
                             continue
-                        # 代理端口未变更，但首次冷启动/代理冷节点握手可能卡死（不消耗模型额度）；
-                        # 主动重启 waa-signer 清理半死连接后原地重试一次，等效于“切代理重建连接”。
-                        logger.warning(
-                            "WAA 签名初始化网络超时/断连（代理 %s 未变更，未消耗模型额度），重启签名进程并重试一次: %s",
-                            current_proxy or "直连/TUN",
-                            err_msg,
-                        )
-                        stop_fn = getattr(self._process, "stop", None)
-                        if callable(stop_fn):
-                            try:
-                                stop_res = stop_fn()
-                                if inspect.isawaitable(stop_res):
-                                    await stop_res
-                            except Exception:
-                                pass
+                        target_proc = getattr(self._process, "_proc", None)
+                        if isinstance(self._process, LocalSignerProcess):
+                            restarted = await self._process.restart_if_idle(
+                                target_proc, min_interval=5.0
+                            )
+                            if restarted:
+                                logger.warning(
+                                    "WAA 签名初始化网络超时/断连（代理 %s 未变更，未消耗模型额度），已安全重启空闲签名进程并重试一次: %s",
+                                    redact_proxy_for_log(current_proxy),
+                                    err_msg,
+                                )
+                            else:
+                                logger.warning(
+                                    "WAA 签名初始化网络超时/断连（代理 %s 未变更），当前存在在途请求或处于重启冷却期，跳过重启整进程，仅重建当前账号 Worker 重试一次: %s",
+                                    redact_proxy_for_log(current_proxy),
+                                    err_msg,
+                                )
+                        else:
+                            logger.warning(
+                                "WAA 签名初始化网络超时/断连（代理 %s 未变更，未消耗模型额度），重启签名进程并重试一次: %s",
+                                redact_proxy_for_log(current_proxy),
+                                err_msg,
+                            )
+                            stop_fn = getattr(self._process, "stop", None)
+                            if callable(stop_fn):
+                                try:
+                                    stop_res = stop_fn()
+                                    if inspect.isawaitable(stop_res):
+                                        await stop_res
+                                except Exception:
+                                    pass
                         await asyncio.sleep(0.3)
                         payload["forceRecreate"] = True
                         continue

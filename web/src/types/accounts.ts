@@ -11,6 +11,8 @@ export interface Account {
   tier?: string
   is_trial?: boolean
   enabled: boolean
+  needs_verification?: boolean
+  verification_reason?: string | null
   group: string
   notes?: string
 }

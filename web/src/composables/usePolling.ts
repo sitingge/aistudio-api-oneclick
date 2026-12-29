@@ -16,14 +16,18 @@ export interface PollingHandle {
   pause: () => void
   /** 恢复轮询 */
   resume: () => void
+  /** 彻底停止并释放轮询（中止在飞请求） */
+  stop: () => void
 }
 
 interface ActiveTask {
-  fn: () => void | Promise<void>
+  fn: (signal: AbortSignal) => void | Promise<void>
   intervalMs: number
   maxBackoffMs: number
   timer?: number
+  controller: AbortController | null
   paused: boolean
+  disposed: boolean
   running: boolean
   failureCount: number
 }
@@ -42,10 +46,11 @@ function setupGlobalVisibilityListener() {
       }
     } else {
       for (const task of activeTasks.values()) {
-        if (!task.paused) {
+        if (!task.paused && !task.disposed) {
           task.failureCount = 0
-          void runTask(task)
-          scheduleNext(task)
+          void runTask(task).then(() => {
+            scheduleNext(task)
+          })
         }
       }
     }
@@ -53,21 +58,29 @@ function setupGlobalVisibilityListener() {
 }
 
 async function runTask(task: ActiveTask) {
-  if (task.running || (typeof document !== 'undefined' && document.hidden)) return
+  if (task.disposed || task.running || (typeof document !== 'undefined' && document.hidden)) return
   task.running = true
+  const controller = new AbortController()
+  task.controller = controller
   try {
-    await task.fn()
-    task.failureCount = 0
+    await task.fn(controller.signal)
+    if (!task.disposed && !controller.signal.aborted) {
+      task.failureCount = 0
+    }
   } catch (err) {
+    if (task.disposed || controller.signal.aborted) return
     task.failureCount++
     console.debug('[usePolling] task execution error (consecutive failures: %d):', task.failureCount, err)
   } finally {
+    if (task.controller === controller) {
+      task.controller = null
+    }
     task.running = false
   }
 }
 
 function scheduleNext(task: ActiveTask) {
-  if (task.timer || task.paused || (typeof document !== 'undefined' && document.hidden)) return
+  if (task.disposed || task.timer || task.paused || (typeof document !== 'undefined' && document.hidden)) return
 
   let delay = task.intervalMs
   if (task.failureCount > 1) {
@@ -76,6 +89,7 @@ function scheduleNext(task: ActiveTask) {
 
   task.timer = window.setTimeout(() => {
     task.timer = undefined
+    if (task.disposed || task.paused) return
     void runTask(task).then(() => {
       scheduleNext(task)
     })
@@ -89,16 +103,30 @@ function stopTaskTimer(task: ActiveTask) {
   }
 }
 
+function disposeTask(taskId: string, task: ActiveTask) {
+  if (task.disposed) return
+  task.disposed = true
+  task.paused = true
+  stopTaskTimer(task)
+  if (task.controller) {
+    task.controller.abort()
+    task.controller = null
+  }
+  if (activeTasks.get(taskId) === task) {
+    activeTasks.delete(taskId)
+  }
+}
+
 let autoKeyCounter = 0
 
 /**
  * 页面可见时周期性调度的统一轮询管理。
- * 支持页面隐藏自动冻结、失败指数退避与销毁自动释放。
+ * 支持页面隐藏自动冻结、失败指数退避、AbortController 中止与销毁彻底释放。
  */
 export function usePolling(
-  fn: () => void | Promise<void>,
+  fn: (signal: AbortSignal) => void | Promise<void>,
   intervalMs: number,
-  options: PollingOptions = {}
+  options: PollingOptions = {},
 ): PollingHandle {
   setupGlobalVisibilityListener()
 
@@ -106,11 +134,19 @@ export function usePolling(
   const immediate = options.immediate !== false
   const maxBackoffMs = options.maxBackoffMs || 60000
 
+  // 同名 key 注册前先彻底停止旧实例，杜绝双实例泄漏与误删
+  const existing = activeTasks.get(taskId)
+  if (existing) {
+    disposeTask(taskId, existing)
+  }
+
   const task: ActiveTask = {
     fn,
     intervalMs,
     maxBackoffMs,
+    controller: null,
     paused: false,
+    disposed: false,
     running: false,
     failureCount: 0,
   }
@@ -128,25 +164,30 @@ export function usePolling(
     }
   }
 
+  const stop = () => {
+    disposeTask(taskId, task)
+  }
+
   const handle: PollingHandle = {
     run: () => {
+      if (task.disposed) return
       void runTask(task)
     },
     pause: () => {
+      if (task.disposed) return
       task.paused = true
       stopTaskTimer(task)
     },
     resume: () => {
+      if (task.disposed) return
       task.paused = false
       task.failureCount = 0
       scheduleNext(task)
     },
+    stop,
   }
 
-  onUnmounted(() => {
-    stopTaskTimer(task)
-    activeTasks.delete(taskId)
-  })
+  onUnmounted(stop)
 
   return handle
 }

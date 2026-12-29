@@ -13,7 +13,9 @@ from aistudio_api.application import api_service_gemini
 from aistudio_api.domain.errors import SessionExpiredError
 
 
-def _make_fake_account(acc_id: str = "acc_u0", cookie_id: str = "cookie_shared", auth_user: str = "0"):
+def _make_fake_account(
+    acc_id: str = "acc_u0", cookie_id: str = "cookie_shared", auth_user: str = "0"
+):
     return SimpleNamespace(
         id=acc_id,
         cookie_id=cookie_id,
@@ -36,7 +38,9 @@ def _reset_throttles():
 
 
 @pytest.mark.asyncio
-async def test_local_sync_changed_does_not_trigger_force_tab(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_local_sync_changed_does_not_trigger_force_tab(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """纯本地同步已经拿到新 Cookie 时，直接原地重试，绝不触发 force_tab=True。"""
     acc = _make_fake_account("acc_1", "cookie_g1")
     fake_svc = SimpleNamespace(
@@ -53,7 +57,10 @@ async def test_local_sync_changed_does_not_trigger_force_tab(monkeypatch: pytest
         return {"ok": True, "needs_login": False, "changed_count": 8}
 
     with (
-        patch("aistudio_api.infrastructure.browser.extension_bridge.is_connected", return_value=True),
+        patch(
+            "aistudio_api.infrastructure.browser.extension_bridge.is_connected",
+            return_value=True,
+        ),
         patch(
             "aistudio_api.infrastructure.browser.extension_bridge.request_refresh",
             new=AsyncMock(side_effect=fake_request_refresh),
@@ -97,7 +104,10 @@ async def test_zero_change_triggers_single_force_tab_recovery_and_respects_15m_c
         return {"ok": True, "needs_login": False, "changed_count": 0}
 
     with (
-        patch("aistudio_api.infrastructure.browser.extension_bridge.is_connected", return_value=True),
+        patch(
+            "aistudio_api.infrastructure.browser.extension_bridge.is_connected",
+            return_value=True,
+        ),
         patch(
             "aistudio_api.infrastructure.browser.extension_bridge.request_refresh",
             new=AsyncMock(side_effect=fake_request_refresh),
@@ -133,7 +143,9 @@ async def test_zero_change_triggers_single_force_tab_recovery_and_respects_15m_c
 
 
 @pytest.mark.asyncio
-async def test_needs_login_never_triggers_force_tab(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_needs_login_never_triggers_force_tab(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """浏览器本身已退出登录（needs_login=True）时，绝不触发 force_tab 刷新。"""
     acc = _make_fake_account("acc_logged_out", "cookie_out")
     fake_svc = SimpleNamespace(
@@ -151,19 +163,22 @@ async def test_needs_login_never_triggers_force_tab(monkeypatch: pytest.MonkeyPa
         return {"ok": True, "needs_login": True, "changed_count": 0}
 
     with (
-        patch("aistudio_api.infrastructure.browser.extension_bridge.is_connected", return_value=True),
+        patch(
+            "aistudio_api.infrastructure.browser.extension_bridge.is_connected",
+            return_value=True,
+        ),
         patch(
             "aistudio_api.infrastructure.browser.extension_bridge.request_refresh",
             new=AsyncMock(side_effect=fake_request_refresh),
         ),
+        pytest.raises(HTTPException),
     ):
-        with pytest.raises(HTTPException):
-            await api_service_gemini.handle_attempt_exception(
-                SessionExpiredError("隔离登录态失效"),
-                attempt=0,
-                model_path="gemini-3.8-flash",
-                normalized_model="gemini-3.8-flash",
-            )
+        await api_service_gemini.handle_attempt_exception(
+            SessionExpiredError("隔离登录态失效"),
+            attempt=0,
+            model_path="gemini-3.8-flash",
+            normalized_model="gemini-3.8-flash",
+        )
 
     assert len(calls) == 1
     assert calls[0]["force_tab"] is False
@@ -207,8 +222,12 @@ async def test_force_tab_never_falls_back_to_unrelated_browser(
     }
 
     monkeypatch.setattr(extension_bridge, "_instances", fake_instances)
-    monkeypatch.setattr(extension_bridge, "_load_instance_records", lambda: fake_records)
-    monkeypatch.setattr(extension_bridge, "load_launcher_prefs", lambda: {"consent": "accepted"})
+    monkeypatch.setattr(
+        extension_bridge, "_load_instance_records", lambda: fake_records
+    )
+    monkeypatch.setattr(
+        extension_bridge, "load_launcher_prefs", lambda: {"consent": "accepted"}
+    )
 
     res = await extension_bridge.request_refresh(
         account_id="acc_edge_owner",
@@ -245,7 +264,10 @@ async def test_local_sync_changed_but_still_401_immediately_escalates_to_force_t
         return {"ok": True, "needs_login": False, "changed_count": 8}
 
     with (
-        patch("aistudio_api.infrastructure.browser.extension_bridge.is_connected", return_value=True),
+        patch(
+            "aistudio_api.infrastructure.browser.extension_bridge.is_connected",
+            return_value=True,
+        ),
         patch(
             "aistudio_api.infrastructure.browser.extension_bridge.request_refresh",
             new=AsyncMock(side_effect=fake_request_refresh),
@@ -302,11 +324,24 @@ async def test_concurrent_chat_and_model_discovery_401_share_single_flight_and_c
         calls.append(kwargs)
         await asyncio.sleep(0.05)
         if kwargs.get("force_tab"):
-            return {"ok": True, "needs_login": False, "changed_count": 4, "updated_count": 4}
-        return {"ok": True, "needs_login": False, "changed_count": 0, "updated_count": 0}
+            return {
+                "ok": True,
+                "needs_login": False,
+                "changed_count": 4,
+                "updated_count": 4,
+            }
+        return {
+            "ok": True,
+            "needs_login": False,
+            "changed_count": 0,
+            "updated_count": 0,
+        }
 
     with (
-        patch("aistudio_api.infrastructure.browser.extension_bridge.is_connected", return_value=True),
+        patch(
+            "aistudio_api.infrastructure.browser.extension_bridge.is_connected",
+            return_value=True,
+        ),
         patch(
             "aistudio_api.infrastructure.browser.extension_bridge.request_refresh",
             new=AsyncMock(side_effect=fake_request_refresh),
@@ -327,8 +362,8 @@ async def test_concurrent_chat_and_model_discovery_401_share_single_flight_and_c
             ),
         )
 
-    # 先拿到锁的一方完成 Stage 1 + Stage 2；等待方进锁后两级冷却都已占用，零重复请求
-    assert [r_chat.recovered, r_models.recovered].count(True) == 1
+    # 先拿到锁的一方完成 Stage 1 + Stage 2；等待方进锁后复用同会话并发续票结果，零重复请求
+    assert r_chat.recovered is True and r_models.recovered is True
     assert len(calls) == 2
     assert [c["force_tab"] for c in calls] == [False, True]
     assert calls[0]["strict_account_binding"] is False
@@ -354,7 +389,7 @@ async def test_manual_clear_cooldown_resets_session_recovery_throttle(
     fake_rotator = SimpleNamespace(
         clear_cooldown=lambda *_a, **_kw: None,
         clear_all_cooldowns=lambda *_a, **_kw: None,
-        get_all_stats=lambda: {},
+        get_all_stats=dict,
     )
     monkeypatch.setattr(runtime_state, "account_service", fake_svc)
     monkeypatch.setattr(runtime_state, "rotator", fake_rotator)
@@ -375,6 +410,3 @@ async def test_manual_clear_cooldown_resets_session_recovery_throttle(
     assert "cookie_manual_grp" not in session_recovery.LAST_LOCAL_SYNC
     assert "cookie_manual_grp" not in session_recovery.LAST_TAB_RECOVERY
     assert "cookie_manual_grp" not in session_recovery.LAST_NEEDS_LOGIN
-
-
-

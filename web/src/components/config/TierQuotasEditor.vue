@@ -242,26 +242,54 @@ function handleDeleteRule(ruleKey: string) {
   emit('update:tierQuotas', next)
 }
 
+function isRuleConfigValue(key: string, val: unknown): val is TierQuotaRule {
+  return (
+    key !== 'default_limit' &&
+    key !== 'default_token_limit' &&
+    val !== null &&
+    typeof val === 'object' &&
+    !Array.isArray(val)
+  )
+}
+
 function handleMoveRule(ruleKey: string, direction: -1 | 1) {
   const next = cloneQuotas()
   const tierObj = (next[selectedTier.value] || {}) as TierQuotaTierConfig
-  const ruleKeys = Object.keys(tierObj).filter(
-    (k) => k !== 'default_limit' && k !== 'default_token_limit' && typeof tierObj[k] === 'object',
-  )
-  const idx = ruleKeys.indexOf(ruleKey)
-  const targetIdx = idx + direction
-  if (idx < 0 || targetIdx < 0 || targetIdx >= ruleKeys.length) return
+  const allEntries = Object.entries(tierObj)
+  const allRuleKeys = allEntries
+    .filter(([k, v]) => isRuleConfigValue(k, v))
+    .map(([k]) => k)
 
-  const temp = ruleKeys[idx]
-  ruleKeys[idx] = ruleKeys[targetIdx]
-  ruleKeys[targetIdx] = temp
+  // 将当前过滤视图中的可见下标映射回原数组的真实下标，避免筛选态错位交换
+  const visibleKeys = currentTierRules.value.map((entry) => entry.key)
+  const visIdx = visibleKeys.indexOf(ruleKey)
+  const visTargetIdx = visIdx + direction
+  if (visIdx < 0 || visTargetIdx < 0 || visTargetIdx >= visibleKeys.length) return
 
+  const realIdx = allRuleKeys.indexOf(visibleKeys[visIdx])
+  const realTargetIdx = allRuleKeys.indexOf(visibleKeys[visTargetIdx])
+  if (realIdx < 0 || realTargetIdx < 0 || realIdx === realTargetIdx) return
+
+  const reorderedRuleKeys = [...allRuleKeys]
+  const temp = reorderedRuleKeys[realIdx]
+  reorderedRuleKeys[realIdx] = reorderedRuleKeys[realTargetIdx]
+  reorderedRuleKeys[realTargetIdx] = temp
+
+  // 保留 tierObj 中的全部自定义标量/非规则键，同时浅拷贝保留每条规则的全部自定义字段
   const rebuilt: TierQuotaTierConfig = {}
-  for (const rk of ruleKeys) {
-    rebuilt[rk] = tierObj[rk]
+  let ruleCursor = 0
+  for (const [origKey, origVal] of allEntries) {
+    if (isRuleConfigValue(origKey, origVal)) {
+      const nextKey = reorderedRuleKeys[ruleCursor++]
+      const ruleVal = tierObj[nextKey]
+      rebuilt[nextKey] =
+        ruleVal && typeof ruleVal === 'object' && !Array.isArray(ruleVal)
+          ? { ...(ruleVal as TierQuotaRule) }
+          : ruleVal
+    } else {
+      rebuilt[origKey] = origVal
+    }
   }
-  if (tierObj.default_limit !== undefined) rebuilt.default_limit = tierObj.default_limit
-  if (tierObj.default_token_limit !== undefined) rebuilt.default_token_limit = tierObj.default_token_limit
   next[selectedTier.value] = rebuilt
   emit('update:tierQuotas', next)
 }

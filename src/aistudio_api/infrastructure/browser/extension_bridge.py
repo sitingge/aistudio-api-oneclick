@@ -21,12 +21,15 @@ import secrets
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from collections import deque
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from aistudio_api.infrastructure.utils.common import atomic_write_json, redact_proxy_url
 from aistudio_api.infrastructure.utils.logger import get_logger
 
 if TYPE_CHECKING:
@@ -41,6 +44,10 @@ _PREFS_FILENAME = "launcher_prefs.json"
 _INSTANCES_FILENAME = "browser_instances.json"
 _PENDING_RELOAD_FILENAME = "pending_ext_reload.json"
 _SERVER_BOOT_ID = f"boot_{uuid.uuid4().hex[:10]}"
+_MAX_INSTANCES = 64
+_INSTANCE_OFFLINE_TTL_SECONDS = 300.0
+_MAX_AUTO_RELOAD_TRACKED = 256
+_STORAGE_LOCK = threading.RLock()
 
 _state: dict[str, Any] = {
     "last_seen_at": None,
@@ -81,29 +88,27 @@ def _pending_reload_path() -> Path:
 
 def load_launcher_prefs() -> dict[str, Any]:
     """读取启动确认、浏览器偏好、禁用自动拉起列表与浏览器别名。"""
-    path = _prefs_path()
-    if not path.is_file():
-        return {}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+    with _STORAGE_LOCK:
+        path = _prefs_path()
+        if not path.is_file():
+            return {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
 
 
 def save_launcher_prefs(prefs: dict[str, Any]) -> dict[str, Any]:
     """保存用户偏好到 data/launcher_prefs.json。"""
-    path = _prefs_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    current = load_launcher_prefs()
-    merged = {**current, **prefs, "extension_id": EXTENSION_ID}
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(
-        json.dumps(merged, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
-    tmp.replace(path)
-    _consent_cache["mtime"] = -1.0
-    return merged
+    with _STORAGE_LOCK:
+        path = _prefs_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        current = load_launcher_prefs()
+        merged = {**current, **prefs, "extension_id": EXTENSION_ID}
+        atomic_write_json(path, merged, mode=0o600)
+        _consent_cache["mtime"] = -1.0
+        return merged
 
 
 def _get_cached_consent_state() -> tuple[str | None, set[str]]:
@@ -142,11 +147,15 @@ def _maybe_auto_activate_consent(
     consent, declined_instances = _get_cached_consent_state()
     if consent == "accepted":
         return
-    if consent == "declined":
+    if (
+        consent == "declined"
+        and not explicit_action
+        and clean_iid
+        and clean_iid in declined_instances
+    ):
         # 如果用户刚刚在控制台手动点过「切换为手动导入模式」，对当时已经在线的旧实例不立刻翻回；
         # 一旦有新装扩展接入（新 instance_id）或在扩展弹窗主动触发同步/导入，即刻自动激活扩展模式。
-        if not explicit_action and clean_iid and clean_iid in declined_instances:
-            return
+        return
     with contextlib.suppress(Exception):
         save_launcher_prefs({"consent": "accepted", "declined_instances": []})
         logger.info(
@@ -179,24 +188,22 @@ def set_extension_consent(consent: str) -> dict[str, Any]:
 
 
 def _load_instance_records() -> dict[str, dict[str, Any]]:
-    path = _instances_path()
-    if not path.is_file():
-        return {}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+    with _STORAGE_LOCK:
+        path = _instances_path()
+        if not path.is_file():
+            return {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
 
 
 def _save_instance_records(records: dict[str, dict[str, Any]]) -> None:
-    path = _instances_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(
-        json.dumps(records, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
-    tmp.replace(path)
+    with _STORAGE_LOCK:
+        path = _instances_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(path, records, mode=0o600)
 
 
 def _record_instance_binding(
@@ -209,43 +216,74 @@ def _record_instance_binding(
     anchor: str,
 ) -> None:
     iid = (instance_id or "default").strip() or "default"
-    records = _load_instance_records()
-    cur = dict(records.get(iid) or {})
-    prev_cids = set(cur.get("cookie_ids") or [])
-    prev_aids = set(cur.get("account_ids") or [])
-    prev_anchors = set(cur.get("anchors") or [])
-    if cookie_ids:
-        prev_cids.update(c for c in cookie_ids if c)
-    if account_ids:
-        prev_aids.update(a for a in account_ids if a)
-    if anchor:
-        prev_anchors.add(anchor)
-    cur.update(
-        {
-            "instance_id": iid,
-            "browser_hint": browser_hint or cur.get("browser_hint") or "edge",
-            "browser_label": browser_label or cur.get("browser_label") or "浏览器",
-            "cookie_ids": sorted(prev_cids),
-            "account_ids": sorted(prev_aids),
-            "anchors": sorted(prev_anchors),
-            "last_sync_at": time.time(),
-        }
-    )
-    records[iid] = cur
-    # 新版独立浏览器实例上线后，从历史遗留的 "default" 占位记录中清理已归属的账号与凭据组
-    if iid != "default" and isinstance(records.get("default"), dict):
-        legacy = records["default"]
-        rem_cids = [c for c in (legacy.get("cookie_ids") or []) if c not in prev_cids]
-        rem_aids = [a for a in (legacy.get("account_ids") or []) if a not in prev_aids]
-        rem_ancs = [x for x in (legacy.get("anchors") or []) if x not in prev_anchors]
-        if rem_cids or rem_aids:
-            legacy["cookie_ids"] = rem_cids
-            legacy["account_ids"] = rem_aids
-            legacy["anchors"] = rem_ancs
-        else:
-            records.pop("default", None)
-    with contextlib.suppress(Exception):
-        _save_instance_records(records)
+    with _STORAGE_LOCK:
+        records = _load_instance_records()
+        cur = dict(records.get(iid) or {})
+        prev_cids = set(cur.get("cookie_ids") or [])
+        prev_aids = set(cur.get("account_ids") or [])
+        prev_anchors = set(cur.get("anchors") or [])
+        if cookie_ids:
+            prev_cids.update(c for c in cookie_ids if c)
+        if account_ids:
+            prev_aids.update(a for a in account_ids if a)
+        if anchor:
+            prev_anchors.add(anchor)
+        cur.update(
+            {
+                "instance_id": iid,
+                "browser_hint": browser_hint or cur.get("browser_hint") or "edge",
+                "browser_label": browser_label or cur.get("browser_label") or "浏览器",
+                "cookie_ids": sorted(prev_cids),
+                "account_ids": sorted(prev_aids),
+                "anchors": sorted(prev_anchors),
+                "last_sync_at": time.time(),
+            }
+        )
+        records[iid] = cur
+        # 新版独立浏览器实例上线后，从历史遗留的 "default" 占位记录中清理已归属的账号与凭据组
+        if iid != "default" and isinstance(records.get("default"), dict):
+            legacy = records["default"]
+            rem_cids = [
+                c for c in (legacy.get("cookie_ids") or []) if c not in prev_cids
+            ]
+            rem_aids = [
+                a for a in (legacy.get("account_ids") or []) if a not in prev_aids
+            ]
+            rem_ancs = [
+                x for x in (legacy.get("anchors") or []) if x not in prev_anchors
+            ]
+            if rem_cids or rem_aids:
+                legacy["cookie_ids"] = rem_cids
+                legacy["account_ids"] = rem_aids
+                legacy["anchors"] = rem_ancs
+            else:
+                records.pop("default", None)
+        with contextlib.suppress(Exception):
+            _save_instance_records(records)
+
+
+def _prune_instances_if_needed(*, exclude_iid: str | None = None) -> None:
+    """淘汰超时离线实例并在超容量时驱逐最久未见的实例，防止 _instances 无界增长。"""
+    now = time.time()
+    stale_keys = [
+        k
+        for k, v in _instances.items()
+        if k != exclude_iid
+        and isinstance(v.get("last_seen_at"), (int, float))
+        and (now - float(v["last_seen_at"])) > _INSTANCE_OFFLINE_TTL_SECONDS
+    ]
+    for k in stale_keys:
+        _instances.pop(k, None)
+
+    while len(_instances) >= _MAX_INSTANCES:
+        evict_key = min(
+            (k for k in _instances if k != exclude_iid),
+            key=lambda k: float(_instances[k].get("last_seen_at") or 0.0),
+            default=None,
+        )
+        if evict_key is None:
+            break
+        _instances.pop(evict_key, None)
 
 
 def _ensure_instance(
@@ -259,6 +297,7 @@ def _ensure_instance(
     iid = (instance_id or "default").strip() or "default"
     inst = _instances.get(iid)
     if inst is None:
+        _prune_instances_if_needed(exclude_iid=iid)
         inst = {
             "instance_id": iid,
             "last_seen_at": None,
@@ -268,7 +307,6 @@ def _ensure_instance(
             "is_local": False,
             "pending_command": None,
             "pending_commands": deque(maxlen=32),
-            "pending_password_sync": None,
             "pending_reload": None,
             "config_updated": False,
             "wait_event": asyncio.Event(),
@@ -323,12 +361,6 @@ def notify_config_changed() -> None:
             ev.set()
 
 
-def broadcast_password_sync(new_password: str) -> int:
-    """已废弃：扩展已改为仅限本机直连免密通信，不再向扩展同步管理密码。"""
-    _ = new_password
-    return 0
-
-
 def mark_pending_post_update_reload() -> dict[str, Any]:
     """在线更新包含扩展变更时落盘标记，重启后旧版扩展首次连接时自动触发一次热重载。"""
     bundled = get_bundled_extension_versions()
@@ -339,65 +371,64 @@ def mark_pending_post_update_reload() -> dict[str, Any]:
         "versions": bundled,
         "reloaded": [],
     }
-    _auto_reload_dispatched.clear()
-    path = _pending_reload_path()
-    with contextlib.suppress(Exception):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-        )
-        tmp.replace(path)
+    with _STORAGE_LOCK:
+        _auto_reload_dispatched.clear()
+        path = _pending_reload_path()
+        with contextlib.suppress(Exception):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_json(path, payload, mode=0o600)
     return payload
 
 
 def _maybe_pop_post_update_reload(inst: dict[str, Any]) -> dict[str, Any] | None:
     """检查更新后自动刷新标记：对每个 (instance_id, target_version) 最多下发一次，严防死循环。"""
-    path = _pending_reload_path()
-    if not path.is_file():
-        return None
-    consent, _ = _get_cached_consent_state()
-    if consent != "accepted":
-        return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return None
-    if not isinstance(data, dict):
-        return None
-    now = time.time()
-    expires_at = float(data.get("expires_at") or 0.0)
-    if now > expires_at:
-        with contextlib.suppress(OSError):
-            path.unlink()
-        return None
+    with _STORAGE_LOCK:
+        path = _pending_reload_path()
+        if not path.is_file():
+            return None
+        consent, _ = _get_cached_consent_state()
+        if consent != "accepted":
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+        now = time.time()
+        expires_at = float(data.get("expires_at") or 0.0)
+        if now > expires_at:
+            with contextlib.suppress(OSError):
+                path.unlink()
+            return None
 
-    versions = data.get("versions") if isinstance(data.get("versions"), dict) else {}
-    hint = str(inst.get("browser_hint") or "").strip().lower()
-    expected_ver = str(
-        (versions.get("firefox") if hint == "firefox" else versions.get("chromium"))
-        or ""
-    ).strip()
-    installed_ver = str(inst.get("extension_version") or "").strip()
-    iid = str(inst.get("instance_id") or "default").strip() or "default"
-    if not expected_ver or not installed_ver or installed_ver == expected_ver:
-        return None
-
-    pair = (iid, expected_ver)
-    token = f"{iid}:{expected_ver}"
-    reloaded_list = [str(x) for x in (data.get("reloaded") or []) if x]
-    if pair in _auto_reload_dispatched or token in reloaded_list:
-        return None
-
-    _auto_reload_dispatched.add(pair)
-    reloaded_list.append(token)
-    data["reloaded"] = reloaded_list[-64:]
-    with contextlib.suppress(Exception):
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(
-            json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        raw_versions = data.get("versions")
+        versions: dict[str, Any] = (
+            raw_versions if isinstance(raw_versions, dict) else {}
         )
-        tmp.replace(path)
+        hint = str(inst.get("browser_hint") or "").strip().lower()
+        expected_ver = str(
+            (versions.get("firefox") if hint == "firefox" else versions.get("chromium"))
+            or ""
+        ).strip()
+        installed_ver = str(inst.get("extension_version") or "").strip()
+        iid = str(inst.get("instance_id") or "default").strip() or "default"
+        if not expected_ver or not installed_ver or installed_ver == expected_ver:
+            return None
+
+        pair = (iid, expected_ver)
+        token = f"{iid}:{expected_ver}"
+        reloaded_list = [str(x) for x in (data.get("reloaded") or []) if x]
+        if pair in _auto_reload_dispatched or token in reloaded_list:
+            return None
+
+        if len(_auto_reload_dispatched) >= _MAX_AUTO_RELOAD_TRACKED:
+            _auto_reload_dispatched.clear()
+        _auto_reload_dispatched.add(pair)
+        reloaded_list.append(token)
+        data["reloaded"] = reloaded_list[-64:]
+        with contextlib.suppress(Exception):
+            atomic_write_json(path, data, mode=0o600)
 
     logger.info(
         "检测到更新后旧版扩展接入（%s / %s: v%s -> v%s），已自动下发一次热重载指令",
@@ -549,9 +580,16 @@ def _sync_firefox_permanent_extension_files(
             # 先验证源 XPI 完整可读，再原子替换，避免写入残缺包
             with zipfile.ZipFile(src_xpi, "r") as zf:
                 zf.read("manifest.json")
-            tmp_path = dst_path.with_suffix(".xpi.tmp")
-            shutil.copy2(src_xpi, tmp_path)
-            tmp_path.replace(dst_path)
+            tmp_path = dst_path.with_name(
+                f".{dst_path.name}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp"
+            )
+            try:
+                shutil.copy2(src_xpi, tmp_path)
+                tmp_path.replace(dst_path)
+            except Exception:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink()
+                raise
             updated += 1
         elif kind == "dir":
             if not (src_dir / "manifest.json").is_file():
@@ -580,18 +618,17 @@ def _sync_firefox_permanent_extension_files(
 
 def open_firefox_debug_page(profile_dir: str | None = None) -> dict[str, Any]:
     """在本机 Firefox 中打开 about:debugging#/runtime/this-firefox 方便标准版火狐用户点「重新载入」。"""
-    exe = find_real_browser_executable("firefox")
-    if not exe or not Path(exe).stem.lower().startswith("firefox"):
+    try:
+        safe_profile = _validate_safe_profile_dir(profile_dir)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+
+    exe, family = find_real_browser_executable("firefox", strict=True)
+    if not exe or family != "firefox":
         return {
             "ok": False,
             "error": "未在本机找到 Mozilla Firefox 可执行文件，请手动打开 about:debugging#/runtime/this-firefox",
         }
-    safe_profile: str | None = None
-    if profile_dir:
-        try:
-            safe_profile = _validate_safe_profile_dir(profile_dir)
-        except ValueError:
-            safe_profile = None
     debug_url = "about:debugging#/runtime/this-firefox"
     args = [exe]
     if safe_profile:
@@ -605,7 +642,9 @@ def open_firefox_debug_page(profile_dir: str | None = None) -> dict[str, Any]:
         )
     except Exception as exc:
         return {"ok": False, "error": f"打开 Firefox 调试页失败：{exc}"}
-    manifest_path = str((_resolve_project_root() / "extension-firefox" / "manifest.json").resolve())
+    manifest_path = str(
+        (_resolve_project_root() / "extension-firefox" / "manifest.json").resolve()
+    )
     return {
         "ok": True,
         "browser_exe": exe,
@@ -632,9 +671,14 @@ def restart_browser_for_legacy_extension(
     if hint not in ("edge", "chrome", "chromium", "firefox"):
         return {"ok": False, "error": f"暂不支持自动重启浏览器类型：{hint or '未知'}"}
 
+    try:
+        safe_profile = _validate_safe_profile_dir(profile_dir)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+
     ff_targets: list[tuple[str, Path, Path, str]] = []
     if hint == "firefox":
-        ff_targets = _find_firefox_permanent_install_targets(profile_dir)
+        ff_targets = _find_firefox_permanent_install_targets(safe_profile)
         if not ff_targets:
             return {
                 "ok": False,
@@ -646,21 +690,18 @@ def restart_browser_for_legacy_extension(
                 ),
             }
 
-    exe_pref = "firefox" if hint == "firefox" else ("edge" if hint == "edge" else "chrome")
-    exe = find_real_browser_executable(exe_pref)
-    if not exe:
+    exe_pref = (
+        "firefox" if hint == "firefox" else ("edge" if hint == "edge" else "chrome")
+    )
+    exe, family = find_real_browser_executable(exe_pref, strict=True)
+    if not exe or family != exe_pref:
         return {"ok": False, "error": f"未在本机找到 {hint} 浏览器可执行文件"}
-    if hint == "firefox" and not Path(exe).stem.lower().startswith("firefox"):
-        return {"ok": False, "error": "未在本机找到 Mozilla Firefox 可执行文件"}
 
-    safe_profile: str | None = None
-    if profile_dir:
-        try:
-            safe_profile = _validate_safe_profile_dir(profile_dir)
-        except ValueError:
-            safe_profile = None
-
-    proc_name = "firefox" if hint == "firefox" else ("msedge" if hint == "edge" else "chrome")
+    proc_name = (
+        "firefox"
+        if family == "firefox"
+        else ("msedge" if family == "edge" else "chrome")
+    )
     exited_cleanly = False
 
     try:
@@ -693,7 +734,9 @@ def restart_browser_for_legacy_extension(
                         timeout=6,
                     )
                 for _ in range(25):
-                    chk = subprocess.run(["pgrep", "-x", "firefox"], capture_output=True)
+                    chk = subprocess.run(
+                        ["pgrep", "-x", "firefox"], capture_output=True
+                    )
                     if chk.returncode != 0:
                         exited_cleanly = True
                         break
@@ -713,7 +756,9 @@ def restart_browser_for_legacy_extension(
                     time.sleep(0.2)
         else:
             linux_bin = Path(exe).name
-            subprocess.run(["pkill", "-TERM", "-x", linux_bin], capture_output=True, timeout=5)
+            subprocess.run(
+                ["pkill", "-TERM", "-x", linux_bin], capture_output=True, timeout=5
+            )
             for _ in range(25):
                 chk = subprocess.run(["pgrep", "-x", linux_bin], capture_output=True)
                 if chk.returncode != 0:
@@ -739,10 +784,13 @@ def restart_browser_for_legacy_extension(
         try:
             updated_ff_count = _sync_firefox_permanent_extension_files(ff_targets)
         except Exception as exc:
-            return {"ok": False, "error": f"Firefox 已关闭，但更新本地 XPI 扩展包失败：{exc}"}
+            return {
+                "ok": False,
+                "error": f"Firefox 已关闭，但更新本地 XPI 扩展包失败：{exc}",
+            }
 
     # 重新拉起浏览器并恢复上次全部标签页，此时浏览器会从磁盘全新加载最新扩展
-    if hint == "firefox":
+    if family == "firefox":
         launch_args = [exe]
         if safe_profile:
             launch_args.extend(["-P", safe_profile])
@@ -959,7 +1007,9 @@ def get_status() -> dict[str, Any]:
         expected_ver = bundled["firefox"] if hint == "firefox" else bundled["chromium"]
         installed_ver = str(item.get("extension_version") or "").strip() or None
         is_mismatch = bool(
-            extension_enabled_by_consent and expected_ver and installed_ver != expected_ver
+            extension_enabled_by_consent
+            and expected_ver
+            and installed_ver != expected_ver
         )
         enriched = {
             **item,
@@ -972,7 +1022,9 @@ def get_status() -> dict[str, Any]:
             ff_mode: str | None = None
             ff_profile: str | None = None
             if hint == "firefox":
-                ff_mode, ff_profile = _detect_firefox_install_mode(item.get("instance_id"))
+                ff_mode, ff_profile = _detect_firefox_install_mode(
+                    item.get("instance_id")
+                )
             can_restart = (not supports_auto) and (
                 hint in ("edge", "chrome", "chromium")
                 or (hint == "firefox" and ff_mode == "permanent")
@@ -986,7 +1038,9 @@ def get_status() -> dict[str, Any]:
                     "installed_version": installed_ver,
                     "expected_version": expected_ver,
                     "extensions_page_url": _extensions_manage_url(hint),
-                    "extension_dir": "extension-firefox" if hint == "firefox" else "extension",
+                    "extension_dir": "extension-firefox"
+                    if hint == "firefox"
+                    else "extension",
                     "supports_auto_reload": supports_auto,
                     "can_restart_browser": can_restart,
                     "firefox_install_mode": ff_mode,
@@ -1012,11 +1066,15 @@ def get_status() -> dict[str, Any]:
                 {
                     "instance_id": "default",
                     "browser_hint": hint or "chrome",
-                    "browser_label": "Mozilla Firefox" if hint == "firefox" else "浏览器",
+                    "browser_label": "Mozilla Firefox"
+                    if hint == "firefox"
+                    else "浏览器",
                     "installed_version": installed_ver,
                     "expected_version": expected_ver,
                     "extensions_page_url": _extensions_manage_url(hint),
-                    "extension_dir": "extension-firefox" if hint == "firefox" else "extension",
+                    "extension_dir": "extension-firefox"
+                    if hint == "firefox"
+                    else "extension",
                     "supports_auto_reload": supports_auto,
                     "can_restart_browser": can_restart,
                     "firefox_install_mode": ff_mode,
@@ -1264,13 +1322,17 @@ async def sync_pool_cookies_only(
     }
     check = check_login_cookies(cookie_dict)
     if not check.get("ok"):
+        raw_missing = check.get("missing")
+        missing_names = (
+            [str(x) for x in raw_missing] if isinstance(raw_missing, list) else []
+        )
         res = {
             "ok": False,
             "logged_in": False,
             "needs_login": True,
             "update_only": True,
             "updated_count": 0,
-            "error": "缺少核心登录 Cookie: " + "、".join(check.get("missing") or []),
+            "error": "缺少核心登录 Cookie: " + "、".join(missing_names),
         }
         _resolve_pending(request_id, res)
         return res
@@ -1325,17 +1387,83 @@ async def sync_pool_cookies_only(
 
     def _normalize_emails_map(raw_map: object) -> dict[str, str]:
         out: dict[str, str] = {}
+        conflicts: set[str] = set()
         if isinstance(raw_map, dict):
             for u_idx, em in raw_map.items():
                 if not isinstance(em, str):
                     continue
                 clean_em = em.strip().lower()
-                if clean_em and "@" in clean_em:
-                    out[clean_em] = str(u_idx).strip() or "0"
+                clean_u = str(u_idx).strip()
+                if not (clean_em and "@" in clean_em and clean_u.isdigit()):
+                    continue
+                if clean_em in out and out[clean_em] != clean_u:
+                    conflicts.add(clean_em)
+                    continue
+                out[clean_em] = clean_u
+        for bad_em in conflicts:
+            logger.warning(
+                "检测到邮箱映射中同一邮箱对应多个槽位，已忽略冲突项防误覆盖: email=%s",
+                bad_em,
+            )
+            out.pop(bad_em, None)
         return out
+
+    def _plan_conflict_free_slot_updates(
+        candidates: list[Any],
+        email_map: dict[str, str],
+        *,
+        existing_group_accounts: list[Any] | None = None,
+    ) -> dict[str, str]:
+        """计算同会话内无冲突的 auth_user 修正计划，严禁将两个账号同时写为 u/0。"""
+        if not candidates or not email_map:
+            return {}
+        scope_map: dict[str, Any] = {acc.id: acc for acc in candidates}
+        for acc in existing_group_accounts or []:
+            scope_map.setdefault(acc.id, acc)
+        final_slots: dict[str, str] = {}
+        desired: dict[str, str] = {}
+        for aid, acc in scope_map.items():
+            acc_email = (acc.email or "").strip().lower()
+            cur_u = str(acc.auth_user or "0").strip() or "0"
+            if aid in {c.id for c in candidates} and acc_email in email_map:
+                new_u = email_map[acc_email]
+                desired[aid] = new_u
+                final_slots[aid] = new_u
+            else:
+                final_slots[aid] = cur_u
+        slot_owners: dict[str, list[str]] = {}
+        for aid, slot in final_slots.items():
+            slot_owners.setdefault(slot, []).append(aid)
+        updates: dict[str, str] = {}
+        for aid, new_u in desired.items():
+            owners = slot_owners.get(new_u, [])
+            if len(owners) > 1:
+                logger.warning(
+                    "跳过存在冲突的 auth_user 写入（避免多账号挤占同一槽位 u/%s）: account_ids=%s",
+                    new_u,
+                    ",".join(owners),
+                )
+                continue
+            updates[aid] = new_u
+        return updates
 
     email_to_auth_user = _normalize_emails_map(emails_map)
     matched_via_email = False
+
+    # 若会话锚点已命中多个账号，但同组内存在重复 auth_user（例如均被误写成 u/0）：
+    # 手动同步（非被动）且浏览器未随包上报 emails_map 时，主动探测一次邮箱映射以自动修复槽位。
+    if (
+        matched_accounts
+        and not email_to_auth_user
+        and not is_passive_reason
+        and len({str(a.auth_user or "0").strip() or "0" for a in matched_accounts})
+        < len(matched_accounts)
+    ):
+        try:
+            probed_map = await probe_account_emails_map(cookie_dict, auth_user="0")
+        except Exception:
+            probed_map = {}
+        email_to_auth_user = _normalize_emails_map(probed_map)
 
     # 第二优先级：当浏览器 SAPISID/SID 登录锚点发生变化时（可能是重新登录同一账号，也可能是换登了别的 Google 账号），
     # 必须先核对邮箱确认是同一个号再更新，绝不能盲按 bound_aids 覆盖原号 Cookie 导致串号！
@@ -1427,7 +1555,6 @@ async def sync_pool_cookies_only(
     changed_ids: list[str] = []
     seen_targets: set[str] = set()
     matched_cookie_ids: set[str] = set()
-    updated_auth_users: dict[str, str] = {}
 
     # 若会话锚点已变更并通过邮箱匹配到部分或全部重登账号：
     # 必须将其拆入全新 cookie_id 凭据组、更新各自的 auth_user，并关闭兄弟扩散，
@@ -1438,21 +1565,49 @@ async def sync_pool_cookies_only(
     if new_session_cid:
         matched_cookie_ids.add(new_session_cid)
 
+    update_identity = getattr(service, "update_account_identity", None)
+    if matched_via_email:
+        planned_slots = _plan_conflict_free_slot_updates(
+            matched_accounts, email_to_auth_user
+        )
+    else:
+        matched_cids = {acc.cookie_id for acc in matched_accounts if acc.cookie_id}
+        group_siblings = [
+            acc
+            for acc in existing_accounts
+            if acc.cookie_id and acc.cookie_id in matched_cids
+        ]
+        planned_slots = _plan_conflict_free_slot_updates(
+            matched_accounts,
+            email_to_auth_user,
+            existing_group_accounts=group_siblings,
+        )
+
+    # 先统一应用所有无冲突的 auth_user 槽位修复，防止下面 sibling Cookie 扩散把兄弟账号提前加入 seen_targets 而漏修槽位！
+    if not matched_via_email and callable(update_identity):
+        for acc in matched_accounts:
+            new_u_idx = planned_slots.get(acc.id)
+            cur_u_idx = str(acc.auth_user or "0").strip() or "0"
+            if new_u_idx is not None and new_u_idx != cur_u_idx:
+                update_identity(acc.id, auth_user=new_u_idx)
+                logger.info(
+                    "扩展同步已按邮箱映射自动修正账号槽位: account=%s, u/%s -> u/%s",
+                    acc.id,
+                    cur_u_idx,
+                    new_u_idx,
+                )
+
     for acc in matched_accounts:
         if acc.id in seen_targets:
             continue
         if matched_via_email:
-            acc_email = (acc.email or "").strip().lower()
-            new_u_idx = email_to_auth_user.get(acc_email)
-            update_identity = getattr(service, "update_account_identity", None)
+            new_u_idx = planned_slots.get(acc.id)
             if callable(update_identity):
                 update_identity(
                     acc.id,
                     auth_user=new_u_idx if new_u_idx is not None else acc.auth_user,
                     cookie_id=new_session_cid,
                 )
-            if new_u_idx is not None:
-                updated_auth_users[acc.id] = new_u_idx
             changed = service.update_account_cookies(
                 account_id=acc.id,
                 new_cookies=cookie_dict,
@@ -1484,13 +1639,19 @@ async def sync_pool_cookies_only(
         and client.session is not None
         and client.session.active_context is not None
     ):
-        active_file = str(client.session.active_context.auth_file or "")
-        for aid in all_synced_ids:
-            if aid in active_file:
-                client.session.active_context.cookies.update(cookie_dict)
-                if aid in updated_auth_users:
-                    client.session.active_context.auth_user = updated_auth_users[aid]
-                break
+        active_file = str(client.session.active_context.auth_file or "").strip()
+        if active_file:
+            active_resolved = Path(active_file).resolve()
+            for aid in all_synced_ids:
+                auth_path = service.get_account_auth_path(aid)
+                if (
+                    auth_path is not None
+                    and Path(auth_path).resolve() == active_resolved
+                ):
+                    await client.session.transition_to_account(
+                        str(auth_path), force_refresh=True
+                    )
+                    break
 
     # 同步 Cookie 仅解除「登录态失效」隔离，严格保留当日 429 额度冷却与滴流态，防止已耗尽额度的账号被重复撞 429
     if runtime_state.rotator is not None:
@@ -1561,6 +1722,8 @@ async def import_all_from_extension(
     browser_hint: str | None = None,
     instance_id: str | None = None,
     browser_label: str | None = None,
+    emails_map: dict[str, str] | None = None,
+    emails_map_store_index: int | None = None,
 ) -> dict[str, Any]:
     """一键导入当前真实浏览器中全部已登录的 Google PG Cookie（支持 u/0..u/N 多登自动识别）。"""
     import secrets
@@ -1626,7 +1789,7 @@ async def import_all_from_extension(
 
     from aistudio_api.config import settings
 
-    proxy_url = settings.proxy_url
+    proxy_url = redact_proxy_url(settings.proxy_url)
     proxy_label = proxy_url or "直连/TUN"
 
     for store_idx, block in enumerate(raw_stores, start=1):
@@ -1649,9 +1812,21 @@ async def import_all_from_extension(
             last_anchor = anchor
 
         probe_error: str | None = None
+        target_fb_idx = (
+            emails_map_store_index
+            if emails_map_store_index is not None
+            else 0
+        )
+        store_fallback_map = (
+            emails_map
+            if isinstance(emails_map, dict) and (store_idx - 1) == target_fb_idx
+            else None
+        )
         try:
             probed = await probe_google_accounts_infinite(
-                cookie_dict, max_fails_in_a_row=3
+                cookie_dict,
+                max_fails_in_a_row=3,
+                fallback_emails_map=store_fallback_map,
             )
         except Exception as exc:
             probed = []
@@ -1701,6 +1876,7 @@ async def import_all_from_extension(
         used_cookie_ids.add(cid)
 
         if probed:
+            seen_matched_ids: set[str] = set()
             for item in probed:
                 u_idx = str(item.get("auth_user") or "0")
                 email = str(item.get("email") or "").strip().lower() or None
@@ -1708,18 +1884,25 @@ async def import_all_from_extension(
 
                 matched = None
                 if email and (email, u_idx) in email_map:
-                    matched = email_map[(email, u_idx)]
-                elif email and email in email_only_map:
-                    matched = email_only_map[email]
-                elif anchor and anchor in anchor_map:
+                    cand = email_map[(email, u_idx)]
+                    if cand.id not in seen_matched_ids:
+                        matched = cand
+                if matched is None and email and email in email_only_map:
+                    cand = email_only_map[email]
+                    if cand.id not in seen_matched_ids:
+                        matched = cand
+                if matched is None and anchor and anchor in anchor_map:
                     matched = next(
                         (
                             a
                             for a in anchor_map[anchor]
-                            if str(a.auth_user or "0") == u_idx
+                            if a.id not in seen_matched_ids
+                            and str(a.auth_user or "0") == u_idx
                         ),
                         None,
                     )
+                if matched is not None:
+                    seen_matched_ids.add(matched.id)
 
                 if matched is not None:
                     # 统一归入当前会话 cid 并同步最新 auth_user，且关闭兄弟扩散以防覆盖未重登的旧同组账号
@@ -1779,7 +1962,9 @@ async def import_all_from_extension(
                     )
                     if runtime_state.rotator is not None:
                         runtime_state.rotator.add_account(meta.id)
-                        runtime_state.rotator.clear_cooldown(meta.id, preserve_drip=True)
+                        runtime_state.rotator.clear_cooldown(
+                            meta.id, preserve_drip=True
+                        )
                     cookie_keepalive.record_account(
                         meta.id, ok=True, changed=True, status=200, note="一键导入新增"
                     )
@@ -1851,8 +2036,17 @@ async def import_all_from_extension(
         and client is not None
         and client.session is not None
     ):
+        from aistudio_api.application.account_orchestrator import (
+            activate_account_locked,
+        )
+
         with contextlib.suppress(Exception):
-            await service.activate_account(str(imported_rows[0]["id"]), client.session)
+            await activate_account_locked(
+                str(imported_rows[0]["id"]),
+                account_svc=service,
+                session=client.session,
+                require_enabled=True,
+            )
 
     if not imported_rows:
         res = {
@@ -1986,7 +2180,7 @@ async def request_refresh(
             )
             if callable(get_apath):
                 apath = get_apath(account_id)
-                if apath is not None:
+                if isinstance(apath, (str, Path)):
                     acc_anchor = compute_session_anchor(
                         load_cookies_from_auth_file(apath)
                     )
@@ -2019,7 +2213,9 @@ async def request_refresh(
         elif enforce_owner_only:
             return {
                 "ok": False,
-                "via": "owner_browser_offline" if matched_iids else "external_manual_account",
+                "via": "owner_browser_offline"
+                if matched_iids
+                else "external_manual_account",
                 "needs_login": False,
                 "error": (
                     "该账号所属的浏览器当前未运行或未连接扩展，已跳过后台刷新（绝不会在其他浏览器中操作）"
@@ -2066,7 +2262,7 @@ async def request_refresh(
         if not fut.done():
             fut.cancel()
     timed_out_rids: set[str] = set()
-    for rid, fut in zip(fut_rids, futs):
+    for rid, fut in zip(fut_rids, futs, strict=False):
         if fut in pending:
             _pending_futures.pop(rid, None)
             timed_out_rids.add(rid)
@@ -2090,10 +2286,8 @@ async def request_refresh(
 
     results: list[object] = []
     for fut in done:
-        try:
+        with contextlib.suppress(BaseException):
             results.append(fut.result())
-        except BaseException:
-            pass
 
     if not results and timed_out_count > 0:
         return {
@@ -2325,10 +2519,26 @@ def _read_firefox_profile_instance_ids(profile_path: Path) -> list[str]:
     return found
 
 
-def find_real_browser_executable(preferred: str | None = None) -> str | None:
-    """查找本机真实 Chrome / Edge / Firefox 可执行文件路径（跨 Windows / macOS / Linux）。"""
+def _normalize_browser_family(name: str | None) -> str:
+    raw = str(name or "").strip().lower()
+    if raw in ("firefox", "mozilla", "gecko"):
+        return "firefox"
+    if raw in ("edge", "msedge"):
+        return "edge"
+    if raw in ("chrome", "chromium"):
+        return "chrome"
+    return raw
+
+
+def find_real_browser_executable(
+    preferred: str | None = None,
+    *,
+    strict: bool = True,
+) -> tuple[str | None, str | None]:
+    """查找本机真实 Chrome / Edge / Firefox 可执行路径及浏览器家族（严格模式禁止跨家族降级）。"""
     prefs = load_launcher_prefs()
-    choice = (preferred or str(prefs.get("browser") or "")).strip().lower()
+    explicit_choice = _normalize_browser_family(preferred)
+    pref_choice = _normalize_browser_family(str(prefs.get("browser") or ""))
 
     if sys.platform == "win32":
         edge_candidates: list[Path | str] = [
@@ -2425,17 +2635,33 @@ def find_real_browser_executable(preferred: str | None = None) -> str | None:
             if (p := shutil.which(name))
         ]
 
-    if choice == "firefox":
-        ordered = firefox_candidates + edge_candidates + chrome_candidates
-    elif choice == "chrome":
-        ordered = chrome_candidates + edge_candidates + firefox_candidates
+    family_map: dict[str, Sequence[Path | str]] = {
+        "edge": edge_candidates,
+        "chrome": chrome_candidates,
+        "firefox": firefox_candidates,
+    }
+    default_order = ("edge", "chrome", "firefox")
+
+    choice = explicit_choice or pref_choice
+    ordered_families: list[str]
+    if choice:
+        if choice not in family_map:
+            if strict:
+                return None, None
+            ordered_families = list(default_order)
+        elif strict:
+            ordered_families = [choice]
+        else:
+            ordered_families = [choice, *[f for f in default_order if f != choice]]
     else:
-        ordered = edge_candidates + chrome_candidates + firefox_candidates
-    for cand in ordered:
-        cand_path = Path(cand)
-        if str(cand_path) and cand_path.is_file():
-            return str(cand_path)
-    return None
+        ordered_families = list(default_order)
+
+    for family in ordered_families:
+        for cand in family_map[family]:
+            cand_path = Path(cand)
+            if str(cand_path) and cand_path.is_file():
+                return str(cand_path), family
+    return None, None
 
 
 _INSTANCE_ID_RE = re.compile(r"br_[0-9a-f]{8,24}")
@@ -2475,11 +2701,8 @@ def discover_extension_profiles() -> list[dict[str, Any]]:
     """扫描本机 Edge / Chrome / Firefox 所有配置文件，识别已安装本扩展的浏览器配置文件。"""
     prefs = load_launcher_prefs()
     disabled = {str(x) for x in (prefs.get("disabled_profiles") or []) if x}
-    aliases = (
-        prefs.get("profile_aliases")
-        if isinstance(prefs.get("profile_aliases"), dict)
-        else {}
-    )
+    raw_aliases = prefs.get("profile_aliases")
+    aliases: dict[str, Any] = raw_aliases if isinstance(raw_aliases, dict) else {}
 
     found: list[dict[str, Any]] = []
     for b_type, b_name, root in _browser_roots():
@@ -2899,7 +3122,9 @@ def _validate_safe_pg_url(url: str | None) -> str:
         "aistudio.google.com",
         "accounts.google.com",
     ):
-        raise ValueError("仅允许打开 Google AI Studio (https://aistudio.google.com/) 页面")
+        raise ValueError(
+            "仅允许打开 Google AI Studio (https://aistudio.google.com/) 页面"
+        )
     return candidate
 
 
@@ -2909,9 +3134,29 @@ def _validate_safe_profile_dir(profile_dir: str | None) -> str | None:
     cleaned = str(profile_dir).strip()
     if not cleaned:
         return None
+    forbidden_tokens = (
+        "\r",
+        "\n",
+        "\x00",
+        "/",
+        "\\",
+        "..",
+        ":",
+        '"',
+        "'",
+        ";",
+        "|",
+        "&",
+        "$",
+        "`",
+        "<",
+        ">",
+        "*",
+        "?",
+    )
     if (
         cleaned.startswith("-")
-        or any(ch in cleaned for ch in ("\r", "\n", "\x00", "/", "\\", ".."))
+        or any(tok in cleaned for tok in forbidden_tokens)
         or len(cleaned) > 128
     ):
         raise ValueError("非法的浏览器配置目录名")
@@ -2931,12 +3176,13 @@ def open_pg_in_real_browser(
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
 
-    exe = find_real_browser_executable(preferred_browser)
+    require_strict = bool(preferred_browser or safe_profile)
+    exe, actual_family = find_real_browser_executable(
+        preferred_browser, strict=require_strict
+    )
     try:
-        if exe:
-            is_firefox = (preferred_browser or "").strip().lower() == "firefox" or (
-                Path(exe).stem.lower().startswith("firefox")
-            )
+        if exe and actual_family:
+            is_firefox = actual_family == "firefox"
             args = [exe]
             if safe_profile:
                 if is_firefox:
@@ -2955,10 +3201,11 @@ def open_pg_in_real_browser(
             return {
                 "ok": True,
                 "browser_exe": exe,
+                "browser_family": actual_family,
                 "profile_dir": safe_profile,
                 "url": safe_url,
             }
-        if preferred_browser or safe_profile:
+        if require_strict:
             return {
                 "ok": False,
                 "error": (

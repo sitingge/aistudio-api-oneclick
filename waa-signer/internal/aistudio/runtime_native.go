@@ -71,8 +71,11 @@ func (worker *NativeWorker) proofAndHeaders(ctx context.Context, binding, page s
 
 // arrayElementSpan 返回紧凑 JSON 顶层数组第 index 个元素的字节范围
 func arrayElementSpan(body []byte, index int) (int, int, error) {
+	if index < 0 {
+		return 0, 0, fmt.Errorf("无效的元素索引 %d", index)
+	}
 	depth, element, start := 0, 0, -1
-	inString, escaped := false, false
+	inString, escaped, seenRoot := false, false, false
 	for position, char := range body {
 		if inString {
 			switch {
@@ -86,29 +89,58 @@ func arrayElementSpan(body []byte, index int) (int, int, error) {
 			continue
 		}
 		switch char {
+		case ' ', '\t', '\r', '\n':
+			continue
 		case '"':
+			if !seenRoot {
+				return 0, 0, fmt.Errorf("JSON 顶层不是数组")
+			}
 			inString = true
-		case '[', '{':
+		case '[':
+			if !seenRoot {
+				seenRoot = true
+			}
 			depth++
 			if depth == 1 {
 				continue
 			}
+		case '{':
+			if !seenRoot {
+				return 0, 0, fmt.Errorf("JSON 顶层不是数组")
+			}
+			depth++
 		case ']', '}':
+			if depth == 0 {
+				return 0, 0, fmt.Errorf("JSON 顶层数组语法无效")
+			}
 			depth--
 			if depth == 0 {
+				if char != ']' {
+					return 0, 0, fmt.Errorf("JSON 顶层不是数组")
+				}
 				if element == index && start >= 0 {
 					return start, position, nil
+				}
+				if element == index {
+					return 0, 0, fmt.Errorf("顶层数组第 %d 个元素为空槽", index)
 				}
 				return 0, 0, fmt.Errorf("顶层数组只有 %d 个元素", element+1)
 			}
 		case ',':
 			if depth == 1 {
 				if element == index {
+					if start < 0 {
+						return 0, 0, fmt.Errorf("顶层数组第 %d 个元素为空槽", index)
+					}
 					return start, position, nil
 				}
 				element++
 				start = -1
 				continue
+			}
+		default:
+			if !seenRoot {
+				return 0, 0, fmt.Errorf("JSON 顶层不是数组")
 			}
 		}
 		if depth >= 1 && element == index && start < 0 {

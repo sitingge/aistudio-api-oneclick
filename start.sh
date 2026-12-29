@@ -15,19 +15,35 @@ PROXY_ARGS=()
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --port)
+      if [ "$#" -lt 2 ]; then
+        echo "错误: --port 需要参数" >&2
+        exit 1
+      fi
       PORT="$2"
       shift 2
       ;;
     --host)
+      if [ "$#" -lt 2 ]; then
+        echo "错误: --host 需要参数" >&2
+        exit 1
+      fi
       HOST="$2"
       shift 2
       ;;
     --proxy)
+      if [ "$#" -lt 2 ]; then
+        echo "错误: --proxy 需要参数" >&2
+        exit 1
+      fi
       PROXY_ARGS=(--proxy "$2")
       export AISTUDIO_PROXY="$2"
       shift 2
       ;;
     --channel)
+      if [ "$#" -lt 2 ]; then
+        echo "错误: --channel 需要参数" >&2
+        exit 1
+      fi
       CHANNEL="$2"
       shift 2
       ;;
@@ -106,11 +122,12 @@ fi
 # Auto-heal: if virtual env or local IPC signer is missing/non-executable, run install.sh first
 if [ ! -x "$VENV_PY" ] || [ ! -x "$SIGNER_BIN" ]; then
   echo "[start] 检测到尚未完成初始化或缺少本地签名器，正在自动执行安装..."
-  bash "${PROJECT_ROOT}/install.sh" "${PROXY_ARGS[@]}"
+  bash "${PROJECT_ROOT}/install.sh" ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"}
 fi
 
 if [ ! -f "${PROJECT_ROOT}/config.yaml" ] && [ -f "${PROJECT_ROOT}/defaults/config.yaml" ]; then
   cp "${PROJECT_ROOT}/defaults/config.yaml" "${PROJECT_ROOT}/config.yaml"
+  chmod 600 "${PROJECT_ROOT}/config.yaml" 2>/dev/null || true
   echo "[start] 已初始化默认配置: config.yaml"
 fi
 

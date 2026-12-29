@@ -2,10 +2,12 @@ package proxydial
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/base64"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -15,8 +17,24 @@ import (
 	"golang.org/x/net/proxy"
 )
 
-// connectTimeout 是代理握手与 CONNECT 响应的最长等待时间
-const connectTimeout = 30 * time.Second
+// ContextDialer 是按上下文建立网络连接的拨号器接口
+type ContextDialer = proxy.ContextDialer
+
+const (
+	// connectTimeout 是代理握手与 CONNECT 响应的最长等待时间
+	connectTimeout = 30 * time.Second
+	// maxConnectResponseBytes 限制代理 CONNECT 响应头读取上限，防止异常代理内存放大
+	maxConnectResponseBytes = 64 << 10
+)
+
+type bufferedConn struct {
+	net.Conn
+	r io.Reader
+}
+
+func (c *bufferedConn) Read(p []byte) (int, error) {
+	return c.r.Read(p)
+}
 
 // connectDialer 通过 HTTP 或 HTTPS 代理的 CONNECT 隧道拨号
 type connectDialer struct {
@@ -110,7 +128,12 @@ func (dialer *connectDialer) DialContext(ctx context.Context, network, address s
 	stopCancel := context.AfterFunc(ctx, func() {
 		_ = connection.Close()
 	})
-	defer stopCancel()
+	cancelStopped := false
+	defer func() {
+		if !cancelStopped {
+			stopCancel()
+		}
+	}()
 	request := (&http.Request{
 		Method: http.MethodConnect,
 		URL:    &url.URL{Host: address},
@@ -125,17 +148,43 @@ func (dialer *connectDialer) DialContext(ctx context.Context, network, address s
 	if err := request.Write(connection); err != nil {
 		return nil, err
 	}
-	response, err := http.ReadResponse(bufio.NewReader(connection), request)
+	limited := &io.LimitedReader{R: connection, N: maxConnectResponseBytes}
+	br := bufio.NewReader(limited)
+	response, err := http.ReadResponse(br, request)
 	if err != nil {
+		if limited.N == 0 {
+			return nil, fmt.Errorf("代理 CONNECT 响应头超过大小限制 (%d bytes)", maxConnectResponseBytes)
+		}
 		return nil, err
 	}
 	if response.StatusCode != http.StatusOK {
 		_ = response.Body.Close()
 		return nil, fmt.Errorf("代理 CONNECT 返回 %s", response.Status)
 	}
+	var extra []byte
+	if buffered := br.Buffered(); buffered > 0 {
+		peeked, peekErr := br.Peek(buffered)
+		if peekErr != nil {
+			return nil, peekErr
+		}
+		extra = append([]byte(nil), peeked...)
+	}
 	if err := connection.SetDeadline(time.Time{}); err != nil {
 		return nil, err
 	}
+	cancelStopped = true
+	if !stopCancel() {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, context.Canceled
+	}
 	success = true
+	if len(extra) > 0 {
+		return &bufferedConn{
+			Conn: connection,
+			r:    io.MultiReader(bytes.NewReader(extra), connection),
+		}, nil
+	}
 	return connection, nil
 }

@@ -82,13 +82,15 @@ async def generate_content(
         from anyio import CancelScope
 
         from aistudio_api.application.api_service_gemini import (
-            _RequestStreamingResponse,
             _close_generation_task,
+            _RequestStreamingResponse,
             classify_gemini_error_payload,
         )
 
-        # 命中缓存时仍校验 Key 有效性、禁用态与模型白名单，仅在未命中需要调上游时扣减次数/RPM
-        enforce_api_key_policy(request, resolved_policy_model, consume=False)
+        # 命中缓存时校验 Key 有效性、禁用态、模型白名单与已超额状态；未命中调上游时再记录滑窗与扣减次数
+        enforce_api_key_policy(
+            request, resolved_policy_model, consume=False, record_rpm=False
+        )
         fingerprint_req = apply_flags_to_request(
             req, effective_flags, model_id=resolved_policy_model
         )
@@ -177,9 +179,9 @@ async def generate_content(
                     res = await wait_task
                     if await is_client_disconnected(request):
                         return
-                    yield res.model_dump_json(
-                        by_alias=True, exclude_none=True
-                    ).encode("utf-8")
+                    yield res.model_dump_json(by_alias=True, exclude_none=True).encode(
+                        "utf-8"
+                    )
                     complete_replay_hub.mark_delivered(replay_entry)
                     if replay_hit:
                         record_replay_hit_activity(
@@ -276,7 +278,9 @@ async def stream_generate_content(
     )
     replay_cfg = get_configured_cache_replay_settings()
     if replay_cfg["enabled"]:
-        enforce_api_key_policy(request, resolved_policy_model, consume=False)
+        enforce_api_key_policy(
+            request, resolved_policy_model, consume=False, record_rpm=False
+        )
         fingerprint_req = apply_flags_to_request(
             req, effective_flags, model_id=resolved_policy_model
         )

@@ -26,6 +26,7 @@ logger = get_logger("session.recovery")
 
 # 全局共享的按浏览器会话（cookie_id / account_id）限流表
 LAST_LOCAL_SYNC: dict[str, float] = {}
+LAST_LOCAL_SYNC_SUCCEEDED: dict[str, float] = {}
 LAST_TAB_RECOVERY: dict[str, float] = {}
 LAST_NEEDS_LOGIN: dict[str, float] = {}
 LAST_RECOVERY_SUCCESS: dict[str, tuple[float, str, int]] = {}
@@ -50,6 +51,7 @@ class SessionRecoveryResult:
 def reset_recovery_throttles() -> None:
     """清空所有限流表与熔断记录（主要用于测试或人工显式重置）。"""
     LAST_LOCAL_SYNC.clear()
+    LAST_LOCAL_SYNC_SUCCEEDED.clear()
     LAST_TAB_RECOVERY.clear()
     LAST_NEEDS_LOGIN.clear()
     LAST_RECOVERY_SUCCESS.clear()
@@ -70,6 +72,7 @@ def clear_recovery_throttle(
         keys.add(str(cookie_id))
     for k in keys:
         LAST_LOCAL_SYNC.pop(k, None)
+        LAST_LOCAL_SYNC_SUCCEEDED.pop(k, None)
         LAST_TAB_RECOVERY.pop(k, None)
         LAST_NEEDS_LOGIN.pop(k, None)
         LAST_RECOVERY_SUCCESS.pop(k, None)
@@ -100,9 +103,7 @@ def allow_local_sync(session_key: str, cooldown_seconds: float = 600.0) -> bool:
     return True
 
 
-def allow_force_tab_recovery(
-    session_key: str, cooldown_seconds: float = 900.0
-) -> bool:
+def allow_force_tab_recovery(session_key: str, cooldown_seconds: float = 900.0) -> bool:
     """Stage 2 后台静默 PG 标签页续票冷却：同一浏览器会话 15 分钟内最多 1 次，且受未登录熔断保护。"""
     now = time.time()
     if now - LAST_NEEDS_LOGIN.get(session_key, 0.0) < 300.0:
@@ -113,9 +114,7 @@ def allow_force_tab_recovery(
     return True
 
 
-def resolve_session_throttle_key(
-    account_id: str, cookie_id: str | None = None
-) -> str:
+def resolve_session_throttle_key(account_id: str, cookie_id: str | None = None) -> str:
     """把账号映射为所属浏览器会话组键（优先 cookie_id，避免同浏览器多登子号重复触发）。"""
     if cookie_id:
         return str(cookie_id)
@@ -180,7 +179,9 @@ async def recover_session_on_401(
 
     if not account_id:
         return SessionRecoveryResult(
-            recovered=False, via="missing_account_id", error="缺少归属账号 ID，已跳过续票"
+            recovered=False,
+            via="missing_account_id",
+            error="缺少归属账号 ID，已跳过续票",
         )
     if not extension_bridge.is_connected():
         return SessionRecoveryResult(
@@ -217,14 +218,16 @@ async def recover_session_on_401(
                 error="并发同会话已确认浏览器退出登录",
             )
 
-        local_sync_ok_without_login_err = True
+        local_sync_ok_without_login_err = False
         last_via: str | None = None
         last_err: str | None = None
 
         # Stage 1：纯本地读取扩展 Cookie（0 次 Google 请求，10 分钟冷却）
-        # Stage 1 不操作任何标签页、不请求 Google，允许按会话指纹纯本地认亲并自动补写归属浏览器绑定，
-        # 避免粘贴导入或重装扩展后因缺少绑定记录而把 Stage 2 误拦为 owner_browser_offline。
-        if allow_local_sync(session_key):
+        # 仅在 Stage 1 实际收到扩展有效响应（ok=True）后才记录冷却并允许后续升级 Stage 2；
+        # 若扩展短暂离线/超时失败，回滚冷却并阻断直接跳过 Stage 1 误入高风控 Stage 2。
+        now_stage1 = time.time()
+        stage1_in_cooldown = now_stage1 - LAST_LOCAL_SYNC.get(session_key, 0.0) < 600.0
+        if not stage1_in_cooldown:
             try:
                 br = await extension_bridge.request_refresh(
                     account_id=account_id,
@@ -234,6 +237,7 @@ async def recover_session_on_401(
                     timeout=15.0,
                 )
             except Exception as exc:
+                LAST_LOCAL_SYNC_SUCCEEDED.pop(session_key, None)
                 logger.warning(
                     "账号 %s 扩展纯本地同步异常(reason=%s): %s",
                     account_id,
@@ -250,6 +254,8 @@ async def recover_session_on_401(
             last_err = str(br.get("error")) if br.get("error") else None
 
             if br.get("needs_login"):
+                LAST_LOCAL_SYNC[session_key] = time.time()
+                LAST_LOCAL_SYNC_SUCCEEDED.pop(session_key, None)
                 LAST_NEEDS_LOGIN[session_key] = time.time()
                 logger.warning(
                     "账号 %s 扩展上报浏览器已退出登录（跳过后台刷新标签页，reason=%s）: error=%s",
@@ -267,29 +273,35 @@ async def recover_session_on_401(
                     error=last_err,
                 )
 
-            if br.get("ok") and changed_cnt > 0:
-                LAST_NEEDS_LOGIN.pop(session_key, None)
-                LAST_RECOVERY_SUCCESS[session_key] = (
-                    time.time(),
-                    "local_sync",
-                    changed_cnt,
-                )
-                logger.info(
-                    "账号 %s 触发 401 后扩展纯本地同步到新 Cookie（变更 %d 个账号，reason=%s），准备原地重试",
-                    account_id,
-                    changed_cnt,
-                    local_reason,
-                )
-                return SessionRecoveryResult(
-                    recovered=True,
-                    stage="local_sync",
-                    needs_login=False,
-                    changed_count=changed_cnt,
-                    updated_count=updated_cnt,
-                    via=last_via,
-                )
-
-            if not br.get("ok"):
+            if br.get("ok"):
+                resp_ts = time.time()
+                LAST_LOCAL_SYNC[session_key] = resp_ts
+                LAST_LOCAL_SYNC_SUCCEEDED[session_key] = resp_ts
+                local_sync_ok_without_login_err = True
+                if changed_cnt > 0:
+                    LAST_NEEDS_LOGIN.pop(session_key, None)
+                    LAST_RECOVERY_SUCCESS[session_key] = (
+                        resp_ts,
+                        "local_sync",
+                        changed_cnt,
+                    )
+                    logger.info(
+                        "账号 %s 触发 401 后扩展纯本地同步到新 Cookie（变更 %d 个账号，reason=%s），准备原地重试",
+                        account_id,
+                        changed_cnt,
+                        local_reason,
+                    )
+                    return SessionRecoveryResult(
+                        recovered=True,
+                        stage="local_sync",
+                        needs_login=False,
+                        changed_count=changed_cnt,
+                        updated_count=updated_cnt,
+                        via=last_via,
+                    )
+            else:
+                LAST_LOCAL_SYNC.pop(session_key, None)
+                LAST_LOCAL_SYNC_SUCCEEDED.pop(session_key, None)
                 local_sync_ok_without_login_err = False
                 logger.warning(
                     "账号 %s 扩展纯本地同步失败(reason=%s): via=%s, error=%s",
@@ -298,6 +310,13 @@ async def recover_session_on_401(
                     last_via,
                     last_err,
                 )
+        else:
+            # Stage 1 仍在冷却内：仅当本轮冷却确实来自一次有效的扩展响应时，才允许升级 Stage 2
+            last_sync_ts = LAST_LOCAL_SYNC.get(session_key, 0.0)
+            last_ok_ts = LAST_LOCAL_SYNC_SUCCEEDED.get(session_key, 0.0)
+            local_sync_ok_without_login_err = (
+                last_ok_ts > 0.0 and last_ok_ts >= last_sync_ts
+            )
 
         # Stage 2：低频静默 PG 标签页续票（与 Stage 1 冷却解耦；15 分钟全局冷却 + 归属浏览器强绑定）
         if allow_tab_fallback and local_sync_ok_without_login_err:

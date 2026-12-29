@@ -106,7 +106,9 @@ def _firefox_profiles() -> list[tuple[str, Path]]:
                     is_rel = (
                         parser.get(section, "IsRelative", fallback="1") or "1"
                     ).strip()
-                    prof_path = (ff_root / raw_path) if is_rel == "1" else Path(raw_path)
+                    prof_path = (
+                        (ff_root / raw_path) if is_rel == "1" else Path(raw_path)
+                    )
                     if not prof_path.is_dir():
                         continue
                     prof_name = (
@@ -273,6 +275,25 @@ def _copy_shared(src: Path, dst: Path) -> bool:
         kernel32.CloseHandle(handle)
 
 
+def _is_allowed_google_host(host: str | None) -> bool:
+    """严格校验 Google Cookie 域名边界，防止 evilgoogle.com 等后缀伪造匹配。"""
+    cleaned = str(host or "").strip().lower()
+    if not cleaned:
+        return False
+    bare = cleaned.lstrip(".")
+    return bare == "google.com" or bare.endswith(".google.com")
+
+
+def _is_preferred_google_subhost(host: str | None) -> bool:
+    bare = str(host or "").strip().lower().lstrip(".")
+    return bare in ("aistudio.google.com", "accounts.google.com")
+
+
+def _sqlite_readonly_uri(db_path: Path) -> str:
+    """使用 RFC 3986 百分比转义构造 SQLite 只读 URI，防止路径含 #/?/% 时打开失败。"""
+    return f"{db_path.resolve().as_uri()}?mode=ro"
+
+
 def _read_firefox_google_cookies(db_path: Path) -> dict[str, str]:
     """从 Firefox cookies.sqlite 读取 Google 登录 Cookie（Firefox Cookie 明文存储，无需 DPAPI 解密）。"""
     tmpdir = tempfile.mkdtemp(prefix="ff-cookies-")
@@ -293,10 +314,11 @@ def _read_firefox_google_cookies(db_path: Path) -> dict[str, str]:
                 else:
                     with contextlib.suppress(Exception):
                         shutil.copy2(sidecar, Path(str(tmp_db) + suffix))
-        conn = sqlite3.connect(f"file:{tmp_db}?mode=ro", uri=True)
+        conn = sqlite3.connect(_sqlite_readonly_uri(tmp_db), uri=True)
         try:
             rows = conn.execute(
-                "SELECT host, name, value FROM moz_cookies WHERE host LIKE '%google.com'"
+                "SELECT host, name, value FROM moz_cookies "
+                "WHERE lower(host) = 'google.com' OR lower(host) LIKE '%.google.com'"
             ).fetchall()
         finally:
             conn.close()
@@ -311,7 +333,9 @@ def _read_firefox_google_cookies(db_path: Path) -> dict[str, str]:
         if name not in GOOGLE_COOKIE_NAMES or not value:
             continue
         host_str = str(host or "")
-        if name in result and not host_str.startswith("."):
+        if not _is_allowed_google_host(host_str):
+            continue
+        if name in result and _is_preferred_google_subhost(host_str):
             result[name] = str(value)
         else:
             result.setdefault(name, str(value))
@@ -328,23 +352,36 @@ def read_google_cookies_from_profile(cookies_db: str | Path) -> dict[str, str]:
         return {}
     if db_path.name.lower() == "cookies.sqlite":
         return _read_firefox_google_cookies(db_path)
-    profile_root = db_path.parent.parent.parent
+    profile_root = (
+        db_path.parent.parent.parent
+        if db_path.parent.name.lower() == "network"
+        else db_path.parent.parent
+    )
     master_key = _load_master_key(profile_root)
     tmpdir = tempfile.mkdtemp(prefix="cookies-")
     tmp_db = Path(tmpdir) / "Cookies"
     try:
-        if not _copy_shared(db_path, tmp_db):
-            logger.debug("共享读打开失败: %s", db_path)
-            return {}
+        copied = False
+        if os.name == "nt":
+            copied = _copy_shared(db_path, tmp_db)
+        if not copied:
+            if os.name == "nt":
+                logger.debug("共享读打开失败: %s", db_path)
+                return {}
+            shutil.copy2(db_path, tmp_db)
         for suffix in ("-wal", "-shm"):
             sidecar = Path(str(db_path) + suffix)
             if sidecar.is_file():
-                _copy_shared(sidecar, Path(str(tmp_db) + suffix))
-        conn = sqlite3.connect(f"file:{tmp_db}?mode=ro", uri=True)
+                if os.name == "nt":
+                    _copy_shared(sidecar, Path(str(tmp_db) + suffix))
+                else:
+                    with contextlib.suppress(Exception):
+                        shutil.copy2(sidecar, Path(str(tmp_db) + suffix))
+        conn = sqlite3.connect(_sqlite_readonly_uri(tmp_db), uri=True)
         try:
             rows = conn.execute(
                 "SELECT host_key, name, encrypted_value, value FROM cookies "
-                "WHERE host_key LIKE '%google.com'"
+                "WHERE lower(host_key) = 'google.com' OR lower(host_key) LIKE '%.google.com'"
             ).fetchall()
         finally:
             conn.close()
@@ -358,11 +395,14 @@ def read_google_cookies_from_profile(cookies_db: str | Path) -> dict[str, str]:
     for host_key, name, encrypted_value, plain in rows:
         if name not in GOOGLE_COOKIE_NAMES:
             continue
+        host_str = str(host_key or "")
+        if not _is_allowed_google_host(host_str):
+            continue
         value = plain or _decrypt_value(bytes(encrypted_value or b""), master_key)
         if not value:
             continue
-        # 域名越具体优先级越高（.google.com 会被 aistudio 覆盖）
-        if name in result and not host_key.startswith("."):
+        # 仅允许受信任的 aistudio/accounts 子域覆盖 .google.com
+        if name in result and _is_preferred_google_subhost(host_str):
             result[name] = value
         else:
             result.setdefault(name, value)

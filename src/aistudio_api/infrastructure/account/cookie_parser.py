@@ -34,7 +34,7 @@ DEFAULT_EXT_BIN = "CAASAUIwATgEQABQBFgDYgJKUHAAeAGQAQCYAQE="
 DEFAULT_ORIGIN = "https://aistudio.google.com"
 DEFAULT_USER_AGENT = "grpc-web-javascript/0.1"
 DEFAULT_BROWSER_USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:152.0) Gecko/20100101 Firefox/152.0"
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:159.0) Gecko/20100101 Firefox/159.0"
 )
 
 BENEFIT_TIER_TO_NAME: dict[int, str] = {
@@ -714,6 +714,15 @@ def load_cookies_from_auth_file(auth_file: str | Path | None) -> dict[str, str]:
     return {}
 
 
+def _extract_auth_user_from_url(url: str, fallback: str) -> str:
+    m = re.search(r"/u/(\d{1,2})(?:/|$|\?)", str(url or ""))
+    return m.group(1) if m else str(fallback or "0")
+
+
+def _clean_html_email(raw: str) -> str:
+    return raw.replace("&#64;", "@").replace("&amp;", "&").strip().lower()
+
+
 def parse_emails_from_ogs_html(
     html_text: str, default_auth_user: str = "0"
 ) -> dict[str, str]:
@@ -721,17 +730,29 @@ def parse_emails_from_ogs_html(
     mapping: dict[str, str] = {}
     if not html_text:
         return mapping
-    m_primary = re.search(r'"oPEP7c"\s*:\s*"([^"@\s]+@[^"\s]+)"', html_text)
-    if m_primary:
-        mapping[str(default_auth_user)] = m_primary.group(1).strip().lower()
+    # 优先提取显式带 data-au 的槽位（兼容同一标签内存在其他属性、单/双引号与任意属性顺序）
     for m in re.finditer(
-        r'data-au="(\d+)"\s+data-email="([^"@\s]+@[^"\s]+)"', html_text
+        r"""<[^>]*?\bdata-au=["'](\d{1,2})["'][^>]*?\bdata-email=["']([^"'@\s]+(?:@|&#64;)[^"'\s]+)["']""",
+        html_text,
+        re.IGNORECASE,
     ):
-        mapping[m.group(1)] = m.group(2).strip().lower()
+        email = _clean_html_email(m.group(2))
+        if "@" in email:
+            mapping[m.group(1)] = email
     for m in re.finditer(
-        r'data-email="([^"@\s]+@[^"\s]+)"\s+data-au="(\d+)"', html_text
+        r"""<[^>]*?\bdata-email=["']([^"'@\s]+(?:@|&#64;)[^"'\s]+)["'][^>]*?\bdata-au=["'](\d{1,2})["']""",
+        html_text,
+        re.IGNORECASE,
     ):
-        mapping[m.group(2)] = m.group(1).strip().lower()
+        email = _clean_html_email(m.group(1))
+        if "@" in email:
+            mapping[m.group(2)] = email
+    # 仅在显式 data-au 未给出 default_auth_user 时，才用 oPEP7c 补齐主账号槽位
+    default_key = str(default_auth_user or "0")
+    if default_key not in mapping:
+        m_primary = re.search(r'"oPEP7c"\s*:\s*"([^"@\s]+@[^"\s]+)"', html_text)
+        if m_primary:
+            mapping[default_key] = _clean_html_email(m_primary.group(1))
     return mapping
 
 
@@ -770,7 +791,8 @@ async def probe_account_emails_map(
             headers=headers,
         )
         if resp.status_code == 200:
-            emails = parse_emails_from_ogs_html(resp.text, u_index)
+            actual_u = _extract_auth_user_from_url(str(resp.url), u_index)
+            emails = parse_emails_from_ogs_html(resp.text, actual_u)
             if emails:
                 return emails
         resp_ai = await http_client.get(
@@ -778,7 +800,8 @@ async def probe_account_emails_map(
             headers=headers,
         )
         if resp_ai.status_code == 200:
-            return parse_emails_from_ogs_html(resp_ai.text, u_index)
+            actual_u = _extract_auth_user_from_url(str(resp_ai.url), u_index)
+            return parse_emails_from_ogs_html(resp_ai.text, actual_u)
         return {}
 
     try:
@@ -1130,6 +1153,7 @@ async def probe_google_accounts_infinite(
     *,
     max_fails_in_a_row: int = 1,
     max_accounts: int = 20,
+    fallback_emails_map: dict[str, str] | None = None,
 ) -> list[dict[str, object]]:
     """一路向下探测多账号登录索引（u/0, u/1, u/2...），直到探测失败为止。
 
@@ -1179,6 +1203,16 @@ async def probe_google_accounts_infinite(
                     proxy_label,
                     e,
                 )
+            if isinstance(fallback_emails_map, dict):
+                for fb_u, fb_em in fallback_emails_map.items():
+                    fb_u_str = str(fb_u or "").strip()
+                    fb_em_str = str(fb_em or "").strip().lower()
+                    if (
+                        re.fullmatch(r"\d{1,2}", fb_u_str)
+                        and "@" in fb_em_str
+                        and fb_u_str not in emails_map
+                    ):
+                        emails_map[fb_u_str] = fb_em_str
             limit_accounts = max(1, min(50, int(max_accounts)))
             while auth_user_idx < limit_accounts:
                 u_index = str(auth_user_idx)

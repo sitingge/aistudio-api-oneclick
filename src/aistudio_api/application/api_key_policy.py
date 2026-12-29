@@ -12,6 +12,8 @@
 
 from __future__ import annotations
 
+import atexit
+import copy
 import hashlib
 import json
 import math
@@ -29,7 +31,10 @@ from fastapi import HTTPException, Request
 
 from aistudio_api.config import resolve_data_dir
 from aistudio_api.infrastructure.utils.activity_log import mask_api_key
-from aistudio_api.infrastructure.utils.common import atomic_write_json, atomic_write_text
+from aistudio_api.infrastructure.utils.common import (
+    atomic_write_json,
+    atomic_write_text,
+)
 from aistudio_api.infrastructure.utils.logger import get_logger
 
 logger = get_logger("api_key_policy")
@@ -49,7 +54,9 @@ def validate_strict_non_negative_int(value: Any, field_name: str) -> int:
         raise ValueError(f"{field_name} 必须是非负整数，不能是布尔值")
     if isinstance(value, float):
         if not math.isfinite(value) or not value.is_integer():
-            raise ValueError(f"{field_name} 必须是非负整数，收到小数或非有限数: {value}")
+            raise ValueError(
+                f"{field_name} 必须是非负整数，收到小数或非有限数: {value}"
+            )
         parsed = int(value)
     elif isinstance(value, int):
         parsed = value
@@ -61,7 +68,9 @@ def validate_strict_non_negative_int(value: Any, field_name: str) -> int:
             raise ValueError(f"{field_name} 必须是非负整数，收到非法写法: {value!r}")
         parsed = int(text)
     else:
-        raise ValueError(f"{field_name} 必须是非负整数，收到非法类型: {type(value).__name__}")
+        raise ValueError(
+            f"{field_name} 必须是非负整数，收到非法类型: {type(value).__name__}"
+        )
     if parsed < 0:
         raise ValueError(f"{field_name} 不能为负数: {parsed}")
     return parsed
@@ -71,19 +80,39 @@ def _non_negative_int(value: Any, *, field_name: str = "") -> int:
     if value is None:
         return 0
     if isinstance(value, bool):
-        logger.warning("API Key 限额字段%s 收到布尔值 %r，已按 0（不限制）处理", f" {field_name}" if field_name else "", value)
+        logger.warning(
+            "API Key 限额字段%s 收到布尔值 %r，已按 0（不限制）处理",
+            f" {field_name}" if field_name else "",
+            value,
+        )
         return 0
-    if isinstance(value, float) and (not math.isfinite(value) or not value.is_integer()):
-        logger.warning("API Key 限额字段%s 收到非法数值 %r，已按 0（不限制）处理", f" {field_name}" if field_name else "", value)
+    if isinstance(value, float) and (
+        not math.isfinite(value) or not value.is_integer()
+    ):
+        logger.warning(
+            "API Key 限额字段%s 收到非法数值 %r，已按 0（不限制）处理",
+            f" {field_name}" if field_name else "",
+            value,
+        )
         return 0
     try:
-        parsed = int(value) if isinstance(value, (int, float)) else int(str(value).strip())
+        parsed = (
+            int(value) if isinstance(value, (int, float)) else int(str(value).strip())
+        )
     except (TypeError, ValueError):
         if str(value).strip():
-            logger.warning("API Key 限额字段%s 写法非法 %r，已按 0（不限制）处理", f" {field_name}" if field_name else "", value)
+            logger.warning(
+                "API Key 限额字段%s 写法非法 %r，已按 0（不限制）处理",
+                f" {field_name}" if field_name else "",
+                value,
+            )
         return 0
     if parsed < 0:
-        logger.warning("API Key 限额字段%s 为负数 %d，已按 0（不限制）处理", f" {field_name}" if field_name else "", parsed)
+        logger.warning(
+            "API Key 限额字段%s 为负数 %d，已按 0（不限制）处理",
+            f" {field_name}" if field_name else "",
+            parsed,
+        )
         return 0
     return parsed
 
@@ -117,7 +146,9 @@ def parse_expires_at(value: Any, *, strict: bool = False) -> float | None:
     if isinstance(value, datetime):
         dt = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
         try:
-            return _normalize_numeric_epoch(dt.astimezone(UTC).timestamp(), strict=strict)
+            return _normalize_numeric_epoch(
+                dt.astimezone(UTC).timestamp(), strict=strict
+            )
         except (OverflowError, OSError, ValueError) as exc:
             if strict:
                 raise ValueError(f"过期时间超出允许范围: {value}") from exc
@@ -210,7 +241,9 @@ def compute_expires_at(
         raise ValueError("计算后的过期时间超出安全上限（3000-01-01），请缩短有效期")
     try:
         base_dt = datetime.fromtimestamp(base_ts, tz=UTC)
-        return (base_dt + timedelta(seconds=total_seconds)).isoformat(timespec="seconds")
+        return (base_dt + timedelta(seconds=total_seconds)).isoformat(
+            timespec="seconds"
+        )
     except (OverflowError, OSError, ValueError) as exc:
         raise ValueError("有效期过长导致时间溢出，请缩短有效期") from exc
 
@@ -265,7 +298,9 @@ def normalize_policy_model_id(model_id: str | None) -> str:
                     target = str(alias_v).strip().removeprefix("models/")
                     if target:
                         target_base, _, _ = split_model_flags(target)
-                        cleaned = (target_base or target).strip().removeprefix("models/")
+                        cleaned = (
+                            (target_base or target).strip().removeprefix("models/")
+                        )
                     break
     except Exception:
         pass
@@ -471,7 +506,9 @@ def serialize_api_key_template_for_yaml(template: dict[str, Any]) -> dict[str, A
     out: dict[str, Any] = {
         "id": str(template.get("id") or f"tpl_{secrets.token_hex(6)}"),
         "name": str(template.get("name") or "未命名模板"),
-        "key_name_prefix": str(template.get("key_name_prefix") or template.get("name") or "API Key"),
+        "key_name_prefix": str(
+            template.get("key_name_prefix") or template.get("name") or "API Key"
+        ),
     }
     desc = str(template.get("description") or "").strip()
     if desc:
@@ -530,10 +567,11 @@ def _current_quota_date_key() -> str:
 
 
 class ApiKeyUsageStore:
-    """管理每个 API Key 的滑动 60 秒窗口（RPM）与持久化每日/累计调用计数。"""
+    """管理每个 API Key 的滑动 60 秒窗口（RPM）与内存记账 + 定时去抖原子刷盘的每日/累计调用计数。"""
 
-    def __init__(self) -> None:
+    def __init__(self, *, flush_interval: float = 1.5) -> None:
         self._lock = threading.Lock()
+        self._io_lock = threading.Lock()
         self._loaded_path: str | None = None
         # usage[key_hash] = {
         #   "date_key": "YYYY-MM-DD",
@@ -545,15 +583,56 @@ class ApiKeyUsageStore:
         # 滑动 60 秒窗口时间戳：global -> deque[float], per_model[(kh, model)] -> deque[float]
         self._global_windows: dict[str, deque[float]] = {}
         self._model_windows: dict[tuple[str, str], deque[float]] = {}
+        self._flush_interval = max(0.1, float(flush_interval))
+        self._dirty = False
+        self._dirty_path: Path | None = None
+        self._flush_timer: threading.Timer | None = None
 
     def _usage_file(self) -> Path:
         return resolve_data_dir() / "api_key_usage.json"
+
+    def _cancel_timer_locked(self) -> None:
+        if self._flush_timer is not None:
+            self._flush_timer.cancel()
+            self._flush_timer = None
+
+    def _schedule_flush_locked(self, target_path: Path) -> None:
+        self._dirty = True
+        self._dirty_path = target_path
+        if self._flush_timer is not None and self._flush_timer.is_alive():
+            return
+        timer = threading.Timer(self._flush_interval, self.flush)
+        timer.daemon = True
+        timer.name = "api-key-usage-flush"
+        self._flush_timer = timer
+        timer.start()
+
+    def flush(self) -> None:
+        """将内存中的脏用量快照同步原子刷盘（供定时去抖线程与服务退出钩子调用）。"""
+        with self._lock:
+            self._cancel_timer_locked()
+            if not self._dirty:
+                return
+            snapshot = copy.deepcopy(self._usage)
+            target_path = self._dirty_path or self._usage_file()
+            self._dirty = False
+            self._dirty_path = None
+
+        with self._io_lock:
+            try:
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                atomic_write_json(target_path, snapshot, mode=0o600)
+            except Exception as exc:
+                logger.debug("保存 api_key_usage.json 失败: %s", exc)
 
     def _ensure_loaded_locked(self) -> None:
         path = self._usage_file()
         path_key = str(path.resolve())
         if self._loaded_path == path_key:
             return
+        self._cancel_timer_locked()
+        self._dirty = False
+        self._dirty_path = None
         self._loaded_path = path_key
         self._usage = {}
         if path.is_file():
@@ -565,14 +644,6 @@ class ApiKeyUsageStore:
                             self._usage[str(kh)] = rec
             except Exception as exc:
                 logger.warning("读取 api_key_usage.json 失败，已重置内存用量: %s", exc)
-
-    def _save_locked(self) -> None:
-        path = self._usage_file()
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            atomic_write_json(path, self._usage)
-        except Exception as exc:
-            logger.debug("保存 api_key_usage.json 失败: %s", exc)
 
     def _ensure_entry_for_date_locked(self, kh: str, date_key: str) -> dict[str, Any]:
         entry = self._usage.get(kh)
@@ -609,8 +680,9 @@ class ApiKeyUsageStore:
         model_id: str,
         now: float | None = None,
         consume: bool = True,
+        record_rpm: bool = True,
     ) -> None:
-        """校验单 Key 规则；consume=True 时校验并扣减限额，consume=False 仅校验过期、禁用与模型白名单。"""
+        """校验单 Key 规则与配额/RPM；consume=False 时仍强制校验已超额与 RPM 滑窗，仅不递增日/总生成计数。"""
         if is_api_key_expired(policy):
             purge_expired_api_keys()
             raise HTTPException(
@@ -642,9 +714,6 @@ class ApiKeyUsageStore:
                 },
             )
 
-        if not consume:
-            return
-
         key_val = str(policy.get("key") or "")
         kh = _key_hash(key_val)
         now_ts = time.monotonic() if now is None else now
@@ -660,9 +729,19 @@ class ApiKeyUsageStore:
             if isinstance(model_limits, dict) and base_model
             else None
         )
-        model_rpm = _non_negative_int(m_cfg.get("rpm_limit")) if isinstance(m_cfg, dict) else 0
-        model_daily = _non_negative_int(m_cfg.get("daily_limit")) if isinstance(m_cfg, dict) else 0
-        model_total = _non_negative_int(m_cfg.get("total_limit")) if isinstance(m_cfg, dict) else 0
+        model_rpm = (
+            _non_negative_int(m_cfg.get("rpm_limit")) if isinstance(m_cfg, dict) else 0
+        )
+        model_daily = (
+            _non_negative_int(m_cfg.get("daily_limit"))
+            if isinstance(m_cfg, dict)
+            else 0
+        )
+        model_total = (
+            _non_negative_int(m_cfg.get("total_limit"))
+            if isinstance(m_cfg, dict)
+            else 0
+        )
 
         with self._lock:
             self._ensure_loaded_locked()
@@ -758,16 +837,19 @@ class ApiKeyUsageStore:
                     headers={"X-RateLimit-Scope": "api_key"},
                 )
 
-            # 全部校验通过 -> 原子记账
-            g_win.append(now_ts)
-            if base_model:
-                m_win.append(now_ts)
-                m_usage["total"] = int(m_usage.get("total", 0)) + 1
-                m_usage["today"] = int(m_usage.get("today", 0)) + 1
-                models_usage[base_model] = m_usage
-            entry["total_requests"] = int(entry.get("total_requests", 0)) + 1
-            entry["today_requests"] = int(entry.get("today_requests", 0)) + 1
-            self._save_locked()
+            # 全部校验通过 -> 按需登记滑窗与生成计数
+            if consume or record_rpm:
+                g_win.append(now_ts)
+                if base_model:
+                    m_win.append(now_ts)
+            if consume:
+                if base_model:
+                    m_usage["total"] = int(m_usage.get("total", 0)) + 1
+                    m_usage["today"] = int(m_usage.get("today", 0)) + 1
+                    models_usage[base_model] = m_usage
+                entry["total_requests"] = int(entry.get("total_requests", 0)) + 1
+                entry["today_requests"] = int(entry.get("today_requests", 0)) + 1
+                self._schedule_flush_locked(self._usage_file())
 
     def get_usage_snapshot(self, key_value: str) -> dict[str, Any]:
         kh = _key_hash(key_value)
@@ -804,7 +886,9 @@ class ApiKeyUsageStore:
                 "models": models_out,
             }
 
-    def reset_usage(self, key_value: str, *, model_id: str | None = None) -> dict[str, Any]:
+    def reset_usage(
+        self, key_value: str, *, model_id: str | None = None
+    ) -> dict[str, Any]:
         kh = _key_hash(key_value)
         date_key = _current_quota_date_key()
         norm_model = normalize_policy_model_id(model_id) if model_id else None
@@ -821,12 +905,17 @@ class ApiKeyUsageStore:
                 self._global_windows.pop(kh, None)
                 for mk in [k for k in self._model_windows if k[0] == kh]:
                     self._model_windows.pop(mk, None)
-            self._save_locked()
+            self._dirty = True
+            self._dirty_path = self._usage_file()
+        self.flush()
         return self.get_usage_snapshot(key_value)
 
     def clear_memory(self) -> None:
         """用于单元测试隔离。"""
         with self._lock:
+            self._cancel_timer_locked()
+            self._dirty = False
+            self._dirty_path = None
             self._loaded_path = None
             self._usage.clear()
             self._global_windows.clear()
@@ -834,6 +923,7 @@ class ApiKeyUsageStore:
 
 
 api_key_usage_store = ApiKeyUsageStore()
+atexit.register(api_key_usage_store.flush)
 
 
 def purge_expired_api_keys(
@@ -911,6 +1001,7 @@ def purge_expired_api_keys(
             atomic_write_text(
                 resolved,
                 yaml.dump(parsed, allow_unicode=True, sort_keys=False),
+                mode=0o600,
             )
             invalidate_config_cache()
         except Exception as exc:
@@ -930,12 +1021,12 @@ def purge_expired_api_keys(
 
 
 async def api_key_expiry_cleanup_loop(interval_seconds: float = 60.0) -> None:
-    """后台定时巡检任务：定期自动清理已过期的 API Key。"""
+    """后台定时巡检任务：在线程池中定期自动清理已过期的 API Key，避免阻塞主事件循环。"""
     import asyncio
 
     while True:
         try:
-            removed = purge_expired_api_keys()
+            removed = await asyncio.to_thread(purge_expired_api_keys)
             if removed:
                 logger.info("定时巡检已自动清理 %d 个过期 API Key", len(removed))
         except asyncio.CancelledError:
@@ -946,17 +1037,20 @@ async def api_key_expiry_cleanup_loop(interval_seconds: float = 60.0) -> None:
 
 
 def get_api_key_policy_for_token(token: str | None) -> dict[str, Any] | None:
-    """根据请求携带的 token 查找对应 API Key 规则；未找到（如免密或环境变量 Key）返回 None。"""
+    """使用常量时间比对根据请求携带的 token 查找对应 API Key 规则；未找到返回 None。"""
     if not token:
         return None
     from aistudio_api.infrastructure.gateway.model_defaults import (
         get_configured_api_key_items,
     )
 
+    candidate_bytes = str(token).encode("utf-8", "surrogatepass")
+    matched: dict[str, Any] | None = None
     for item in get_configured_api_key_items():
-        if item.get("key") == token:
-            return item
-    return None
+        key_val = str(item.get("key") or "")
+        if key_val and secrets.compare_digest(candidate_bytes, key_val.encode("utf-8")):
+            matched = item
+    return matched
 
 
 def enforce_api_key_policy(
@@ -964,16 +1058,17 @@ def enforce_api_key_policy(
     model_id: str,
     *,
     consume: bool = True,
+    record_rpm: bool = True,
 ) -> None:
     """在模型调用入口强制执行当前 API Key 的权限、次数与每分钟速率限制。
-    consume=False 时仅检查过期、禁用与模型白名单，不扣减配额（供断连缓存回放命中复用）。
+    consume=False 时仍校验已超额与 RPM 滑窗（可通过 record_rpm=False 避免缓存回放预检重复记窗），不扣减日/总生成计数。
     """
     if request is None:
         return
     req_state = getattr(request, "state", None)
     if req_state is None:
         return
-    if getattr(req_state, "is_admin_api_token", False):
+    if getattr(req_state, "is_admin_api_token", False) is True:
         return
     token = getattr(req_state, "api_key_token", None)
     if not token:
@@ -982,7 +1077,10 @@ def enforce_api_key_policy(
     if policy is None:
         return
     api_key_usage_store.check_and_consume(
-        policy=policy, model_id=model_id, consume=consume
+        policy=policy,
+        model_id=model_id,
+        consume=consume,
+        record_rpm=record_rpm,
     )
 
 
@@ -990,7 +1088,7 @@ def filter_model_items_for_request(
     request: Request | None,
     items: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """若客户端拉取模型列表时携带了带模型白名单的 API Key，则仅返回该 Key 被允许的模型（含其变体）。"""
+    """若客户端拉取模型列表或详情时携带了 API Key，则校验过期/禁用状态并按模型白名单过滤。"""
     if request is None:
         return items
     from aistudio_api.api.dependencies import (
@@ -1000,15 +1098,16 @@ def filter_model_items_for_request(
     from aistudio_api.config import settings
 
     req_state = getattr(request, "state", None)
-    if req_state is not None and getattr(req_state, "is_admin_api_token", False):
+    if (
+        req_state is not None
+        and getattr(req_state, "is_admin_api_token", False) is True
+    ):
         return items
     token = (
         getattr(req_state, "api_key_token", None) if req_state is not None else None
     ) or _extract_request_token(request)
     if not token:
         return items
-    # 公开 /v1/models 不在主事件循环同步执行 200k 次 PBKDF2（防止未授权公网请求制造 CPU DoS）；
-    # 环境变量密码仍做 O(1) 常量时间比对，UI 密码持有者本就不在 api_keys 中（get_api_key_policy_for_token 返回 None）
     if (
         settings.web_password
         and settings.web_password.strip()
@@ -1018,7 +1117,7 @@ def filter_model_items_for_request(
     policy = get_api_key_policy_for_token(str(token))
     if policy is None:
         return items
-    if not policy.get("enabled", True):
+    if is_api_key_expired(policy) or not policy.get("enabled", True):
         return []
     allowed = policy.get("allowed_models") or []
     if not allowed:

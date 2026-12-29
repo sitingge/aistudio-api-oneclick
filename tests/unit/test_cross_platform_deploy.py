@@ -35,7 +35,9 @@ def test_unix_scripts_and_docker_files_use_lf_without_bom(rel_path: str) -> None
     assert not raw.startswith(b"\xef\xbb\xbf"), f"{rel_path} 不应包含 UTF-8 BOM"
 
 
-@pytest.mark.parametrize("compose_name", ["docker-compose.yml", "docker-compose.deploy.yml"])
+@pytest.mark.parametrize(
+    "compose_name", ["docker-compose.yml", "docker-compose.deploy.yml"]
+)
 def test_docker_compose_yaml_valid_and_uses_health_endpoint(compose_name: str) -> None:
     data = yaml.safe_load((PROJECT_ROOT / compose_name).read_text(encoding="utf-8"))
     svc = data["services"]["aistudio-api"]
@@ -99,16 +101,18 @@ def test_browser_paths_and_launch_on_linux_and_macos(
 
     # 非 Windows 调用 _copy_shared / _dpapi_unprotect 不抛 AttributeError
     monkeypatch.setattr(browser_cookies.os, "name", "posix")
-    assert browser_cookies._copy_shared(prof / "cookies.sqlite", tmp_path / "out") is False
+    assert (
+        browser_cookies._copy_shared(prof / "cookies.sqlite", tmp_path / "out") is False
+    )
     with pytest.raises(OSError):
         browser_cookies._dpapi_unprotect(b"abc")
 
-    # 模拟 Linux 下 open_pg_in_real_browser 对无 .exe 后缀的 firefox 传 -P
+    # 模拟 Linux 下 open_pg_in_real_browser 对无 .exe 后缀的 firefox 传 -P 与 -new-tab
     monkeypatch.setattr(extension_bridge.sys, "platform", "linux")
     monkeypatch.setattr(
         extension_bridge,
         "find_real_browser_executable",
-        lambda _pref=None: "/usr/bin/firefox",
+        lambda _pref=None, **_kw: ("/usr/bin/firefox", "firefox"),
     )
     popen_mock = MagicMock()
     monkeypatch.setattr(extension_bridge.subprocess, "Popen", popen_mock)
@@ -119,4 +123,10 @@ def test_browser_paths_and_launch_on_linux_and_macos(
     )
     assert res["ok"] is True
     called_args = popen_mock.call_args.args[0]
-    assert called_args == ["/usr/bin/firefox", "-P", "default-release", "https://aistudio.google.com/"]
+    assert called_args == [
+        "/usr/bin/firefox",
+        "-P",
+        "default-release",
+        "-new-tab",
+        "https://aistudio.google.com/",
+    ]

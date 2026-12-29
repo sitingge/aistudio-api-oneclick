@@ -1,3 +1,9 @@
+const extApi = typeof browser !== 'undefined' && browser?.runtime ? browser : chrome
+
+const DEFAULT_BASE_URL = 'http://127.0.0.1:8080'
+
+let cachedHasRemotePassword = false
+
 function fmtTime(ts) {
   if (!ts) return '-'
   try {
@@ -7,31 +13,78 @@ function fmtTime(ts) {
   }
 }
 
-function isLocalGatewayUrl(urlStr) {
-  if (!urlStr || typeof urlStr !== 'string') return true
+function isLocalHostname(hostname) {
+  const host = String(hostname || '').trim().toLowerCase()
+  return host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1'
+}
+
+function parseGatewayUrl(urlStr) {
+  const raw = typeof urlStr === 'string' ? urlStr.trim() : ''
+  if (!raw) {
+    return { ok: false, error: '网关地址不能为空', isLocal: true, protocol: '', baseUrl: '' }
+  }
+  let parsed
   try {
-    const parsed = new URL(urlStr.trim())
-    const host = (parsed.hostname || '').toLowerCase()
-    return host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1'
+    parsed = new URL(raw)
   } catch {
-    return false
+    return {
+      ok: false,
+      error: '网关地址格式无效，请输入完整的 http:// 或 https:// 地址',
+      isLocal: false,
+      protocol: '',
+      baseUrl: '',
+    }
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return {
+      ok: false,
+      error: '仅允许 http:// 或 https:// 协议的网关地址',
+      isLocal: false,
+      protocol: parsed.protocol,
+      baseUrl: '',
+    }
+  }
+  return {
+    ok: true,
+    error: '',
+    parsed,
+    protocol: parsed.protocol,
+    isLocal: isLocalHostname(parsed.hostname),
+    baseUrl: `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, ''),
   }
 }
 
-function updateRemotePwdVisibility(urlStr) {
-  const isLocal = isLocalGatewayUrl(urlStr)
-  const wrap = document.getElementById('remotePwdWrap')
+function updateModeVisibility(urlStr) {
+  const parsed = parseGatewayUrl(urlStr || DEFAULT_BASE_URL)
+  const isLocal = parsed.ok ? parsed.isLocal : false
+  const remoteWrap = document.getElementById('remotePwdWrap')
   const hint = document.getElementById('localModeHint')
-  if (wrap) wrap.style.display = isLocal ? 'none' : 'block'
+  if (remoteWrap) remoteWrap.style.display = isLocal ? 'none' : 'block'
   if (hint) {
-    hint.textContent = isLocal
-      ? '当前为本机直连地址：免密通信，不受后台密码或外部攻击影响。'
-      : '检测到跨设备/远程网关地址：必须填写目标网关的管理密码才能推送 Cookie。'
+    if (!parsed.ok) {
+      hint.textContent = parsed.error
+    } else if (isLocal) {
+      hint.textContent =
+        '当前为本机直连地址：免密通信，不受后台密码修改或外部攻击 429 锁定影响。'
+    } else {
+      hint.textContent =
+        '检测到其他设备/远程网关地址：必须填写目标网关的管理密码才能推送 Cookie。'
+    }
+  }
+}
+
+function setSafePanelHref(linkEl, baseUrl) {
+  if (!linkEl) return
+  const parsed = parseGatewayUrl(baseUrl)
+  if (parsed.ok) {
+    linkEl.href = `${parsed.baseUrl}/`
+  } else {
+    linkEl.href = `${DEFAULT_BASE_URL}/`
   }
 }
 
 async function refreshStatus() {
-  const res = await chrome.runtime.sendMessage({ type: 'status' })
+  const res = await extApi.runtime.sendMessage({ type: 'status' })
   if (!res) return
 
   const instanceBadge = document.getElementById('instanceBadge')
@@ -43,13 +96,15 @@ async function refreshStatus() {
   const remotePwdInput = document.getElementById('remotePwdInput')
   const openPanelLink = document.getElementById('openPanelLink')
 
+  cachedHasRemotePassword = Boolean(res.settings?.hasRemotePassword)
+
   if (instanceBadge && res.identity) {
     instanceBadge.textContent = `${res.identity.browserLabel} (${res.identity.instanceId.slice(-6)})`
     instanceBadge.className = 'badge ok'
   }
 
   if (res.remoteAuthPaused) {
-    gwBadge.textContent = '远程需密码(已暂停)'
+    gwBadge.textContent = '远程鉴权(已暂停)'
     gwBadge.className = 'badge warn'
   } else if (res.gatewayReachable) {
     gwBadge.textContent = res.settings?.isLocal ? '本机已连接' : '远程已连接'
@@ -68,7 +123,9 @@ async function refreshStatus() {
   }
 
   const last = res.lastResult
-  if (res.remoteAuthPaused && res.remoteAuthError) {
+  if (res.localAuthPaused && res.localAuthError) {
+    statusMsg.textContent = `已暂停：${res.localAuthError}`
+  } else if (res.remoteAuthPaused && res.remoteAuthError) {
     statusMsg.textContent = `已暂停：${res.remoteAuthError}`
   } else if (last && last.message) {
     statusMsg.textContent = `最近 (${fmtTime(last.at)})：${last.message}`
@@ -80,15 +137,18 @@ async function refreshStatus() {
     browserLabelInput.value = res.identity?.browserLabel || ''
   }
   if (baseUrlInput && !baseUrlInput.dataset.dirty) {
-    baseUrlInput.value = res.settings?.baseUrl || 'http://127.0.0.1:8080'
+    baseUrlInput.value = res.settings?.baseUrl || DEFAULT_BASE_URL
   }
   if (remotePwdInput && !remotePwdInput.dataset.dirty) {
-    remotePwdInput.value = res.settings?.remotePassword || ''
+    remotePwdInput.value = ''
+    remotePwdInput.placeholder = cachedHasRemotePassword
+      ? '已保存管理密码（留空保持不变，输入新密码可替换）'
+      : '请输入目标设备 Web 后台管理密码'
   }
-  updateRemotePwdVisibility(baseUrlInput?.value || res.settings?.baseUrl || 'http://127.0.0.1:8080')
-  if (openPanelLink) {
-    openPanelLink.href = `${(res.settings?.baseUrl || 'http://127.0.0.1:8080').replace(/\/+$/, '')}/`
-  }
+
+  const displayUrl = baseUrlInput?.value || res.settings?.baseUrl || DEFAULT_BASE_URL
+  updateModeVisibility(displayUrl)
+  setSafePanelHref(openPanelLink, res.settings?.baseUrl || DEFAULT_BASE_URL)
 }
 
 document.addEventListener('DOMContentLoaded', () => {
@@ -101,18 +161,22 @@ document.addEventListener('DOMContentLoaded', () => {
   const saveBtn = document.getElementById('saveBtn')
   const statusMsg = document.getElementById('statusMsg')
 
-  browserLabelInput?.addEventListener('input', () => { browserLabelInput.dataset.dirty = '1' })
+  browserLabelInput?.addEventListener('input', () => {
+    browserLabelInput.dataset.dirty = '1'
+  })
   baseUrlInput?.addEventListener('input', () => {
     baseUrlInput.dataset.dirty = '1'
-    updateRemotePwdVisibility(baseUrlInput.value)
+    updateModeVisibility(baseUrlInput.value)
   })
-  remotePwdInput?.addEventListener('input', () => { remotePwdInput.dataset.dirty = '1' })
+  remotePwdInput?.addEventListener('input', () => {
+    remotePwdInput.dataset.dirty = '1'
+  })
 
   syncBtn?.addEventListener('click', async () => {
     syncBtn.disabled = true
     syncBtn.textContent = '同步中...'
     try {
-      await chrome.runtime.sendMessage({ type: 'push-now' })
+      await extApi.runtime.sendMessage({ type: 'push-now' })
       await refreshStatus()
     } finally {
       syncBtn.disabled = false
@@ -124,7 +188,7 @@ document.addEventListener('DOMContentLoaded', () => {
     importAllBtn.disabled = true
     importAllBtn.textContent = '正在探活并导入全部账号...'
     try {
-      await chrome.runtime.sendMessage({ type: 'import-all' })
+      await extApi.runtime.sendMessage({ type: 'import-all' })
       await refreshStatus()
     } finally {
       importAllBtn.disabled = false
@@ -136,7 +200,7 @@ document.addEventListener('DOMContentLoaded', () => {
     refreshBtn.disabled = true
     refreshBtn.textContent = '刷新中...'
     try {
-      await chrome.runtime.sendMessage({ type: 'refresh-now' })
+      await extApi.runtime.sendMessage({ type: 'refresh-now' })
       await refreshStatus()
     } finally {
       refreshBtn.disabled = false
@@ -145,37 +209,49 @@ document.addEventListener('DOMContentLoaded', () => {
   })
 
   saveBtn?.addEventListener('click', async () => {
-    const nextUrl = baseUrlInput?.value?.trim() || 'http://127.0.0.1:8080'
-    const isLocal = isLocalGatewayUrl(nextUrl)
-    const remotePassword = isLocal ? '' : (remotePwdInput?.value || '').trim()
-    if (!isLocal && !remotePassword) {
+    const rawUrl = baseUrlInput?.value?.trim() || DEFAULT_BASE_URL
+    const parsed = parseGatewayUrl(rawUrl)
+    if (!parsed.ok) {
+      statusMsg.textContent = parsed.error
+      baseUrlInput?.focus()
+      return
+    }
+    const typedRemotePwd = (remotePwdInput?.value || '').trim()
+    if (!parsed.isLocal && !typedRemotePwd && !cachedHasRemotePassword) {
       statusMsg.textContent = '向其他设备推送 Cookie 必须填写目标网关的管理密码。'
       remotePwdInput?.focus()
       return
     }
+
     saveBtn.disabled = true
     try {
-      // 跨设备推送时按需申请目标站点的可选主机权限（拒绝也不阻断标准 CORS 请求）
-      if (!isLocal && chrome.permissions?.request) {
+      // 跨设备推送时仅在所有校验通过后按需申请目标站点的可选主机权限（符合 Firefox 用户手势策略）
+      if (!parsed.isLocal && extApi.permissions?.request) {
         try {
-          const parsed = new URL(nextUrl)
-          await chrome.permissions.request({ origins: [`${parsed.protocol}//${parsed.host}/*`] })
+          await extApi.permissions.request({
+            origins: [`${parsed.protocol}//${parsed.parsed.host}/*`],
+          })
         } catch {
           // 忽略可选权限申请异常
         }
       }
-      const saveResp = await chrome.runtime.sendMessage({
+      const saveResp = await extApi.runtime.sendMessage({
         type: 'save-settings',
         browserLabel: browserLabelInput?.value?.trim() || '',
-        baseUrl: nextUrl,
-        remotePassword,
+        baseUrl: parsed.baseUrl,
+        remotePassword: typedRemotePwd,
+        keepExistingRemotePassword: !typedRemotePwd && cachedHasRemotePassword,
       })
       delete browserLabelInput.dataset.dirty
       delete baseUrlInput.dataset.dirty
-      if (remotePwdInput) delete remotePwdInput.dataset.dirty
-      statusMsg.textContent = saveResp?.ok === false
-        ? (saveResp.error || '保存失败')
-        : '设置已保存并已尝试同步。'
+      if (remotePwdInput) {
+        delete remotePwdInput.dataset.dirty
+        remotePwdInput.value = ''
+      }
+      statusMsg.textContent =
+        saveResp?.ok === false
+          ? saveResp.error || '保存失败'
+          : '设置已保存并已尝试同步。'
       await refreshStatus()
     } finally {
       saveBtn.disabled = false

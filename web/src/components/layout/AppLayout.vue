@@ -169,17 +169,28 @@ async function handleAutoReloadExtensions() {
       await checkExtensionVersion('manual')
       return
     }
-    toast.info(`已向 ${res.dispatched_count} 个浏览器扩展下发重载指令，等待 3 秒后自动复检...`)
-    await new Promise((resolve) => setTimeout(resolve, 2800))
-    const status = await poolApi.extensionStatus()
-    extStatus.value = status
-    if (status.version_mismatch && (status.mismatched_instances?.length ?? 0) > 0) {
+    toast.info(`已向 ${res.dispatched_count} 个浏览器扩展下发重载指令，正在等待扩展回连确认...`)
+    let status: ExtensionSyncStatus | null = null
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 1200))
+      status = await poolApi.extensionStatus()
+      extStatus.value = status
+      if (!status.version_mismatch || (status.mismatched_instances?.length ?? 0) === 0) {
+        break
+      }
+    }
+    if (status && status.version_mismatch && (status.mismatched_instances?.length ?? 0) > 0) {
       extMismatchModalOpen.value = true
-      toast.warning(
-        '仍有旧版扩展（v2.3.4 及以下）需要升级一次，可在弹窗中点击「安全重启浏览器升级」或手动重新加载',
-        6000,
+      const hasTrueLegacy = (status.mismatched_instances ?? []).some(
+        (item) => item.supports_auto_reload === false,
       )
-    } else {
+      toast.warning(
+        hasTrueLegacy
+          ? '仍有旧版扩展（v2.3.4 及以下）需要升级一次，可在弹窗中点击「安全重启浏览器升级」或手动重新加载'
+          : '扩展已收到重载指令，但浏览器仍报告旧版本号（常见于 manifest 变更后未重读磁盘），请在扩展页点一次「重新加载」或重启浏览器',
+        7000,
+      )
+    } else if (status) {
       extMismatchModalOpen.value = false
       if (status.server_boot_id) {
         localStorage.setItem(EXT_CHECKED_BOOT_KEY, status.server_boot_id)

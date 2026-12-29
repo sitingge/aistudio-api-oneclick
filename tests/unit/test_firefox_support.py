@@ -10,15 +10,15 @@ from pathlib import Path
 from aistudio_api.infrastructure.browser import browser_cookies, extension_bridge
 
 
-def test_firefox_extension_manifest_and_xpi_valid():
-    """验证 extension-firefox/manifest.json 与 .xpi 包符合 Firefox MV3 规范。"""
+def test_firefox_extension_manifest_and_xpi_valid(tmp_path):
+    """验证 extension-firefox/manifest.json 符合 Firefox MV3 规范，且 pack_extensions 可正确打 .xpi 包。"""
+    import importlib.util
+
     root = Path(__file__).resolve().parents[2]
     ff_dir = root / "extension-firefox"
     manifest_path = ff_dir / "manifest.json"
-    xpi_path = ff_dir / "aistudio-pg-cookie-sync.xpi"
 
     assert manifest_path.is_file()
-    assert xpi_path.is_file()
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert manifest["manifest_version"] == 3
@@ -26,8 +26,24 @@ def test_firefox_extension_manifest_and_xpi_valid():
     assert manifest["background"] == {"scripts": ["background.js"]}
     gecko = manifest["browser_specific_settings"]["gecko"]
     assert gecko["id"] == extension_bridge.FIREFOX_EXTENSION_ID
+    # Google 核心认证 Cookie（SAPISID / SID / __Secure-1PSID 等）位于 .google.com，
+    # Firefox WebExtension 同样必须保留 *://*.google.com/* 权限才能读取到 Cookie。
+    assert "*://*.google.com/*" in manifest["host_permissions"]
+    assert "http://127.0.0.1/*" in manifest["host_permissions"]
+    assert "http://localhost/*" in manifest["host_permissions"]
 
-    with zipfile.ZipFile(xpi_path, "r") as zf:
+    spec = importlib.util.spec_from_file_location(
+        "pack_extensions_test", root / "scripts" / "pack_extensions.py"
+    )
+    assert spec is not None and spec.loader is not None
+    pack_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pack_mod)
+
+    out_xpi = tmp_path / "aistudio-pg-cookie-sync.xpi"
+    ver, size = pack_mod._pack(ff_dir, out_xpi, pack_mod.FIREFOX_FILES)
+    assert ver == manifest["version"]
+    assert size > 0
+    with zipfile.ZipFile(out_xpi, "r") as zf:
         names = set(zf.namelist())
     assert {"manifest.json", "background.js", "popup.html", "popup.js"}.issubset(names)
 
@@ -65,7 +81,9 @@ def test_discover_firefox_extension_profiles_and_launch_args(tmp_path, monkeypat
         ),
         encoding="utf-8",
     )
-    ext_data_dir = prof_dir / "browser-extension-data" / extension_bridge.FIREFOX_EXTENSION_ID
+    ext_data_dir = (
+        prof_dir / "browser-extension-data" / extension_bridge.FIREFOX_EXTENSION_ID
+    )
     ext_data_dir.mkdir(parents=True)
     (ext_data_dir / "storage.js").write_text(
         json.dumps({"instanceId": "br_ff12345678"}), encoding="utf-8"
@@ -94,7 +112,7 @@ def test_discover_firefox_extension_profiles_and_launch_args(tmp_path, monkeypat
     monkeypatch.setattr(
         extension_bridge,
         "find_real_browser_executable",
-        lambda preferred=None: str(fake_ff),
+        lambda preferred=None, **_kw: (str(fake_ff), "firefox"),
     )
     monkeypatch.setattr(
         extension_bridge.subprocess,
@@ -107,7 +125,9 @@ def test_discover_firefox_extension_profiles_and_launch_args(tmp_path, monkeypat
         profile_dir="default-release",
     )
     assert res["ok"] is True
-    assert launched_args == [[str(fake_ff), "-P", "default-release", extension_bridge.PG_URL]]
+    assert launched_args == [
+        [str(fake_ff), "-P", "default-release", "-new-tab", extension_bridge.PG_URL]
+    ]
 
 
 def test_read_firefox_cookies_sqlite(tmp_path, monkeypatch):
@@ -124,9 +144,7 @@ def test_read_firefox_cookies_sqlite(tmp_path, monkeypatch):
     db_path = prof_dir / "cookies.sqlite"
     conn = sqlite3.connect(db_path)
     try:
-        conn.execute(
-            "CREATE TABLE moz_cookies (host TEXT, name TEXT, value TEXT)"
-        )
+        conn.execute("CREATE TABLE moz_cookies (host TEXT, name TEXT, value TEXT)")
         conn.execute(
             "INSERT INTO moz_cookies (host, name, value) VALUES (?, ?, ?)",
             (".google.com", "SAPISID", "ff_sapisid_val"),
@@ -138,6 +156,10 @@ def test_read_firefox_cookies_sqlite(tmp_path, monkeypatch):
         conn.execute(
             "INSERT INTO moz_cookies (host, name, value) VALUES (?, ?, ?)",
             (".example.com", "SAPISID", "wrong_domain"),
+        )
+        conn.execute(
+            "INSERT INTO moz_cookies (host, name, value) VALUES (?, ?, ?)",
+            ("evilgoogle.com", "SAPISID", "spoofed_sapisid"),
         )
         conn.commit()
     finally:

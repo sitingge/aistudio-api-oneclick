@@ -57,33 +57,100 @@ function Sync-SessionPath {
     $env:Path = ($unique -join ';')
 }
 
+function Test-HttpProxyConnect([string]$HostAddr, [int]$Port) {
+    $tcp = $null
+    try {
+        $tcp = New-Object System.Net.Sockets.TcpClient
+        $async = $tcp.BeginConnect($HostAddr, $Port, $null, $null)
+        if (-not ($async.AsyncWaitHandle.WaitOne(150, $false) -and $tcp.Connected)) {
+            return $false
+        }
+        $tcp.EndConnect($async)
+        $stream = $tcp.GetStream()
+        $stream.ReadTimeout = 500
+        $stream.WriteTimeout = 500
+        $reqBytes = [System.Text.Encoding]::ASCII.GetBytes("CONNECT www.google.com:443 HTTP/1.1`r`nHost: www.google.com:443`r`n`r`n")
+        $stream.Write($reqBytes, 0, $reqBytes.Length)
+        $buf = New-Object byte[] 256
+        $n = $stream.Read($buf, 0, $buf.Length)
+        if ($n -le 0) { return $false }
+        $head = ([System.Text.Encoding]::ASCII.GetString($buf, 0, $n) -split "`r`n")[0]
+        return ($head -match "^HTTP/1\.[01]\s+(200|407)\b")
+    } catch {
+        return $false
+    } finally {
+        if ($tcp) { $tcp.Close() }
+    }
+}
+
 function Get-DetectedProxy([string]$explicit) {
     if (-not [string]::IsNullOrWhiteSpace($explicit)) { return $explicit.Trim() }
     foreach ($var in @("AISTUDIO_PROXY", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")) {
         $val = [System.Environment]::GetEnvironmentVariable($var)
         if (-not [string]::IsNullOrWhiteSpace($val)) { return $val.Trim() }
     }
+    $regExplicitlyOff = $false
     try {
         $reg = Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings" -ErrorAction SilentlyContinue
-        if ($reg -and $reg.ProxyEnable -eq 1 -and -not [string]::IsNullOrWhiteSpace($reg.ProxyServer)) {
-            $raw = ([string]$reg.ProxyServer).Trim()
-            if ($raw -match "^https?://") { return $raw }
-            if ($raw -match "https?=([^;]+)") { return "http://" + $matches[1] }
-            return "http://" + $raw
+        if ($reg) {
+            if ($reg.ProxyEnable -eq 1 -and -not [string]::IsNullOrWhiteSpace($reg.ProxyServer)) {
+                $raw = ([string]$reg.ProxyServer).Trim()
+                if ($raw -match "^https?://") { return $raw }
+                if ($raw -match "https?=([^;]+)") { return "http://" + $matches[1] }
+                return "http://" + $raw
+            }
+            if ($reg.ProxyEnable -eq 0) {
+                $regExplicitlyOff = $true
+            }
         }
     } catch {}
+    if ($regExplicitlyOff) { return "" }
     foreach ($port in @(7890, 7897, 10808, 10809, 2080)) {
-        try {
-            $tcp = New-Object System.Net.Sockets.TcpClient
-            $async = $tcp.BeginConnect("127.0.0.1", $port, $null, $null)
-            if ($async.AsyncWaitHandle.WaitOne(80, $false) -and $tcp.Connected) {
-                $tcp.Close()
-                return "http://127.0.0.1:$port"
-            }
-            $tcp.Close()
-        } catch {}
+        if (Test-HttpProxyConnect "127.0.0.1" $port) {
+            return "http://127.0.0.1:$port"
+        }
     }
     return ""
+}
+
+function Install-UvVerifiedArchive {
+    $uvVersion = if (-not [string]::IsNullOrWhiteSpace($env:AISTUDIO_UV_VERSION)) { $env:AISTUDIO_UV_VERSION.Trim() } else { "0.10.4" }
+    $archiveName = "uv-x86_64-pc-windows-msvc.zip"
+    $baseUrl = "https://github.com/astral-sh/uv/releases/download/$uvVersion/$archiveName"
+    $shaUrl = "$baseUrl.sha256"
+    $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("aistudio_uv_" + [System.Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+    try {
+        $zipPath = Join-Path $tmpDir $archiveName
+        $shaPath = Join-Path $tmpDir "$archiveName.sha256"
+        Invoke-WebRequest -Uri $baseUrl -OutFile $zipPath -TimeoutSec 60 -UseBasicParsing -ErrorAction Stop
+        Invoke-WebRequest -Uri $shaUrl -OutFile $shaPath -TimeoutSec 20 -UseBasicParsing -ErrorAction Stop
+        $expectedRaw = ((Get-Content $shaPath -Raw -ErrorAction Stop).Trim() -split "\s+")[0].ToLowerInvariant()
+        if ($expectedRaw -notmatch "^[0-9a-f]{64}$") {
+            Write-Warn "uv 官方 SHA-256 摘要格式异常，拒绝安装。"
+            return $false
+        }
+        $actual = (Get-FileHash -Path $zipPath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+        if ($actual -ne $expectedRaw) {
+            Write-Warn "uv 归档 SHA-256 校验失败: 期望 $expectedRaw, 实际 $actual"
+            return $false
+        }
+        $extractDir = Join-Path $tmpDir "extracted"
+        Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+        $uvExe = Get-ChildItem -Path $extractDir -Filter "uv.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $uvExe) { return $false }
+        $destBin = "$env:USERPROFILE\.local\bin"
+        New-Item -ItemType Directory -Path $destBin -Force | Out-Null
+        Copy-Item $uvExe.FullName (Join-Path $destBin "uv.exe") -Force
+        $uvxExe = Get-ChildItem -Path $extractDir -Filter "uvx.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($uvxExe) { Copy-Item $uvxExe.FullName (Join-Path $destBin "uvx.exe") -Force }
+        Sync-SessionPath
+        return [bool](Get-Command "uv" -ErrorAction SilentlyContinue)
+    } catch {
+        return $false
+    } finally {
+        Remove-Item $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 Sync-SessionPath
@@ -101,27 +168,10 @@ if ((Test-Path $uvToml) -and ((Get-Content $uvToml -Raw -ErrorAction SilentlyCon
     Remove-Item $uvToml -Force -ErrorAction SilentlyContinue
 }
 
-# 2. 检查并自动安装 uv
+# 2. 检查并自动安装 uv（固定版本官方归档 + SHA-256 校验，禁止无校验远端脚本直跑）
 if (-not (Get-Command "uv" -ErrorAction SilentlyContinue)) {
-    Write-Step "未检测到 uv，正在自动安装..."
-    $uvInstalled = $false
-    # 安装脚本会直接执行，只允许官方地址，不使用第三方镜像
-    foreach ($installerUrl in @(
-        "https://astral.sh/uv/install.ps1",
-        "https://github.com/astral-sh/uv/releases/latest/download/uv-installer.ps1"
-    )) {
-        try {
-            $scriptBody = Invoke-RestMethod -Uri $installerUrl -TimeoutSec 30
-            if (-not [string]::IsNullOrWhiteSpace($scriptBody)) {
-                Invoke-Expression $scriptBody
-                Sync-SessionPath
-                if (Get-Command "uv" -ErrorAction SilentlyContinue) {
-                    $uvInstalled = $true
-                    break
-                }
-            }
-        } catch {}
-    }
+    Write-Step "未检测到 uv，正在通过官方归档与 SHA-256 校验自动安装..."
+    $uvInstalled = Install-UvVerifiedArchive
     if (-not $uvInstalled -and (Get-Command "winget" -ErrorAction SilentlyContinue)) {
         & winget install -e --id astral-sh.uv --accept-source-agreements --accept-package-agreements
         Sync-SessionPath
@@ -129,7 +179,7 @@ if (-not (Get-Command "uv" -ErrorAction SilentlyContinue)) {
 }
 
 if (-not (Get-Command "uv" -ErrorAction SilentlyContinue)) {
-    Write-Host "错误: 自动安装 uv 失败。请手动执行: powershell -ExecutionPolicy ByPass -c `"irm https://astral.sh/uv/install.ps1 | iex`"" -ForegroundColor Red
+    Write-Host "错误: 自动安装 uv 失败。请手动通过 winget install --id astral-sh.uv 安装后重试。" -ForegroundColor Red
     exit 1
 }
 Write-Ok "检测到 $(uv --version)"

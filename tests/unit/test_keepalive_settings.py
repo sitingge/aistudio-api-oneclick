@@ -16,7 +16,10 @@ def test_override_file_wins_over_yaml(tmp_path, monkeypatch):
     fake = type("_Settings", (), {"data_dir": str(data_dir)})()
     monkeypatch.setattr("aistudio_api.config.settings", fake, raising=False)
     # 只有 yaml 时按 yaml
-    assert model_defaults.get_configured_cookie_keepalive(cfg_path)["interval_minutes"] == 30.0
+    assert (
+        model_defaults.get_configured_cookie_keepalive(cfg_path)["interval_minutes"]
+        == 30.0
+    )
 
     # 控制台改成 2 分钟后，覆盖 yaml
     model_defaults.set_cookie_keepalive({"interval_minutes": 2}, cfg_path)

@@ -34,7 +34,9 @@ def _load_updater(root: Path):
     return mod
 
 
-def test_file_handler_precedes_console_handler_and_quick_edit_helper(tmp_path, monkeypatch):
+def test_file_handler_precedes_console_handler_and_quick_edit_helper(
+    tmp_path, monkeypatch
+):
     from aistudio_api.config import settings
 
     monkeypatch.setattr(settings, "data_dir", str(tmp_path))
@@ -47,18 +49,22 @@ def test_file_handler_precedes_console_handler_and_quick_edit_helper(tmp_path, m
 
     logger_mod.setup_logging("INFO")
     root_handlers = logging.getLogger().handlers
-    file_indices = [i for i, h in enumerate(root_handlers) if isinstance(h, RotatingFileHandler)]
+    file_indices = [
+        i for i, h in enumerate(root_handlers) if isinstance(h, RotatingFileHandler)
+    ]
     stream_indices = [
-        i
-        for i, h in enumerate(root_handlers)
-        if type(h) is logging.StreamHandler
+        i for i, h in enumerate(root_handlers) if type(h) is logging.StreamHandler
     ]
     assert file_indices and stream_indices
     assert file_indices[0] < stream_indices[0]
 
     uv_handlers = logging.getLogger("uvicorn.error").handlers
-    uv_file = [i for i, h in enumerate(uv_handlers) if isinstance(h, RotatingFileHandler)]
-    uv_stream = [i for i, h in enumerate(uv_handlers) if type(h) is logging.StreamHandler]
+    uv_file = [
+        i for i, h in enumerate(uv_handlers) if isinstance(h, RotatingFileHandler)
+    ]
+    uv_stream = [
+        i for i, h in enumerate(uv_handlers) if type(h) is logging.StreamHandler
+    ]
     assert uv_file and uv_stream
     assert uv_file[0] < uv_stream[0]
 
@@ -68,7 +74,10 @@ def test_h2_keepalive_socket_options_and_httpcore_patch():
     assert (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1) in opts
 
     _install_http2_ping_keepalive()
-    assert getattr(hc_http2.AsyncHTTP2Connection, "_aistudio_h2_ping_installed", False) is True
+    assert (
+        getattr(hc_http2.AsyncHTTP2Connection, "_aistudio_h2_ping_installed", False)
+        is True
+    )
 
     async def _check_client():
         transport = HTTPStreamTransport(proxy_url="")
@@ -107,7 +116,9 @@ def test_updater_v2_prunes_stale_managed_files_and_preserves_user_data(tmp_path)
     (tmp_path / "data" / "accounts.json").write_text('{"keep": true}', encoding="utf-8")
     (tmp_path / "config.yaml").write_text("port: 8080\n", encoding="utf-8")
     (tmp_path / "src" / "aistudio_api").mkdir(parents=True)
-    (tmp_path / "src" / "aistudio_api" / "old_removed_module.py").write_text("# stale", encoding="utf-8")
+    (tmp_path / "src" / "aistudio_api" / "old_removed_module.py").write_text(
+        "# stale", encoding="utf-8"
+    )
     (tmp_path / "scripts").mkdir()
     (tmp_path / "scripts" / "updater.py").write_text(
         (project_root / "scripts" / "updater.py").read_text(encoding="utf-8"),
@@ -117,7 +128,9 @@ def test_updater_v2_prunes_stale_managed_files_and_preserves_user_data(tmp_path)
     archive = _make_zip(
         {
             "src/aistudio_api/new_module.py": b"VALUE = 1\n",
-            "scripts/updater.py": (project_root / "scripts" / "updater.py").read_bytes(),
+            "scripts/updater.py": (
+                project_root / "scripts" / "updater.py"
+            ).read_bytes(),
             "config.yaml": b"port: 9999\n",
             "data/accounts.json": b"{}",
         }
@@ -135,23 +148,27 @@ def test_updater_v2_prunes_stale_managed_files_and_preserves_user_data(tmp_path)
     assert (tmp_path / "src" / "aistudio_api" / "new_module.py").is_file()
     # 用户配置与数据原封不动
     assert (tmp_path / "config.yaml").read_text(encoding="utf-8") == "port: 8080\n"
-    assert (tmp_path / "data" / "accounts.json").read_text(encoding="utf-8") == '{"keep": true}'
+    assert (tmp_path / "data" / "accounts.json").read_text(
+        encoding="utf-8"
+    ) == '{"keep": true}'
 
 
-def test_updater_v2_two_stage_bootstrap_delegates_to_newer_updater(tmp_path):
+def test_updater_writes_newer_updater_to_disk_without_in_process_exec(tmp_path):
+    """OPS-01: 更新包携带新版 scripts/updater.py 时必须仅安全落盘，严禁在当前进程内 exec_module。"""
     project_root = Path(__file__).resolve().parents[2]
     updater = _load_updater(project_root)
 
     (tmp_path / "scripts").mkdir()
-    (tmp_path / "scripts" / "updater.py").write_text("UPDATER_PROTOCOL_VERSION = 1\n", encoding="utf-8")
+    (tmp_path / "scripts" / "updater.py").write_text(
+        "UPDATER_PROTOCOL_VERSION = 1\n", encoding="utf-8"
+    )
+    marker = tmp_path / "should_not_exist.txt"
 
     newer_updater_code = (
+        "from pathlib import Path\n"
+        f"Path({str(marker)!r}).write_text('EXECUTED', encoding='utf-8')\n"
         "UPDATER_PROTOCOL_VERSION = 99\n"
-        "def apply_upstream_update(root, *, repo=None, branch=None, archive_bytes=None, "
-        "remote_override=None, proxy_url=None, _bootstrapped=False):\n"
-        "    return {'ok': True, 'delegated_to': 99, 'had_archive': bool(archive_bytes), "
-        "'_bootstrapped': _bootstrapped, 'remote': remote_override}\n"
-    ).encode("utf-8")
+    ).encode()
 
     archive = _make_zip({"scripts/updater.py": newer_updater_code})
     res = updater.apply_upstream_update(
@@ -160,11 +177,11 @@ def test_updater_v2_two_stage_bootstrap_delegates_to_newer_updater(tmp_path):
         remote_override={"commit_sha": "1111111222222222", "short_sha": "1111111"},
     )
     assert res["ok"] is True
-    assert res["bootstrapped"] is True
-    assert res["delegated_to"] == 99
-    assert res["had_archive"] is True
-    assert res["_bootstrapped"] is True
-    assert "UPDATER_PROTOCOL_VERSION = 99" in (tmp_path / "scripts" / "updater.py").read_text(encoding="utf-8")
+    assert res["bootstrapped"] is False
+    assert not marker.exists(), "新版 updater.py 不得在进程内热加载执行"
+    assert "UPDATER_PROTOCOL_VERSION = 99" in (
+        tmp_path / "scripts" / "updater.py"
+    ).read_text(encoding="utf-8")
 
 
 def test_updater_v3_release_dual_channel_selection_rules(tmp_path):
@@ -543,7 +560,9 @@ def test_h2_keepalive_silent_ping_cap_reset_and_read_timeout(monkeypatch):
                 raise AssertionError("expected ReadTimeout")
             except httpcore.ReadTimeout:
                 elapsed = time.monotonic() - t0
-                assert 0.20 <= elapsed <= 0.90, f"unexpected timeout elapsed={elapsed:.3f}s"
+                assert 0.20 <= elapsed <= 0.90, (
+                    f"unexpected timeout elapsed={elapsed:.3f}s"
+                )
         finally:
             await c4.aclose()
 
@@ -576,7 +595,9 @@ def test_dockerfile_from_args_declared_in_global_scope() -> None:
     seen_first_from = False
     from_arg_refs: list[tuple[int, str]] = []
 
-    for lineno, raw_line in enumerate(dockerfile.read_text(encoding="utf-8").splitlines(), 1):
+    for lineno, raw_line in enumerate(
+        dockerfile.read_text(encoding="utf-8").splitlines(), 1
+    ):
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
@@ -592,7 +613,9 @@ def test_dockerfile_from_args_declared_in_global_scope() -> None:
                 from_arg_refs.append((lineno, m.group(1)))
 
     assert seen_first_from, "Dockerfile must contain at least one FROM instruction"
-    assert from_arg_refs, "Expected parameterized FROM instructions (GO_IMAGE / PYTHON_IMAGE)"
+    assert from_arg_refs, (
+        "Expected parameterized FROM instructions (GO_IMAGE / PYTHON_IMAGE)"
+    )
     for lineno, var_name in from_arg_refs:
         assert var_name in global_args, (
             f"Dockerfile:{lineno} uses ${{{var_name}}} in FROM without declaring ARG {var_name} before the first FROM"
