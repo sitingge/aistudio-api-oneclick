@@ -1,6 +1,6 @@
 aistudio-api 一键包（稳定版）
-版本标签: v2026.12.30.1-stable
+版本标签: v2026.12.30.2-stable
 通道: stable
-构建时间: 2026-12-30 14:16:00
-包含: Linux/VPS全链路适配 + 纯Linux引导控制台 + 自定义位置安装浏览器(含运行时库与中文字体) + Web顶栏安装按钮 + 纯VPS直连续期开关(自动禁用扩展保活) + 阿里云Go镜像回退 + 操作手册 + SpiderMonkey 152签名器
+构建时间: 2026-12-30 22:06:00
+包含: 修复本机反代/隧道外网调用显示unknown + Linux/VPS全链路适配 + 纯Linux引导控制台 + 自定义位置安装浏览器 + 纯VPS直连续期开关 + 操作手册 + SpiderMonkey 152签名器
 启动: Windows 双击 start.bat / Linux 运行 bash start.sh --menu

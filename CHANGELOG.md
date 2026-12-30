@@ -9,6 +9,7 @@
 
 | 日期 | 版本标签 / 提交 | 适用通道 | 重点更新与修复摘要 |
 |---|---|---|---|
+| **2026-12-30** | `v2026.12.30.2` | 稳定版 / 测试版 | **修复经本机隧道/反代（`cloudflared` / `frpc` / Nginx / Caddy）转发的外网调用在日志中显示 `unknown（未知）`**：拆分来源 IP 提取边界 `_is_trusted_ip_forward_peer()` 与 Host/Proto 信任边界 `_is_trusted_proxy_ip()`——未显式配置 `AISTUDIO_TRUSTED_PROXIES` 时，仅默认允许本机回环（`127.0.0.1` / `::1`）解析 `X-Forwarded-For` / `X-Real-IP` / `Forwarded` 还原真实外网 IP（从右向左取值防左侧伪造 `127.0.0.1`，设 `AISTUDIO_TRUSTED_PROXIES=none` 可连回环一并禁用，仍绝不默认信任 Docker 网桥/局域网/公网直连 IP），同时保持 `/pool/network-info` 与同源校验的严格 `X-Forwarded-Host` 防护与 `CF-Connecting-IP` 显式开关不变；统一 `logging_and_dump_middleware` 改用 `resolve_access_ip()` 使实时调用记录与访问审计口径一致；未改动 `waa-signer`，Docker 容器支持直接一键热更新 |
 | **2026-12-30** | `v2026.12.30.1` | 稳定版 / 测试版 | **Linux / VPS 全链路适配 + 引导控制台 + 自定义路径装浏览器 + 纯 VPS 直连续期自动禁用扩展保活 + 完整操作手册**：新增纯 Linux 引导控制台 `scripts/linux_console.py`（`bash start.sh --menu`，零 Windows 依赖；`11` 自定义路径安装独立版浏览器、`12` 纯 VPS 无人值守直连续期开关、`13` 手动重检、`2`/`3` 启停 `Xvfb + noVNC` 虚拟桌面）；Web 控制台顶栏在 Linux 无浏览器时自动显示「安装浏览器」按钮与弹窗（仅启动/更新后/手动触发检测，不轮询）；开放 `PUT /pool/cookies` 的 `allow_direct_rotate` 接口并在开启时**自动禁用扩展保活**（联动 `browser_mode="off"`、`consent="declined"` 与 `/pool/extension/config` `enabled=false`）；`setup-linux-browser.sh` 与 `linux_browser_installer.py` 自动避开 Ubuntu 24.04 snap 空壳、修复 `awk` `SIGPIPE`、`setsid` 防 SSH 断连退出、自动安装 `libnspr4/libnss3` 共享库与 `fonts-noto-cjk` 中文字体、支持 `--browser-bin` 复用与 `--start-url`；`waa-signer/build.sh` 新增阿里云 Go 镜像自动回退（严格保留 SHA-256 校验）；新增 [docs/LINUX_VPS_MANUAL.md](docs/LINUX_VPS_MANUAL.md) 与 [docs/LINUX_VPS_KEEPALIVE.md](docs/LINUX_VPS_KEEPALIVE.md) |
 | **2026-12-29** | `v2026.12.29.1` | 稳定版 / 测试版 | **PR #13 安全审计加固（按 4 项兼容性决策合入）+ PR #6 Schema/工具索引修复 + 扩展 `v2.3.10`（修复未登录误报与多登槽位撞 `u/0`）+ 大请求体按鉴权放行策略**（全栈安全加固含 Fail-Closed 在线更新器强制官方 SHA-256 与 503 维护态、管理密码与 `/v1` API Key 彻底解耦、窄化扩展 CORS、跨站 CSRF 拦截、Go/CGO `waa-signer` 代理与稀疏数组边界加固、默认 `0.0.0.0` 与完整 `defaults/config.yaml` 模板；修复 OpenAI/`/v1beta`/`/v1/responses` 空 `enum`/空 `const`/`$defs+$ref` 报 400 与假流式并行工具调用 `index`；`/v1`/`/v1beta` 对合法 Key 或未设 Key 时的本机/局域网直连默认不拦请求体大小，`AISTUDIO_MAX_REQUEST_BODY_BYTES` 显式配置仍生效；扩展 `v2.3.10` 恢复 `*://*.google.com/*` 修复误报未登录、加速重装长轮询连接并修正重装提示、升级 OGS HTML 多账号解析与重定向 URL 校验、`import-all` 随包携带默认容器 `emails_map`，后端锚点同步先统一无冲突修复 `u/0`~`u/N` 槽位再扩散 Cookie；本版涉及 `waa-signer` 源码更新，Docker 容器请宿主机执行 `docker compose build --no-cache && docker compose up -d` 重建） |
 | **2026-12-28** | `v2026.12.28.3` | 稳定版 / 测试版 | **11 项稳定性与协议深度修复 + 2 处同源隐患封堵 + Chrome/Edge/Firefox 扩展 v2.3.7 适配**（流式无权模型支持默认自动换号重试；保活双循环独立唤醒事件根治 Python 3.13 保存设置后卡死/空转；Docker 入口脚本等待子进程优雅收尾 + Uvicorn 8s 优雅停机；`start.sh` 保留 `.env` 监听地址/端口；`countTokens` 仅校验不扣 Key 次数；400 参数校验与引号回显防误隔离模型并修齐顶层 JSON 报错解包；>1 MB 大请求审计日志去重；Chrome/Edge 与 Firefox 扩展 v2.3.7 持久化远程鉴权暂停态并每 30 分钟自动试探恢复，补齐火狐原生 `browser.*` API 与 ESR 定时器兼容；`/v1/images/generations` 支持 `size` 宽高比/2K/4K 映射与 `n>1` 明确 400 提示；`/v1/responses` 空回复全通道兜底提示；超时错误统一返回 504 `DEADLINE_EXCEEDED` 且修复前 10s 内超时误入 200 保活流；未改动 `waa-signer`，Docker 容器支持直接一键热更新） |
@@ -52,6 +53,13 @@
 ---
 
 ## 详细更新与修复记录
+
+### 2026-12-30 · `v2026.12.30.2`（稳定版 / 测试版）
+- **修复同机隧道/反向代理外网调用显示 `unknown（未知）`**（`activity_log.py`、`app.py`、`tests/unit/test_audit_fix_auth.py`）：
+  - **拆分客户端 IP 提取与 Host/Proto 信任边界**：新增 `_is_trusted_ip_forward_peer()` 专门控制 `X-Forwarded-For` / `X-Real-IP` / `Forwarded` 的来源 IP 解析——显式设置 `AISTUDIO_TRUSTED_PROXIES` 时严格按配置匹配（支持 `none`/`off`/`false`/`0` 禁用包括本机回环在内的一切代理头）；未设置时仅默认信任本机回环（`127.0.0.1` / `::1`），让同机运行的 `cloudflared`、`frpc`、Nginx、Caddy 等隧道/反代转发的外网请求恢复显示真实来源 IP（从右向左跳过可信跳点，客户端在左侧伪造 `127.0.0.1` 无效），绝不默认信任 Docker 网桥、局域网或公网直连 IP。
+  - **安全防线零退化**：`_is_trusted_proxy_ip()` 保持严格显式配置，继续拦住伪造 `X-Forwarded-Host` / `X-Forwarded-Proto` 对 `/pool/network-info` 与同源校验的注入；`CF-Connecting-IP` 仍需显式开启 `AISTUDIO_TRUST_CF_HEADERS=1`；带代理头但解析为回环的请求仍落为 `unknown`，绝不绕过免密本机校验。
+  - **审计与实时活动口径一致**：`app.py` 中 `logging_and_dump_middleware` 统一改为 `activity_log.resolve_access_ip(request)`，避免无转发头的代理请求在实时记录中误显 `127.0.0.1`。
+  - *注：本版本未改动 `waa-signer` 源码，`v2026.12.25.2+` Docker 容器支持直接后台一键热更新。*
 
 ### 2026-12-28 · `v2026.12.28.3`（稳定版 / 测试版）
 - **流式无权限模型自动换号 + 保活双循环防卡死 + Docker 优雅停机 + `start.sh` 兼容 `.env`**：

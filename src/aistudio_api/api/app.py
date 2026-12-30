@@ -983,7 +983,7 @@ async def logging_and_dump_middleware(request, call_next):
     received_at = time.time()
     start_time = time.perf_counter()
     path = request.url.path
-    client_ip = activity_log.extract_client_ip(request)
+    client_ip = activity_log.resolve_access_ip(request)
     request.state.activity_received_at = received_at
     request.state.activity_path = path
     request.state.activity_client_ip = client_ip

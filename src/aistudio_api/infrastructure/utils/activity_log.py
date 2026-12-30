@@ -183,11 +183,11 @@ def _is_docker_bridge_ip(addr: Any) -> bool:
 
 
 def _is_trusted_proxy_ip(peer_ip: str | None) -> bool:
-    """判断直连 TCP 对端是否属于显式配置的可信反向代理（仅信 AISTUDIO_TRUSTED_PROXIES，不默认信任 Docker 网桥或任意回环）。"""
+    """判断直连 TCP 对端是否属于显式配置的可信反向代理（仅信 AISTUDIO_TRUSTED_PROXIES，用于 Host/Proto 信任边界）。"""
     if not peer_ip:
         return False
     extra = os.getenv("AISTUDIO_TRUSTED_PROXIES", "").strip()
-    if not extra:
+    if not extra or extra.lower() in ("none", "off", "false", "0"):
         return False
     import ipaddress
 
@@ -209,6 +209,22 @@ def _is_trusted_proxy_ip(peer_ip: str | None) -> bool:
         except ValueError:
             continue
     return False
+
+
+def _is_trusted_ip_forward_peer(peer_ip: str | None) -> bool:
+    """判断直连 TCP 对端是否允许解析 X-Forwarded-For / X-Real-IP 还原真实外网 IP。
+
+    安全策略：
+    - 显式配置 AISTUDIO_TRUSTED_PROXIES 时严格按配置判断（设为 none / off 可连本机回环一并禁用）；
+    - 未配置时仅默认信任本机回环（127.0.0.1 / ::1），让同机运行的 cloudflared / frpc / Nginx / Caddy
+      转发的外网调用能显示真实来源 IP 而非 unknown，同时绝不默认信任 Docker 网桥、局域网或公网直连 IP。
+    """
+    if not peer_ip:
+        return False
+    raw_env = os.getenv("AISTUDIO_TRUSTED_PROXIES")
+    if raw_env is not None and raw_env.strip():
+        return _is_trusted_proxy_ip(peer_ip)
+    return _is_loopback_ip(peer_ip)
 
 
 def _is_loopback_ip(ip_str: str | None) -> bool:
@@ -272,7 +288,7 @@ def _ip_from_forward_headers(headers: Any) -> str | None:
     def _pick(hops: list[str]) -> str | None:
         # 从右向左跳过可信代理，取最右侧首个不可信 IP，防止客户端在最前面伪造 127.0.0.1
         for hop in reversed(hops):
-            if not _is_trusted_proxy_ip(hop):
+            if not _is_trusted_ip_forward_peer(hop):
                 return hop
         return hops[0] if hops else None
 
@@ -308,7 +324,7 @@ def extract_client_ip(request: Any) -> str | None:
     peer_ip = normalize_client_ip(str(raw_peer)) if raw_peer else None
 
     # 非可信代理直连（例如公网扫描器直连 VPS 端口）：严禁采信客户端自带的任何转发头！
-    if not _is_trusted_proxy_ip(peer_ip):
+    if not _is_trusted_ip_forward_peer(peer_ip):
         return peer_ip
 
     headers = getattr(request, "headers", None)

@@ -117,6 +117,51 @@ def test_auth01_docker_bridge_and_cf_headers_not_trusted_by_default(
     assert activity_log.extract_client_ip(req_cf_only) == "198.51.100.77"
 
 
+def test_auth01_local_loopback_tunnel_resolves_real_external_ip_by_default(
+    isolated_auth_env, monkeypatch: pytest.MonkeyPatch
+):
+    """未设 AISTUDIO_TRUSTED_PROXIES 时，本机回环隧道 (cloudflared/frpc/Nginx) 的 X-Forwarded-For 应正常还原外网真实 IP，不再显示 unknown。"""
+    # 1) 同机隧道转发外网请求（带 X-Forwarded-For）
+    req_tunnel = SimpleNamespace(
+        client=SimpleNamespace(host="127.0.0.1"),
+        scope={"http_version": "1.1"},
+        headers={
+            "host": "api.example.com",
+            "x-forwarded-for": "203.0.113.88",
+            "x-forwarded-proto": "https",
+        },
+    )
+    assert activity_log._is_trusted_proxy_ip("127.0.0.1") is False
+    assert activity_log._is_trusted_ip_forward_peer("127.0.0.1") is True
+    assert activity_log._is_trusted_ip_forward_peer("::1") is True
+    assert activity_log.extract_client_ip(req_tunnel) == "203.0.113.88"
+    assert activity_log.resolve_access_ip(req_tunnel) == "203.0.113.88"
+
+    # 2) 客户端在左侧伪造 127.0.0.1、隧道在右侧追加真实外网 IP -> 取最右侧真实外网 IP
+    req_spoof_left = SimpleNamespace(
+        client=SimpleNamespace(host="127.0.0.1"),
+        scope={"http_version": "1.1"},
+        headers={
+            "host": "api.example.com",
+            "x-forwarded-for": "127.0.0.1, 198.51.100.42",
+        },
+    )
+    assert activity_log.resolve_access_ip(req_spoof_left) == "198.51.100.42"
+
+    # 3) 即使回环代理发来 X-Forwarded-For: 127.0.0.1，resolve_access_ip 仍必须返回 unknown（绝不误当本机放行）
+    req_loopback_xff = SimpleNamespace(
+        client=SimpleNamespace(host="127.0.0.1"),
+        scope={"http_version": "1.1"},
+        headers={"host": "127.0.0.1:8080", "x-forwarded-for": "127.0.0.1"},
+    )
+    assert activity_log.resolve_access_ip(req_loopback_xff) == "unknown"
+
+    # 4) 显式配置 AISTUDIO_TRUSTED_PROXIES=none 可连本机回环一并关闭
+    monkeypatch.setenv("AISTUDIO_TRUSTED_PROXIES", "none")
+    assert activity_log._is_trusted_ip_forward_peer("127.0.0.1") is False
+    assert activity_log.resolve_access_ip(req_tunnel) == "unknown"
+
+
 # ---------- AUTH-02: Extension pairing token, strict CORS & instance binding ----------
 
 
