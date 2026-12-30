@@ -439,13 +439,16 @@ install_portable_go() {
   local dl_urls=(
     "https://go.dev/dl/${tar_name}"
     "https://golang.google.cn/dl/${tar_name}"
+    "https://mirrors.aliyun.com/golang/${tar_name}"
   )
   local ok=0
   local u
   for u in "${dl_urls[@]}"; do
     log "正在下载独立 Go 工具链 (${go_ver}): $u"
     rm -f "$tmp_tar"
-    if curl_fetch "$u" "$tmp_tar" && verify_tar_gz "$tmp_tar" 20000000 && verify_sha256 "$tmp_tar" "$go_expected_sha" "$tar_name"; then
+    if ( curl_fetch "$u" "$tmp_tar" || { [[ "$u" == *"mirrors.aliyun.com"* ]] && [ -n "$PROXY" ] && curl -fsSL --retry 2 --connect-timeout 15 --max-time 300 "$u" -o "$tmp_tar"; } ) \
+      && verify_tar_gz "$tmp_tar" 20000000 \
+      && verify_sha256 "$tmp_tar" "$go_expected_sha" "$tar_name"; then
       ok=1
       break
     fi

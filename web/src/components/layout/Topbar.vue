@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Menu, Key, RefreshCw, ShieldAlert, ShieldCheck, Sun, Moon, ArrowUpCircle } from 'lucide-vue-next'
+import { Menu, Key, RefreshCw, ShieldAlert, ShieldCheck, Sun, Moon, ArrowUpCircle, Download } from 'lucide-vue-next'
 import { useAuthStore } from '@/stores/auth.ts'
 import { useThemeStore } from '@/stores/theme.ts'
 
@@ -8,12 +8,14 @@ defineProps<{
   refreshing?: boolean
   hasUpdate?: boolean
   checkingUpdate?: boolean
+  showInstallBrowser?: boolean
 }>()
 
 const emit = defineEmits<{
   toggleSidebar: []
   openTokenModal: []
   openUpdateModal: []
+  openInstallBrowserModal: []
   refresh: []
 }>()
 
@@ -54,6 +56,19 @@ const themeStore = useThemeStore()
         <ShieldCheck class="w-3.5 h-3.5 text-emerald-600 shrink-0" />
         <span>鉴权已启用</span>
       </div>
+
+      <!-- Linux 无浏览器时在顶栏显示「安装浏览器」按钮 -->
+      <button
+        v-if="showInstallBrowser"
+        type="button"
+        class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-amber-400/90 dark:border-amber-500/60 bg-amber-50/90 dark:bg-amber-500/15 text-xs font-medium text-amber-800 dark:text-amber-200 hover:bg-amber-100/90 dark:hover:bg-amber-500/25 transition-all cursor-pointer whitespace-nowrap"
+        title="检测到当前为 Linux 环境且未安装可用浏览器，点击可选择类型与安装位置"
+        @click="emit('openInstallBrowserModal')"
+      >
+        <Download class="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+        <span class="hidden sm:inline">安装浏览器</span>
+        <span class="sm:hidden">装浏览器</span>
+      </button>
 
       <!-- 检查更新按钮 -->
       <button

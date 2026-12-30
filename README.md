@@ -18,8 +18,9 @@
   <a href="./CHANGELOG.md">完整更新与修复日志 (CHANGELOG)</a>
 </p>
 
-> **最近更新（2026-12-28 · `v2026.12.28.3`）** · [查看完整更新与修复日志 (CHANGELOG.md)](./CHANGELOG.md)
+> **最近更新（2026-12-30 · `v2026.12.30.1`）** · [查看完整更新与修复日志 (CHANGELOG.md)](./CHANGELOG.md)
 >
+> - **Linux / VPS 全链路适配 + 引导控制台 + 自定义路径装浏览器 + 纯 VPS 直连续期自动禁用扩展保活 + 完整操作手册（`v2026.12.30.1`）**：新增纯 Linux 引导控制台 `scripts/linux_console.py`（`bash start.sh --menu`，零 Windows 依赖；菜单 `11` 自定义位置安装独立版浏览器、`12` 纯 VPS 无人值守直连续期开关、`13` 手动重检、`2`/`3` 启停 `Xvfb + noVNC` 虚拟桌面）；Web 控制台顶栏在 Linux 无浏览器时自动显示 **「安装浏览器」** 按钮与弹窗（仅启动/更新后/手动触发检测，绝不轮询）；开放 `PUT /pool/cookies` 的 `allow_direct_rotate` 接口与风控确认弹窗，开启后**自动禁用扩展保活**（同步将 `browser_mode` 置为 `"off"`、`consent` 置为 `"declined"`、`/pool/extension/config` 返回 `enabled: false`）；`setup-linux-browser.sh` 与安装器自动避开 Ubuntu 24.04 snap 空壳、修复 `awk` `SIGPIPE`、`setsid` 防 SSH 断连退出、自动安装 `libnspr4/libnss3` 共享库与 `fonts-noto-cjk` 中文字体，支持 `--browser-bin` 复用与 `--start-url` 双开；`waa-signer/build.sh` 新增阿里云 Go 镜像自动回退（严格保留 SHA-256 校验）；新增完整操作手册 [docs/LINUX_VPS_MANUAL.md](docs/LINUX_VPS_MANUAL.md) 与 [docs/LINUX_VPS_KEEPALIVE.md](docs/LINUX_VPS_KEEPALIVE.md)。
 > - **11 项稳定性与协议深度修复 + 扩展 v2.3.7（Chrome / Edge / Firefox 同步适配）（`v2026.12.28.3`）**：修复流式遇无权模型不换号直接 403、保存自动保活设置导致 Python 3.13 卡死/空转、Docker `stop`/`restart` 掐断在途输出（入口循环等待 + Uvicorn 8s 优雅停机）、`start.sh` 覆盖 `.env` 监听地址/端口、`countTokens` 扣 Key 次数、400 参数报错引号回显误隔离模型、>1 MB 大请求记两条通过审计、`/v1/images/generations` 忽略 `n`/`size`、`/v1/responses` 空回复空白以及 `TimeoutError` 错报 500/误入 200 保活流（统一返回 504 `DEADLINE_EXCEEDED`）；Chrome/Edge 与 Firefox 扩展同步升级至 **v2.3.7**，持久化远程密码错误暂停态并每 30 分钟自动试探恢复，同时全面适配火狐原生 `browser.*` API 与 ESR 定时器兼容（未改动 `waa-signer`，Docker 容器支持直接一键热更新）。
 > - **扩展模式下修改监听端口新增同步提醒弹窗（`v2026.12.28.2`）**：在 Web 控制台修改网关端口（仅保存或保存并重启）时，若当前启用了浏览器扩展模式且端口发生变化，自动弹出醒目提醒框告知同步修改扩展「网关地址」端口（不改将导致无法传输 Cookie 及自动保活），附带新地址一键复制，点「确定」后消失并继续跳转（纯手动模式不打扰；未改动 `waa-signer`，Docker 容器支持直接一键热更新）。
 > - **修复 Docker 部署 `docker compose up -d` 报 `base name (${PYTHON_IMAGE}) should not be blank` 构建失败（`v2026.12.28.1`）**：将 `Dockerfile` 中 `ARG PYTHON_IMAGE=python:3.11-slim-bookworm` 移至首个 `FROM` 之前的全局作用域（此前位于 Stage 1 内部导致 Stage 2 `FROM ${PYTHON_IMAGE}` 读到空值），并补充防回归单测；未改动 `waa-signer`，已运行的 `v2026.12.25.2+` 容器支持直接一键热更新。
@@ -173,6 +174,8 @@ bash start.sh
 ```
 
 > 支持常用参数：`bash install.sh --start`、`bash install.sh --proxy http://127.0.0.1:7890`、`bash install.sh --rebuild`。
+>
+> **Linux VPS 的 Cookie 续活**：无桌面环境的 VPS 支持三种方案（本地电脑扩展远程推送 / 开启 `allow_direct_rotate` 无人值守直连续期 / `bash scripts/setup-linux-browser.sh` 一键部署 Xvfb + noVNC 虚拟桌面浏览器），详见 [docs/LINUX_VPS_KEEPALIVE.md](docs/LINUX_VPS_KEEPALIVE.md) 与完整操作手册 [docs/LINUX_VPS_MANUAL.md](docs/LINUX_VPS_MANUAL.md)。
 
 ---
 

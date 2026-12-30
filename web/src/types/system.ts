@@ -313,3 +313,47 @@ export interface ServerListenConfig {
   restarting?: boolean
   message?: string
 }
+
+export interface BrowserEnvBrowserItem {
+  family: string
+  label: string
+  path: string
+  source: string
+}
+
+export interface BrowserEnvInfo {
+  ok: boolean
+  platform: string
+  is_linux: boolean
+  arch: string
+  distro_id: string
+  distro_pretty: string
+  pkg_manager: string | null
+  is_docker: boolean
+  is_wsl: boolean
+  has_browser: boolean
+  browsers: BrowserEnvBrowserItem[]
+  selected_exe: string | null
+  default_install_dir: string
+  saved_install_dir: string | null
+  can_auto_install: boolean
+  has_root_or_sudo: boolean
+  direct_rotate_active?: boolean
+  trigger: string
+  checked_at: number
+  checked_at_text: string
+  server_boot_id: string
+}
+
+export interface BrowserInstallResponse {
+  ok: boolean
+  browser?: string
+  family?: string
+  install_dir?: string
+  installed_exe?: string | null
+  in_docker?: boolean
+  manual_command?: string
+  env?: BrowserEnvInfo
+  logs?: string[]
+  error?: string
+}

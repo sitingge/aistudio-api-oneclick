@@ -244,6 +244,7 @@ export const poolApi = {
     enabled?: boolean
     interval_minutes?: number
     refresh_on_expired?: boolean
+    allow_direct_rotate?: boolean
     browser_mode?: 'hidden' | 'headless' | 'off'
     browser_interval_minutes?: number
     extension_interval_minutes?: number

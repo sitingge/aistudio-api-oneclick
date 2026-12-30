@@ -21,6 +21,8 @@ import type {
   SystemUpdateCheckResponse,
   SystemUpdateApplyResponse,
   ServerListenConfig,
+  BrowserEnvInfo,
+  BrowserInstallResponse,
 } from '@/types'
 import type { SystemConfigDefaults } from '@/components/config/types.ts'
 
@@ -269,6 +271,27 @@ export const systemApi = {
   }): Promise<ServerListenConfig> {
     return request<ServerListenConfig>('/config/server', {
       method: 'PUT',
+      body: JSON.stringify(payload),
+    })
+  },
+
+  getBrowserEnv(): Promise<BrowserEnvInfo> {
+    return request<BrowserEnvInfo>('/system/browser-env')
+  },
+
+  refreshBrowserEnv(): Promise<BrowserEnvInfo> {
+    return request<BrowserEnvInfo>('/system/browser-env/refresh', {
+      method: 'POST',
+    })
+  },
+
+  installLinuxBrowser(payload: {
+    browser: 'chrome' | 'chromium' | 'firefox'
+    install_dir?: string
+    install_desktop?: boolean
+  }): Promise<BrowserInstallResponse> {
+    return request<BrowserInstallResponse>('/system/browser-env/install', {
+      method: 'POST',
       body: JSON.stringify(payload),
     })
   },

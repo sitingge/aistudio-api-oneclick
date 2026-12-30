@@ -55,12 +55,17 @@ while [ "$#" -gt 0 ]; do
       ACTION="update"
       shift
       ;;
+    --menu)
+      ACTION="menu"
+      shift
+      ;;
     -h|--help)
       cat <<'EOF'
 用法: bash start.sh [选项]
   --port <端口>          指定监听端口 (默认按 环境变量 > .env > config.yaml server.port > 8080 解析)
   --host <地址>          指定监听地址 (默认按 环境变量 > .env > config.yaml server.host > 0.0.0.0 解析，公网反代推荐 127.0.0.1)
   --proxy <URL>          指定代理地址 (如 http://127.0.0.1:7897)
+  --menu                 打开 Linux 引导控制台（支持浏览器检测/安装与纯 VPS 直连续期开关）
   --channel <通道>       配合更新命令指定通道: stable (稳定版) 或 beta (测试版)
   --check-update         检查 GitHub Releases 上游是否有新版本
   --update               拉取并应用上游最新代码（保留 data/ 与 config.yaml；源码变更时自动重编 waa-signer）
@@ -91,6 +96,18 @@ fi
 
 VENV_PY="${PROJECT_ROOT}/.venv/bin/python"
 SIGNER_BIN="${PROJECT_ROOT}/waa-signer/bin/waa-signer"
+
+if [ "$ACTION" = "menu" ]; then
+  PY_MENU="$VENV_PY"
+  if [ ! -x "$PY_MENU" ]; then
+    PY_MENU="$(command -v python3 || command -v python || true)"
+  fi
+  if [ -z "$PY_MENU" ]; then
+    echo "[start][错误] 未找到 Python，请先运行 bash install.sh" >&2
+    exit 1
+  fi
+  exec "$PY_MENU" "${PROJECT_ROOT}/scripts/linux_console.py"
+fi
 
 if [ "$ACTION" = "check-update" ] || [ "$ACTION" = "update" ]; then
   PY_BIN="$VENV_PY"

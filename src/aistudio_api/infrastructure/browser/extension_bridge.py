@@ -147,6 +147,16 @@ def _maybe_auto_activate_consent(
     consent, declined_instances = _get_cached_consent_state()
     if consent == "accepted":
         return
+    # 若已开启「纯 VPS 无人值守直连续期（allow_direct_rotate）」，严禁扩展上线自动翻回扩展模式，防止双端抢轮换风控登出
+    try:
+        from aistudio_api.infrastructure.gateway.model_defaults import (
+            get_configured_cookie_keepalive,
+        )
+
+        if bool(get_configured_cookie_keepalive().get("allow_direct_rotate", False)):
+            return
+    except Exception:
+        pass
     if (
         consent == "declined"
         and not explicit_action
@@ -2661,6 +2671,33 @@ def find_real_browser_executable(
             cand_path = Path(cand)
             if str(cand_path) and cand_path.is_file():
                 return str(cand_path), family
+
+    # 回退检查用户自定义的浏览器安装目录（如 /opt/aistudio-browser 或 ~/aistudio-browser）
+    if sys.platform.startswith("linux"):
+        custom_dirs: list[str] = []
+        saved_dir = str(prefs.get("browser_install_dir") or "").strip()
+        if saved_dir:
+            custom_dirs.append(saved_dir)
+        if "/opt/aistudio-browser" not in custom_dirs:
+            custom_dirs.append("/opt/aistudio-browser")
+        rels_by_family: dict[str, tuple[str, ...]] = {
+            "firefox": ("firefox/firefox", "firefox"),
+            "chrome": (
+                "chrome/opt/google/chrome/google-chrome",
+                "chrome/google-chrome",
+                "chrome/chrome",
+                "chrome-linux64/chrome",
+                "google-chrome",
+                "chrome",
+            ),
+            "edge": ("edge/microsoft-edge", "microsoft-edge"),
+        }
+        for family in ordered_families:
+            for base in custom_dirs:
+                for rel in rels_by_family.get(family, ()):
+                    cand_path = Path(base) / rel
+                    if cand_path.is_file() and os.access(cand_path, os.X_OK):
+                        return str(cand_path), family
     return None, None
 
 

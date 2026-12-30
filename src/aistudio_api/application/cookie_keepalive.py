@@ -417,7 +417,15 @@ async def refresh_all(
             bool((bindings.get(t.id) or {}).get("extension_bound", False))
             for t in targets
         )
-        if targets and ext_online and has_bound_or_batch:
+        from aistudio_api.infrastructure.gateway.model_defaults import (
+            get_configured_cookie_keepalive,
+        )
+
+        allow_direct_rotate = bool(
+            get_configured_cookie_keepalive().get("allow_direct_rotate", False)
+        )
+        # 开启纯 VPS 无人值守直连续期时，自动禁用扩展保活，避免双端同时轮换触发 Google 风控登出
+        if targets and ext_online and has_bound_or_batch and not allow_direct_rotate:
             ext_res = await extension_bridge.request_refresh(
                 force_tab=(reason == "manual" or force),
                 reason=f"batch_{reason}",
@@ -441,13 +449,6 @@ async def refresh_all(
         # 自动保活/启动自检期间严禁用 Python httpx 直连 accounts.google.com/RotateCookies
         # （Python OpenSSL TLS + 伪造 UA 抢先轮换 PSIDTS/SIDCC 会直接与本机真实浏览器冲突，
         # 触发 Google「设备不安全 / 疑似窃取 Cookie」并强制踢出全部账号）。
-        from aistudio_api.infrastructure.gateway.model_defaults import (
-            get_configured_cookie_keepalive,
-        )
-
-        allow_direct_rotate = bool(
-            get_configured_cookie_keepalive().get("allow_direct_rotate", False)
-        )
         skip_direct_rotation = (not allow_direct_rotate) and (not force or ext_online)
         if reason in ("keepalive", "startup") and not allow_direct_rotate:
             skip_direct_rotation = True
@@ -570,7 +571,11 @@ async def silent_browser_keepalive_loop() -> None:
         interval = _safe_interval_minutes(
             cfg.get("browser_interval_minutes"), 60.0, 3.0
         )
-        if not cfg.get("enabled", True) or mode == "off":
+        if (
+            not cfg.get("enabled", True)
+            or mode == "off"
+            or bool(cfg.get("allow_direct_rotate", False))
+        ):
             skip_next_refresh = False
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(wake.wait(), timeout=120.0)

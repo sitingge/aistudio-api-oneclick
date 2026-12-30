@@ -404,6 +404,12 @@ async def lifespan(_app: FastAPI):
 
     start_windows_proxy_watcher()
 
+    # 启动时仅检测一次浏览器环境（写入 data/browser_env_cache.json，后续不轮询）
+    with contextlib.suppress(Exception):
+        from aistudio_api.infrastructure.browser import linux_browser_installer
+
+        linux_browser_installer.detect_browser_env(trigger="startup", force=True)
+
     yield
     logger.info("正在关闭服务")
     from aistudio_api.application.cache_replay import (

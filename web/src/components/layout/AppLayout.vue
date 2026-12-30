@@ -7,6 +7,7 @@ import Topbar from './Topbar.vue'
 import TokenSettingsModal from '@/components/modals/TokenSettingsModal.vue'
 import UpdateCheckModal from '@/components/modals/UpdateCheckModal.vue'
 import ExtensionVersionMismatchModal from '@/components/modals/ExtensionVersionMismatchModal.vue'
+import InstallBrowserModal from '@/components/modals/InstallBrowserModal.vue'
 import ToastContainer from '@/components/ui/ToastContainer.vue'
 import { systemApi } from '@/api/system.ts'
 import { poolApi } from '@/api/pool.ts'
@@ -15,6 +16,7 @@ import { useAuthStore } from '@/stores/auth.ts'
 import { useSystemStore } from '@/stores/system.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import type {
+  BrowserEnvInfo,
   ExtensionSyncStatus,
   ExtensionVersionMismatchItem,
   SystemUpdateCheckResponse,
@@ -22,6 +24,8 @@ import type {
 
 const EXT_CHECKED_BOOT_KEY = 'asp_ext_ver_checked_boot_id'
 const POST_UPDATE_EXT_CHECK_KEY = 'asp_post_update_ext_check'
+const BROWSER_ENV_CHECKED_BOOT_KEY = 'asp_browser_env_checked_boot_id'
+const BROWSER_ENV_CACHE_KEY = 'asp_browser_env_cache'
 
 const route = useRoute()
 const accountsStore = useAccountsStore()
@@ -33,6 +37,9 @@ const sidebarOpen = ref(false)
 const tokenModalOpen = ref(false)
 const updateModalOpen = ref(false)
 const extMismatchModalOpen = ref(false)
+const installBrowserModalOpen = ref(false)
+const browserEnv = ref<BrowserEnvInfo | null>(null)
+const recheckingBrowserEnv = ref(false)
 const recheckingExt = ref(false)
 const reloadingExt = ref(false)
 const restartingBrowserId = ref('')
@@ -43,6 +50,13 @@ const extStatus = ref<ExtensionSyncStatus | null>(null)
 let startupRetryTimer: ReturnType<typeof setTimeout> | null = null
 
 const hasUpdate = computed(() => Boolean(updateInfo.value?.ok && updateInfo.value?.has_update))
+const showInstallBrowser = computed(() =>
+  Boolean(
+    browserEnv.value?.is_linux &&
+      !browserEnv.value?.has_browser &&
+      !browserEnv.value?.direct_rotate_active,
+  ),
+)
 const mismatchedExtItems = computed<ExtensionVersionMismatchItem[]>(() => {
   if (extStatus.value?.consent !== 'accepted' || !extStatus.value?.version_mismatch) return []
   return extStatus.value.mismatched_instances ?? []
@@ -259,12 +273,68 @@ async function handleOpenFirefoxDebug(item: ExtensionVersionMismatchItem) {
   }
 }
 
+/**
+ * 浏览器环境检测：仅启动检测一次、更新完成后检测一次、或用户手动点刷新（绝不轮询）。
+ */
+async function checkBrowserEnv(trigger: 'startup' | 'post-update' | 'manual') {
+  const manual = trigger === 'manual'
+  if (manual) recheckingBrowserEnv.value = true
+  try {
+    const info = manual ? await systemApi.refreshBrowserEnv() : await systemApi.getBrowserEnv()
+    browserEnv.value = info
+    if (info.server_boot_id) {
+      localStorage.setItem(BROWSER_ENV_CHECKED_BOOT_KEY, info.server_boot_id)
+    }
+    try {
+      localStorage.setItem(BROWSER_ENV_CACHE_KEY, JSON.stringify(info))
+    } catch {
+      // 忽略存储配额限制
+    }
+    if (manual) {
+      toast.success(
+        info.has_browser
+          ? `已检测到可用浏览器：${info.browsers.map((b) => b.label).join('、')}`
+          : info.is_linux
+            ? '未检测到可用浏览器，可点击顶栏「安装浏览器」按需安装'
+            : '当前环境未检测到可用浏览器',
+      )
+    }
+  } catch {
+    if (manual) {
+      toast.error('检测浏览器环境失败，请确认网关运行正常')
+    }
+  } finally {
+    if (manual) recheckingBrowserEnv.value = false
+  }
+}
+
+function handleBrowserInstalled(env: BrowserEnvInfo) {
+  browserEnv.value = env
+  if (env.server_boot_id) {
+    localStorage.setItem(BROWSER_ENV_CHECKED_BOOT_KEY, env.server_boot_id)
+  }
+  try {
+    localStorage.setItem(BROWSER_ENV_CACHE_KEY, JSON.stringify(env))
+  } catch {
+    // ignore
+  }
+}
+
 onMounted(() => {
   if (!authStore.adminAccessAllowed || (authStore.authEnabled && !authStore.token)) {
     return
   }
   void silentCheckUpdate()
   void checkExtensionVersion('startup', true)
+  try {
+    const rawCache = localStorage.getItem(BROWSER_ENV_CACHE_KEY)
+    if (rawCache) {
+      browserEnv.value = JSON.parse(rawCache) as BrowserEnvInfo
+    }
+  } catch {
+    // ignore
+  }
+  void checkBrowserEnv('startup')
 })
 
 onUnmounted(() => {
@@ -317,9 +387,11 @@ async function handleRefresh() {
         :refreshing="refreshing"
         :has-update="hasUpdate"
         :checking-update="checkingUpdate"
+        :show-install-browser="showInstallBrowser"
         @toggle-sidebar="sidebarOpen = !sidebarOpen"
         @open-token-modal="tokenModalOpen = true"
         @open-update-modal="updateModalOpen = true"
+        @open-install-browser-modal="installBrowserModalOpen = true"
         @refresh="handleRefresh"
       />
 
@@ -378,7 +450,16 @@ async function handleRefresh() {
       v-model="updateModalOpen"
       :initial-data="updateInfo"
       @checked="updateInfo = $event"
-      @updated="checkExtensionVersion('post-update')"
+      @updated="() => { checkExtensionVersion('post-update'); checkBrowserEnv('post-update') }"
+    />
+
+    <!-- Global Linux Browser Installer Modal -->
+    <InstallBrowserModal
+      v-model="installBrowserModalOpen"
+      :browser-env="browserEnv"
+      :rechecking="recheckingBrowserEnv"
+      @recheck="checkBrowserEnv('manual')"
+      @installed="handleBrowserInstalled"
     />
 
     <!-- Global Extension Version Mismatch Modal -->

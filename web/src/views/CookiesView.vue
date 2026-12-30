@@ -31,6 +31,8 @@ const loading = ref(false)
 const saving = ref(false)
 const switchingConsent = ref(false)
 const importModalOpen = ref(false)
+const directRotateConfirmOpen = ref(false)
+const togglingDirectRotate = ref(false)
 const formInitialized = ref(false)
 const activeLoginPolls = new Map<string, AbortController>()
 let unmounted = false
@@ -39,6 +41,7 @@ const form = ref({
   enabled: true,
   interval_minutes: 5,
   refresh_on_expired: true,
+  allow_direct_rotate: false,
   browser_mode: 'hidden' as 'hidden' | 'headless' | 'off',
   browser_interval_minutes: 10,
   extension_interval_minutes: 5,
@@ -52,6 +55,7 @@ function syncForm(force = false) {
     enabled: cfg.enabled,
     interval_minutes: cfg.interval_minutes,
     refresh_on_expired: cfg.refresh_on_expired,
+    allow_direct_rotate: Boolean(cfg.allow_direct_rotate),
     browser_mode: cfg.browser_mode || 'hidden',
     browser_interval_minutes: cfg.browser_interval_minutes ?? 10,
     extension_interval_minutes: cfg.extension_interval_minutes ?? 5,
@@ -80,12 +84,18 @@ async function saveConfig() {
     toast.error('当前续期配置尚未加载成功，已阻止保存以防默认值覆盖原配置，请先刷新重试')
     return
   }
+  const currentlyOn = Boolean(cookieStatus.value?.config?.allow_direct_rotate)
+  if (!currentlyOn && form.value.allow_direct_rotate) {
+    directRotateConfirmOpen.value = true
+    return
+  }
   saving.value = true
   try {
     const res = await poolApi.updateCookieConfig({
       enabled: form.value.enabled,
       interval_minutes: Number(form.value.interval_minutes),
       refresh_on_expired: form.value.refresh_on_expired,
+      allow_direct_rotate: form.value.allow_direct_rotate,
       browser_mode: form.value.browser_mode,
       browser_interval_minutes: Number(form.value.browser_interval_minutes),
       extension_interval_minutes: Number(form.value.extension_interval_minutes),
@@ -100,6 +110,47 @@ async function saveConfig() {
     toast.error(err instanceof Error ? err.message : '保存失败')
   } finally {
     saving.value = false
+  }
+}
+
+function requestToggleDirectRotate() {
+  if (!formInitialized.value) {
+    toast.error('当前续期配置尚未加载成功，请稍候重试')
+    return
+  }
+  if (!form.value.allow_direct_rotate) {
+    directRotateConfirmOpen.value = true
+  } else {
+    void applyDirectRotate(false)
+  }
+}
+
+async function applyDirectRotate(enable: boolean) {
+  togglingDirectRotate.value = true
+  try {
+    await poolApi.updateCookieConfig({
+      enabled: form.value.enabled,
+      interval_minutes: Number(form.value.interval_minutes),
+      refresh_on_expired: form.value.refresh_on_expired,
+      allow_direct_rotate: enable,
+      browser_mode: enable ? 'off' : form.value.browser_mode,
+      browser_interval_minutes: Number(form.value.browser_interval_minutes),
+      extension_interval_minutes: Number(form.value.extension_interval_minutes),
+    })
+    directRotateConfirmOpen.value = false
+    if (enable) {
+      toast.warning(
+        '已开启「纯 VPS 无人值守直连续期」，并自动禁用扩展保活（避免双端同时在线触发风控登出）',
+        6500,
+      )
+    } else {
+      toast.success('已关闭「纯 VPS 无人值守直连续期」。如需恢复自动保活，请点上方「启用扩展同步模式」。', 5000)
+    }
+    await loadAll(true)
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '切换失败')
+  } finally {
+    togglingDirectRotate.value = false
   }
 }
 
@@ -442,12 +493,55 @@ usePolling(() => void loadAll(false), 15000)
           <span>401 时先触发刷新再切换</span>
         </label>
 
+        <button
+          type="button"
+          class="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-50"
+          :class="form.allow_direct_rotate
+            ? 'border-amber-400 bg-amber-100 text-amber-900 hover:bg-amber-200/70'
+            : 'border-slate-300 bg-white text-slate-700 hover:border-amber-400 hover:text-amber-800'"
+          :disabled="!formInitialized || togglingDirectRotate || saving"
+          title="仅建议无浏览器扩展的纯 Linux VPS / Docker 环境开启；开启后将自动禁用扩展保活，防止与桌面浏览器同时在线触发风控登出"
+          @click="requestToggleDirectRotate"
+        >
+          <span
+            class="h-2 w-2 rounded-full"
+            :class="form.allow_direct_rotate ? 'bg-amber-600' : 'bg-slate-300'"
+          />
+          <span>{{ form.allow_direct_rotate ? '纯 VPS 直连续期：已开启' : '纯 VPS 无人值守直连续期（默认关）' }}</span>
+        </button>
+
         <div class="ml-auto">
           <Button variant="primary" size="sm" :loading="saving" :disabled="!formInitialized || loading" @click="saveConfig">
             <Save class="w-3.5 h-3.5" />
             <span>{{ formInitialized ? '保存策略（即时生效）' : '等待配置加载...' }}</span>
           </Button>
         </div>
+      </div>
+
+      <div
+        v-if="form.allow_direct_rotate"
+        class="rounded-xl border border-amber-200 bg-amber-50/90 px-3.5 py-2.5 text-[11px] leading-relaxed text-amber-900 flex flex-wrap items-center justify-between gap-2"
+      >
+        <span>
+          <b>纯 VPS 无人值守直连续期已开启（扩展保活已自动禁用）：</b>后端将直接用 Python 请求 Google RotateCookies 维持会话。请勿同时在本地桌面浏览器长期登录使用同一批账号，以免双端争抢轮换触发风控登出。
+        </span>
+        <button
+          type="button"
+          class="shrink-0 rounded-lg border border-amber-400 bg-white px-2.5 py-1 text-[11px] font-medium text-amber-900 hover:bg-amber-100 cursor-pointer disabled:opacity-50"
+          :disabled="togglingDirectRotate"
+          @click="applyDirectRotate(false)"
+        >
+          关闭直连续期
+        </button>
+      </div>
+      <div
+        v-else
+        class="rounded-xl border border-slate-200/70 bg-slate-50/50 px-3.5 py-2 text-[11px] leading-relaxed text-slate-600"
+      >
+        <b>Linux VPS 部署提示：</b>无桌面环境的 VPS 有三种保活方式 —
+        ① <b>推荐</b>：在你自己电脑的 Chrome / Edge / Firefox 安装扩展，把扩展弹窗里的「网关地址」改成 VPS 地址并填写后台管理密码，即可远程自动推送 Cookie；
+        ② 纯 VPS 无人值守可勾选上方「无扩展 VPS 直连续期（慎开）」（与桌面浏览器同时轮换可能触发风控登出）；
+        ③ 也可运行 <code class="rounded bg-slate-200/70 px-1 py-0.5 font-mono text-[10px]">bash scripts/setup-linux-browser.sh</code> 在 VPS 部署 Xvfb + noVNC 虚拟桌面浏览器。详见 <code class="rounded bg-slate-200/70 px-1 py-0.5 font-mono text-[10px]">docs/LINUX_VPS_KEEPALIVE.md</code>。
       </div>
     </div>
 
@@ -669,5 +763,58 @@ usePolling(() => void loadAll(false), 15000)
 
     <!-- 扩展模式下随时可手动导入外部 Google PG Cookie -->
     <CookieImportModal v-model="importModalOpen" @imported="loadAll(false)" />
+
+    <!-- 开启纯 VPS 无人值守直连续期 确认与风控引导弹窗 -->
+    <Teleport to="body">
+      <div
+        v-if="directRotateConfirmOpen"
+        class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4"
+        @click.self="!togglingDirectRotate && (directRotateConfirmOpen = false)"
+      >
+        <div class="w-full max-w-md rounded-2xl border border-amber-200 bg-white p-5 shadow-2xl space-y-4">
+          <div class="flex items-start gap-3">
+            <div class="w-9 h-9 rounded-xl bg-amber-100 flex items-center justify-center shrink-0">
+              <ShieldAlert class="w-5 h-5 text-amber-600" />
+            </div>
+            <div>
+              <h3 class="text-sm font-bold text-slate-900">确认开启「纯 VPS 无人值守直连续期」？</h3>
+              <p class="mt-0.5 text-[11px] text-slate-500">
+                默认关闭，是为了防止与桌面浏览器同时在线触发 Google 风控登出
+              </p>
+            </div>
+          </div>
+
+          <div class="rounded-xl border border-amber-200/80 bg-amber-50/80 p-3 text-xs leading-relaxed text-amber-900 space-y-1.5">
+            <div><b>开启后将自动执行：</b></div>
+            <ul class="list-disc pl-4 space-y-1 text-[11px]">
+              <li><b>自动禁用扩展保活</b>（停止扩展定时推送、关闭后台无感知刷新），改为后端 Python 无人值守直连 <code>RotateCookies</code>。</li>
+              <li><b>严禁双端混用</b>：请勿同时在本地电脑浏览器长期登录并使用同一批 Google 账号。</li>
+              <li><b>更稳妥的替代方案</b>：若你平时会开自己电脑，保持此项关闭，把本地电脑浏览器扩展的「网关地址」指向 VPS 地址 + 后台密码远程推送即可。</li>
+              <li>若 VPS 内存充足，也可在顶栏点「安装浏览器」或运行 <code>scripts/setup-linux-browser.sh</code>。</li>
+            </ul>
+          </div>
+
+          <div class="flex items-center justify-end gap-2 pt-1">
+            <Button
+              variant="outline"
+              size="sm"
+              :disabled="togglingDirectRotate"
+              @click="directRotateConfirmOpen = false"
+            >
+              取消（保持关闭）
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              class="!bg-amber-600 hover:!bg-amber-700"
+              :loading="togglingDirectRotate"
+              @click="applyDirectRotate(true)"
+            >
+              确认开启并禁用扩展保活
+            </Button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
   </div>
 </template>

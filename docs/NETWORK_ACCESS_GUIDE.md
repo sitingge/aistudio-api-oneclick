@@ -3,7 +3,7 @@
 `aistudio-api` 网关默认绑定在 `0.0.0.0:8080`（可通过环境变量 `AISTUDIO_PORT` 或启动参数 `--port` 修改），已开启反代头识别（`X-Forwarded-For` / `X-Forwarded-Proto`）与对外 API 路径（`/v1/*`、`/v1beta/*`、`/health`）的浏览器跨域支持（CORS）。
 
 > [!IMPORTANT]
-> **浏览器扩展同步要求不变**：Google PG Cookie 同步扩展仍只在**运行网关的这台电脑本机**通过 `http://127.0.0.1:8080` 推送 Cookie；其他电脑/手机/网页客户端则通过下方对应的局域网、公网 IP 或域名地址来调用对话/生图 API。
+> **浏览器扩展同步说明**：本机部署时扩展通过 `http://127.0.0.1:8080` 免密推送 Cookie；**Linux VPS / 远程服务器部署**时，既可以把你**本地电脑浏览器**里的扩展地址指向 VPS 地址（`https://你的域名` 或 `http://VPS-IP:端口`）并填上后台管理密码远程推送，也可以在控制台开启「无扩展 VPS 直连续期（`allow_direct_rotate`）」或用 `scripts/setup-linux-browser.sh` 部署虚拟桌面浏览器。详见 [LINUX_VPS_KEEPALIVE.md](LINUX_VPS_KEEPALIVE.md)。
 
 ---
 
@@ -53,7 +53,7 @@ curl http://192.168.1.100:8080/v1/chat/completions \
    ```
    > 在服务器或 Docker 上首次启动且没有设置密码时，程序会自动生成一个随机初始密码，显示在启动日志里，并保存在 `data/initial_admin_password.txt`。登录后请尽快改掉。
 
-   > 设置密码后，浏览器扩展弹窗里的「管理密码」也要填同一密码，扩展才能继续推送 Cookie。
+   > 本机浏览器扩展通过 `http://127.0.0.1:8080` 直连时免密；如果是**从其他电脑往 VPS 远程推送 Cookie**，则必须在扩展弹窗里填写同一后台管理密码（详见 [LINUX_VPS_KEEPALIVE.md](LINUX_VPS_KEEPALIVE.md)）。
 2. **设置 API Key**：
    在 Web 控制台「系统设置 → API 密钥管理」点「随机生成」。不要使用文档、教程或群聊里出现过的示例密钥，扫描器会专门尝试这些值。
 3. **定期检查**：在「API 密钥管理」和账号列表里留意有没有自己没创建过的密钥、没添加过的账号；发现后立即删除，并更换管理密码和全部密钥。

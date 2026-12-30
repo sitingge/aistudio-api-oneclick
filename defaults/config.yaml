@@ -69,6 +69,9 @@ cookie_keepalive:
   enabled: true
   interval_minutes: 60
   refresh_on_expired: true
+  # 仅无浏览器扩展的纯 Linux VPS / Docker 环境建议开启：允许后端 Python 直接调用 RotateCookies 续期
+  # （默认关闭，避免与本地桌面浏览器同时轮换引发 Google 风控登出）
+  allow_direct_rotate: false
   browser_mode: "off"
   browser_interval_minutes: 60
   extension_interval_minutes: 30

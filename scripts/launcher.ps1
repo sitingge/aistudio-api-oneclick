@@ -952,6 +952,77 @@ if ($prefs.consent -eq "accepted") {
 }
 
 # ==================== 控制台交互菜单 ====================
+function Get-DirectRotateEnabled {
+    $ovPath = Join-Path $DataDir "keepalive_override.json"
+    if (Test-Path $ovPath) {
+        try {
+            $j = Get-Content $ovPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($null -ne $j.allow_direct_rotate) { return [bool]$j.allow_direct_rotate }
+        } catch {}
+    }
+    return $false
+}
+
+function Invoke-ToggleDirectRotate {
+    $cur = Get-DirectRotateEnabled
+    $ovPath = Join-Path $DataDir "keepalive_override.json"
+    $prefsPath = Join-Path $DataDir "launcher_prefs.json"
+    if (-not $cur) {
+        Write-Host ""
+        Write-Host "┌──────────────────────────────────────────────────────────────────┐" -ForegroundColor Yellow
+        Write-Host "│  警告：即将开启「纯 VPS 无人值守直连续期」                       │" -ForegroundColor Yellow
+        Write-Host "└──────────────────────────────────────────────────────────────────┘" -ForegroundColor Yellow
+        Write-Host "  • 默认关闭，是为了防止与桌面浏览器同时在线触发 Google 风控登出。" -ForegroundColor Yellow
+        Write-Host "  • 开启后将自动禁用扩展保活（browser_mode=off，停止扩展定时推送），"
+        Write-Host "    改为由后端 Python 直接请求 RotateCookies 维持会话。"
+        Write-Host "  • 开启后请勿同时在本地桌面浏览器长期登录使用同一批 Google 账号！"
+        $ans = (Read-Host "确认开启并自动禁用扩展保活？输入 yes 确认（其他取消）").Trim().ToLower()
+        if ($ans -ne "yes") {
+            Write-Tag "提示" "已取消，保持默认关闭。" Yellow
+            return
+        }
+        $ov = @{}
+        if (Test-Path $ovPath) {
+            try {
+                $existing = Get-Content $ovPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                foreach ($p in $existing.PSObject.Properties) { $ov[$p.Name] = $p.Value }
+            } catch {}
+        }
+        $ov["allow_direct_rotate"] = $true
+        $ov["browser_mode"] = "off"
+        New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
+        ($ov | ConvertTo-Json -Depth 5) | Set-Content -Path $ovPath -Encoding UTF8
+        $prefs = Load-Prefs
+        if (-not $prefs) { $prefs = @{} }
+        Save-Prefs -Consent "declined" -Browser $(if ($prefs.browser) { $prefs.browser } else { "edge" }) | Out-Null
+        try {
+            $body = @{ allow_direct_rotate = $true; browser_mode = "off" } | ConvertTo-Json
+            Invoke-RestMethod -Uri "$PanelUrl/pool/cookies" -Method Put -Body $body -ContentType "application/json" -TimeoutSec 3 | Out-Null
+        } catch {}
+        Write-Tag "OK" "已开启「纯 VPS 无人值守直连续期」，并自动禁用扩展保活。" Green
+    } else {
+        $ans = (Read-Host "当前已开启「纯 VPS 无人值守直连续期」，确定关闭吗？(y/N)").Trim().ToLower()
+        if ($ans -ne "y" -and $ans -ne "yes") {
+            Write-Tag "提示" "已取消。" Yellow
+            return
+        }
+        $ov = @{}
+        if (Test-Path $ovPath) {
+            try {
+                $existing = Get-Content $ovPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                foreach ($p in $existing.PSObject.Properties) { $ov[$p.Name] = $p.Value }
+            } catch {}
+        }
+        $ov["allow_direct_rotate"] = $false
+        ($ov | ConvertTo-Json -Depth 5) | Set-Content -Path $ovPath -Encoding UTF8
+        try {
+            $body = @{ allow_direct_rotate = $false } | ConvertTo-Json
+            Invoke-RestMethod -Uri "$PanelUrl/pool/cookies" -Method Put -Body $body -ContentType "application/json" -TimeoutSec 3 | Out-Null
+        } catch {}
+        Write-Tag "OK" "已关闭「纯 VPS 无人值守直连续期」。如需恢复扩展保活，请选 5。" Green
+    }
+}
+
 while ($true) {
     $updStatus = Get-UpstreamUpdateStatus -Fast
     $hasUpstreamUpdate = [bool]($updStatus -and $updStatus.ok -and $updStatus.has_update)
@@ -974,6 +1045,8 @@ while ($true) {
     } else {
         Write-Host ""
     }
+    $directRotateOn = Get-DirectRotateEnabled
+    Write-Host " 11  纯 VPS 无人值守直连续期开关（当前：$(if ($directRotateOn) { '已开启，扩展保活已禁用' } else { '已关闭/默认' })）"
     Write-Host "  0  退出（停止本窗口拉起的服务）"
     $choice = (Read-Host "选择").Trim()
 
@@ -1035,6 +1108,9 @@ while ($true) {
         }
         "10" {
             Invoke-CheckAndUpdate
+        }
+        "11" {
+            Invoke-ToggleDirectRotate
         }
         "0" {
             Stop-GatewayProcess

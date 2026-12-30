@@ -2320,7 +2320,7 @@ async def pool_cookies(
 async def pool_cookies_update(
     payload: dict[str, object] = Body(default_factory=dict),
 ) -> dict[str, object]:
-    """自由修改 Cookie 续期参数：enabled / interval_minutes（1-240）/ refresh_on_expired。"""
+    """自由修改 Cookie 续期参数：enabled / interval_minutes（1-240）/ refresh_on_expired / allow_direct_rotate。"""
     from aistudio_api.application import cookie_keepalive
     from aistudio_api.infrastructure.gateway.model_defaults import (
         set_cookie_keepalive,
@@ -2330,6 +2330,7 @@ async def pool_cookies_update(
         "enabled",
         "interval_minutes",
         "refresh_on_expired",
+        "allow_direct_rotate",
         "browser_mode",
         "browser_interval_minutes",
         "extension_interval_minutes",
@@ -2337,6 +2338,10 @@ async def pool_cookies_update(
     unknown = set(payload) - allowed
     if unknown:
         raise HTTPException(400, detail=f"不支持的字段: {', '.join(sorted(unknown))}")
+    if "allow_direct_rotate" in payload and not isinstance(
+        payload.get("allow_direct_rotate"), bool
+    ):
+        raise HTTPException(400, detail="allow_direct_rotate 必须是布尔值 (true / false)")
     interval = payload.get("interval_minutes")
     if interval is not None and (
         not isinstance(interval, (int, float))
@@ -2356,18 +2361,37 @@ async def pool_cookies_update(
     mode = payload.get("browser_mode")
     if mode is not None and str(mode) not in ("hidden", "headless", "off"):
         raise HTTPException(400, detail="browser_mode 只能是 hidden / headless / off")
-    cfg = set_cookie_keepalive(payload)
+
+    effective_payload = dict(payload)
+    extension_disabled = False
+    if payload.get("allow_direct_rotate") is True:
+        # 开启纯 VPS 无人值守直连续期：自动禁用扩展保活，防止双端同时轮换触发风控登出
+        effective_payload["browser_mode"] = "off"
+        extension_disabled = True
+
+    cfg = set_cookie_keepalive(effective_payload)
     from aistudio_api.infrastructure.browser import extension_bridge
+
+    if extension_disabled:
+        with contextlib.suppress(Exception):
+            extension_bridge.set_extension_consent("declined")
 
     cookie_keepalive.notify_config_changed()
     extension_bridge.notify_config_changed()
     logger.info(
-        "Cookie 续期参数已更新: enabled=%s, interval=%s 分钟, ext_interval=%s 分钟",
+        "Cookie 续期参数已更新: enabled=%s, interval=%s 分钟, ext_interval=%s 分钟, allow_direct_rotate=%s, extension_disabled=%s",
         cfg.get("enabled"),
         cfg.get("interval_minutes"),
         cfg.get("extension_interval_minutes"),
+        cfg.get("allow_direct_rotate"),
+        extension_disabled,
     )
-    return {"ok": True, "config": cfg, "status": cookie_keepalive.snapshot()}
+    return {
+        "ok": True,
+        "config": cfg,
+        "extension_disabled": extension_disabled,
+        "status": cookie_keepalive.snapshot(),
+    }
 
 
 @protected_router.post("/pool/cookies/refresh")
@@ -3705,10 +3729,12 @@ async def pool_extension_config() -> dict[str, object]:
     )
 
     cfg = get_configured_cookie_keepalive()
+    direct_active = bool(cfg.get("allow_direct_rotate", False))
     return {
         "ok": True,
         "config": {
-            "enabled": bool(cfg.get("enabled", True)),
+            "enabled": bool(cfg.get("enabled", True)) and (not direct_active),
+            "direct_rotate_active": direct_active,
             "extension_interval_minutes": int(
                 cfg.get("extension_interval_minutes", 30) or 30
             ),
@@ -4609,6 +4635,14 @@ async def apply_system_update(
 
                     extension_bridge.mark_pending_post_update_reload()
 
+            # 更新完成后仅重检一次浏览器环境（供顶栏安装浏览器按钮状态刷新）
+            with contextlib.suppress(Exception):
+                from aistudio_api.infrastructure.browser import linux_browser_installer
+
+                linux_browser_installer.detect_browser_env(
+                    trigger="post-update", force=True
+                )
+
             if auto_restart:
                 from aistudio_api.api.state import runtime_state
 
@@ -4634,3 +4668,54 @@ async def apply_system_update(
         restarting,
     )
     return result
+
+
+class BrowserInstallRequest(BaseModel):
+    browser: Literal["chrome", "chromium", "firefox"] = "chrome"
+    install_dir: str | None = None
+    install_desktop: bool = False
+
+
+@protected_router.get("/system/browser-env")
+async def system_browser_env() -> dict[str, object]:
+    """返回缓存的浏览器环境检测结果（仅启动/更新/手动刷新时重检，绝不轮询扫描）。"""
+    from aistudio_api.infrastructure.browser import linux_browser_installer
+    from aistudio_api.infrastructure.gateway.model_defaults import (
+        get_configured_cookie_keepalive,
+    )
+
+    env = linux_browser_installer.detect_browser_env(trigger="startup", force=False)
+    env["direct_rotate_active"] = bool(
+        get_configured_cookie_keepalive().get("allow_direct_rotate", False)
+    )
+    return env
+
+
+@protected_router.post("/system/browser-env/refresh")
+async def system_browser_env_refresh() -> dict[str, object]:
+    """手动重新检测当前机器是否安装了可用浏览器。"""
+    from aistudio_api.infrastructure.browser import linux_browser_installer
+    from aistudio_api.infrastructure.gateway.model_defaults import (
+        get_configured_cookie_keepalive,
+    )
+
+    env = linux_browser_installer.detect_browser_env(trigger="manual", force=True)
+    env["direct_rotate_active"] = bool(
+        get_configured_cookie_keepalive().get("allow_direct_rotate", False)
+    )
+    return env
+
+
+@protected_router.post("/system/browser-env/install")
+async def system_browser_env_install(
+    req: BrowserInstallRequest,
+) -> dict[str, object]:
+    """按用户选择与自定义安装位置在 Linux 环境安装独立版浏览器。"""
+    from aistudio_api.infrastructure.browser import linux_browser_installer
+
+    res = await linux_browser_installer.install_linux_browser(
+        browser=req.browser,
+        install_dir=req.install_dir,
+        install_desktop=req.install_desktop,
+    )
+    return res
