@@ -15,7 +15,7 @@ namespace AiStudioPgProxy {
     internal static class Program {
         internal const string AppVersion = "1.0.0";
         internal const string AppShortName = "AI Studio PG 反代";
-        internal const string AppDisplayTitle = "AI Studio PG 反代 · 桌面版 v1.0.0";
+        internal const string AppDisplayTitle = "AI Studio PG 反代 · 纯本地端 v1.0.0";
 
         private static readonly object AssemblyCacheLock = new object();
         private static readonly Dictionary<string, Assembly> EmbeddedAssemblyCache =

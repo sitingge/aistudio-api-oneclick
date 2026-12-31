@@ -47,6 +47,21 @@ namespace AiStudioPgProxy {
         [DllImport("user32.dll")]
         private static extern bool SetForegroundWindow(IntPtr hWnd);
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativePoint {
+            public int X;
+            public int Y;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr MonitorFromPoint(NativePoint pt, uint dwFlags);
+
+        [DllImport("shcore.dll")]
+        private static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetDpiForSystem();
+
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern uint GetLongPathName(string lpszShortPath, StringBuilder lpszLongPath, uint cchBuffer);
 
@@ -72,6 +87,10 @@ namespace AiStudioPgProxy {
 
         private bool allowVisible;
         private bool closeToTrayEnabled = true;
+        private Rectangle lastNormalBounds;
+        private bool lastWasMaximized;
+        private bool pendingInitialMaximize;
+        private bool boundsTrackingReady;
         private bool isLightTheme;
         private bool webViewInitialized;
         private bool webViewInitializing;
@@ -95,11 +114,11 @@ namespace AiStudioPgProxy {
             isLightTheme = DetectWindowsLightTheme();
 
             Text = AppTitle;
-            StartPosition = FormStartPosition.CenterScreen;
+            StartPosition = FormStartPosition.Manual;
             AutoScaleMode = AutoScaleMode.None;
             BackColor = isLightTheme ? LightCanvasBg : DarkCanvasBg;
             ForeColor = isLightTheme ? LightTextFg : DarkTextFg;
-            ApplyDpiScaledBounds();
+            ApplyDpiScaledOrRememberedBounds(startMinimized);
 
             LoadEmbeddedAppIcons();
             if (windowIcon != null) {
@@ -130,6 +149,9 @@ namespace AiStudioPgProxy {
             SystemEvents.UserPreferenceChanged += OnSystemUserPreferenceChanged;
 
             Shown += OnFormShown;
+            ResizeEnd += OnFormResizeEnd;
+            SizeChanged += OnFormSizeChanged;
+            LocationChanged += OnFormLocationChanged;
             FormClosing += OnFormClosing;
             FormClosed += delegate { CleanupAllResources(); };
 
@@ -160,8 +182,34 @@ namespace AiStudioPgProxy {
         }
 
         private async void OnFormShown(object sender, EventArgs e) {
+            if (pendingInitialMaximize) {
+                pendingInitialMaximize = false;
+                if (WindowState != FormWindowState.Maximized) {
+                    WindowState = FormWindowState.Maximized;
+                }
+            }
+            boundsTrackingReady = true;
             BeginGatewayStartupOnce();
             await EnsureWebViewInitializedAsync();
+        }
+
+        private void OnFormResizeEnd(object sender, EventArgs e) {
+            if (CaptureCurrentWindowPlacement()) {
+                PersistWindowPlacementPreference();
+            }
+        }
+
+        private void OnFormSizeChanged(object sender, EventArgs e) {
+            if (!boundsTrackingReady || IsDisposed || !Visible) return;
+            bool prevMaximized = lastWasMaximized;
+            if (CaptureCurrentWindowPlacement() && lastWasMaximized != prevMaximized) {
+                PersistWindowPlacementPreference();
+            }
+        }
+
+        private void OnFormLocationChanged(object sender, EventArgs e) {
+            if (!boundsTrackingReady || IsDisposed || !Visible) return;
+            CaptureCurrentWindowPlacement();
         }
 
         private void BeginGatewayStartupOnce() {
@@ -173,19 +221,172 @@ namespace AiStudioPgProxy {
             });
         }
 
-        private void ApplyDpiScaledBounds() {
-            int dpi = 96;
-            try { dpi = DeviceDpi; } catch (Exception) {}
+        private static int ResolveMonitorDpi(Point cursorPt) {
+            try {
+                var npt = new NativePoint { X = cursorPt.X, Y = cursorPt.Y };
+                IntPtr hMon = MonitorFromPoint(npt, 2); // MONITOR_DEFAULTTONEAREST
+                if (hMon != IntPtr.Zero) {
+                    uint dpiX;
+                    uint dpiY;
+                    int hr = GetDpiForMonitor(hMon, 0, out dpiX, out dpiY); // MDT_EFFECTIVE_DPI
+                    if (hr == 0 && dpiX >= 72 && dpiX <= 576) {
+                        return (int)dpiX;
+                    }
+                }
+            } catch (Exception) {}
+
+            try {
+                uint sysDpi = GetDpiForSystem();
+                if (sysDpi >= 72 && sysDpi <= 576) {
+                    return (int)sysDpi;
+                }
+            } catch (Exception) {}
+
+            try {
+                using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) {
+                    int gDpi = (int)Math.Round(g.DpiX);
+                    if (gDpi >= 72 && gDpi <= 576) {
+                        return gDpi;
+                    }
+                }
+            } catch (Exception) {}
+
+            return 96;
+        }
+
+        private void ApplyDpiScaledOrRememberedBounds(bool startMinimized) {
+            Point cursorPt = Cursor.Position;
+            int dpi = ResolveMonitorDpi(cursorPt);
+            if (IsHandleCreated) {
+                try {
+                    if (DeviceDpi >= 72 && DeviceDpi <= 576) {
+                        dpi = DeviceDpi;
+                    }
+                } catch (Exception) {}
+            }
             float scale = Math.Max(1.0f, dpi / 96.0f);
 
-            Rectangle workArea = Screen.FromPoint(Cursor.Position).WorkingArea;
+            Rectangle workArea = Screen.FromPoint(cursorPt).WorkingArea;
             int minW = Math.Min((int)Math.Round(480 * scale), Math.Max(380, workArea.Width - 40));
             int minH = Math.Min((int)Math.Round(580 * scale), Math.Max(440, workArea.Height - 40));
             MinimumSize = new Size(minW, minH);
 
-            int targetW = Math.Min((int)Math.Round(1220 * scale), (int)Math.Round(workArea.Width * 0.92));
-            int targetH = Math.Min((int)Math.Round(820 * scale), (int)Math.Round(workArea.Height * 0.90));
-            Size = new Size(Math.Max(minW, targetW), Math.Max(minH, targetH));
+            int defaultW = Math.Max(minW, Math.Min((int)Math.Round(1220 * scale), (int)Math.Round(workArea.Width * 0.92)));
+            int defaultH = Math.Max(minH, Math.Min((int)Math.Round(820 * scale), (int)Math.Round(workArea.Height * 0.90)));
+
+            Dictionary<string, object> prefs = LoadDesktopShellPrefsDict();
+            int savedW = ReadPrefsInt(prefs, "window_width", 0);
+            int savedH = ReadPrefsInt(prefs, "window_height", 0);
+            bool hasSavedX;
+            bool hasSavedY;
+            int savedX = ReadPrefsIntOptional(prefs, "window_x", out hasSavedX);
+            int savedY = ReadPrefsIntOptional(prefs, "window_y", out hasSavedY);
+            bool savedMax = ReadPrefsBool(prefs, "window_maximized", false);
+
+            if (savedW >= 320 && savedH >= 320) {
+                int initX = hasSavedX ? savedX : (workArea.Left + Math.Max(0, (workArea.Width - savedW) / 2));
+                int initY = hasSavedY ? savedY : (workArea.Top + Math.Max(0, (workArea.Height - savedH) / 2));
+                Rectangle clamped = ClampWindowBoundsToScreens(initX, initY, savedW, savedH, MinimumSize, workArea);
+                Bounds = clamped;
+                lastNormalBounds = clamped;
+                lastWasMaximized = savedMax;
+                if (savedMax && !startMinimized) {
+                    pendingInitialMaximize = true;
+                }
+            } else {
+                int defX = workArea.Left + Math.Max(0, (workArea.Width - defaultW) / 2);
+                int defY = workArea.Top + Math.Max(0, (workArea.Height - defaultH) / 2);
+                var defRect = new Rectangle(defX, defY, defaultW, defaultH);
+                Bounds = defRect;
+                lastNormalBounds = defRect;
+                lastWasMaximized = false;
+            }
+        }
+
+        private static Rectangle ClampWindowBoundsToScreens(
+            int x,
+            int y,
+            int width,
+            int height,
+            Size minSize,
+            Rectangle fallbackWorkArea
+        ) {
+            int w = Math.Max(minSize.Width, width);
+            int h = Math.Max(minSize.Height, height);
+            var candidate = new Rectangle(x, y, w, h);
+
+            bool visibleOnAnyScreen = false;
+            Rectangle targetWorkArea = fallbackWorkArea;
+            Screen[] screens = Screen.AllScreens;
+            for (int i = 0; i < screens.Length; i++) {
+                Rectangle wa = screens[i].WorkingArea;
+                Rectangle headerProbe = new Rectangle(x, y, Math.Min(w, 240), Math.Min(h, 80));
+                if (wa.IntersectsWith(headerProbe) || wa.IntersectsWith(candidate)) {
+                    visibleOnAnyScreen = true;
+                    targetWorkArea = Screen.FromRectangle(candidate).WorkingArea;
+                    break;
+                }
+            }
+
+            w = Math.Max(minSize.Width, Math.Min(w, targetWorkArea.Width));
+            h = Math.Max(minSize.Height, Math.Min(h, targetWorkArea.Height));
+
+            if (!visibleOnAnyScreen) {
+                int cx = targetWorkArea.Left + Math.Max(0, (targetWorkArea.Width - w) / 2);
+                int cy = targetWorkArea.Top + Math.Max(0, (targetWorkArea.Height - h) / 2);
+                return new Rectangle(cx, cy, w, h);
+            }
+
+            int clampedX = Math.Max(targetWorkArea.Left - Math.Max(0, w - 160), Math.Min(x, targetWorkArea.Right - Math.Min(w, 160)));
+            int clampedY = Math.Max(targetWorkArea.Top, Math.Min(y, targetWorkArea.Bottom - Math.Min(h, 80)));
+            return new Rectangle(clampedX, clampedY, w, h);
+        }
+
+        private bool CaptureCurrentWindowPlacement() {
+            if (!boundsTrackingReady || IsDisposed || !Visible) return false;
+            FormWindowState ws = WindowState;
+            if (ws == FormWindowState.Minimized) return false;
+
+            bool changed = false;
+            if (ws == FormWindowState.Normal) {
+                Rectangle cur = Bounds;
+                if (cur.Width >= MinimumSize.Width && cur.Height >= MinimumSize.Height && cur.X > -16000 && cur.Y > -16000) {
+                    if (cur != lastNormalBounds) {
+                        lastNormalBounds = cur;
+                        changed = true;
+                    }
+                }
+                if (lastWasMaximized) {
+                    lastWasMaximized = false;
+                    changed = true;
+                }
+            } else if (ws == FormWindowState.Maximized) {
+                Rectangle rb = RestoreBounds;
+                if (rb.Width >= MinimumSize.Width && rb.Height >= MinimumSize.Height && rb.X > -16000 && rb.Y > -16000) {
+                    if (rb != lastNormalBounds) {
+                        lastNormalBounds = rb;
+                        changed = true;
+                    }
+                }
+                if (!lastWasMaximized) {
+                    lastWasMaximized = true;
+                    changed = true;
+                }
+            }
+            return changed;
+        }
+
+        private void PersistWindowPlacementPreference() {
+            if (lastNormalBounds.Width < 320 || lastNormalBounds.Height < 320) return;
+            try {
+                Dictionary<string, object> dict = LoadDesktopShellPrefsDict();
+                dict["window_x"] = lastNormalBounds.X;
+                dict["window_y"] = lastNormalBounds.Y;
+                dict["window_width"] = lastNormalBounds.Width;
+                dict["window_height"] = lastNormalBounds.Height;
+                dict["window_maximized"] = lastWasMaximized;
+                SaveDesktopShellPrefsDict(dict);
+            } catch (Exception) {}
         }
 
         private static bool DetectWindowsLightTheme() {
@@ -637,7 +838,7 @@ namespace AiStudioPgProxy {
 <head>
 <meta charset=""utf-8"">
 <meta name=""viewport"" content=""width=device-width,initial-scale=1"">
-<title>AI Studio PG 反代 · 桌面版 v1.0.0</title>
+<title>AI Studio PG 反代 · 纯本地端 v1.0.0</title>
 <style>
   :root {
     --bg: #0b0f19;
@@ -804,8 +1005,8 @@ namespace AiStudioPgProxy {
         </svg>
       </div>
       <div class=""brand-meta"">
-        <h1>AI Studio PG 反代 · 桌面版 v1.0.0</h1>
-        <p>本地与局域网多账号号池反代网关 · 原生桌面控制台</p>
+        <h1>AI Studio PG 反代 · 纯本地端 v1.0.0</h1>
+        <p>纯本地运行（支持同局域网接入） · 多账号号池原生桌面端</p>
       </div>
     </div>
 
@@ -1153,29 +1354,66 @@ namespace AiStudioPgProxy {
             return Path.Combine(dataDir, "desktop_shell_prefs.json");
         }
 
-        private bool LoadCloseToTrayPreference() {
+        private Dictionary<string, object> LoadDesktopShellPrefsDict() {
             try {
                 string path = GetDesktopShellPrefsPath();
-                if (!File.Exists(path)) return true;
-                string raw = File.ReadAllText(path, Encoding.UTF8);
-                if (string.IsNullOrWhiteSpace(raw)) return true;
-                var dict = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(raw);
-                object val;
-                if (dict != null && dict.TryGetValue("close_to_tray", out val) && val != null) {
-                    return Convert.ToBoolean(val, CultureInfo.InvariantCulture);
+                if (File.Exists(path)) {
+                    string raw = File.ReadAllText(path, Encoding.UTF8);
+                    if (!string.IsNullOrWhiteSpace(raw)) {
+                        var dict = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(raw);
+                        if (dict != null) {
+                            return dict;
+                        }
+                    }
                 }
             } catch (Exception) {}
-            return true;
+            return new Dictionary<string, object>();
+        }
+
+        private void SaveDesktopShellPrefsDict(Dictionary<string, object> dict) {
+            Directory.CreateDirectory(dataDir);
+            string path = GetDesktopShellPrefsPath();
+            string json = new JavaScriptSerializer().Serialize(dict ?? new Dictionary<string, object>());
+            File.WriteAllText(path, json, new UTF8Encoding(false));
+        }
+
+        private static bool ReadPrefsBool(Dictionary<string, object> dict, string key, bool fallback) {
+            object val;
+            if (dict != null && dict.TryGetValue(key, out val) && val != null) {
+                try { return Convert.ToBoolean(val, CultureInfo.InvariantCulture); } catch (Exception) {}
+            }
+            return fallback;
+        }
+
+        private static int ReadPrefsInt(Dictionary<string, object> dict, string key, int fallback) {
+            object val;
+            if (dict != null && dict.TryGetValue(key, out val) && val != null) {
+                try { return Convert.ToInt32(val, CultureInfo.InvariantCulture); } catch (Exception) {}
+            }
+            return fallback;
+        }
+
+        private static int ReadPrefsIntOptional(Dictionary<string, object> dict, string key, out bool present) {
+            object val;
+            if (dict != null && dict.TryGetValue(key, out val) && val != null) {
+                try {
+                    int parsed = Convert.ToInt32(val, CultureInfo.InvariantCulture);
+                    present = true;
+                    return parsed;
+                } catch (Exception) {}
+            }
+            present = false;
+            return 0;
+        }
+
+        private bool LoadCloseToTrayPreference() {
+            return ReadPrefsBool(LoadDesktopShellPrefsDict(), "close_to_tray", true);
         }
 
         private void SaveCloseToTrayPreference(bool wantCloseToTray) {
-            Directory.CreateDirectory(dataDir);
-            string path = GetDesktopShellPrefsPath();
-            var dict = new Dictionary<string, object> {
-                { "close_to_tray", wantCloseToTray }
-            };
-            string json = new JavaScriptSerializer().Serialize(dict);
-            File.WriteAllText(path, json, new UTF8Encoding(false));
+            Dictionary<string, object> dict = LoadDesktopShellPrefsDict();
+            dict["close_to_tray"] = wantCloseToTray;
+            SaveDesktopShellPrefsDict(dict);
         }
 
         private void RefreshCloseBehaviorMenuChecks() {
@@ -1224,7 +1462,7 @@ namespace AiStudioPgProxy {
                     try {
                         shortcut.TargetPath = exePath;
                         shortcut.WorkingDirectory = appRoot;
-                        shortcut.Description = "AI Studio PG 反代 · 桌面版 v1.0.0（本地多账号号池反代网关）";
+                        shortcut.Description = "AI Studio PG 反代 · 纯本地端 v1.0.0（纯本地多账号号池反代桌面端）";
                         shortcut.IconLocation = exePath + ",0";
                         shortcut.Save();
                     } finally {
@@ -1300,6 +1538,8 @@ namespace AiStudioPgProxy {
         }
 
         private void HideToTray(bool showBalloonIfFirstTime) {
+            CaptureCurrentWindowPlacement();
+            PersistWindowPlacementPreference();
             ShowInTaskbar = false;
             Hide();
             if (showBalloonIfFirstTime && !shownMinimizeBalloonOnce) {
@@ -1318,8 +1558,9 @@ namespace AiStudioPgProxy {
             if (!Visible) {
                 Show();
             }
-            if (WindowState == FormWindowState.Minimized) {
-                WindowState = FormWindowState.Normal;
+            FormWindowState desiredState = lastWasMaximized ? FormWindowState.Maximized : FormWindowState.Normal;
+            if (WindowState == FormWindowState.Minimized || WindowState != desiredState) {
+                WindowState = desiredState;
             }
             Activate();
             BringToFront();
@@ -1336,6 +1577,9 @@ namespace AiStudioPgProxy {
         }
 
         private void OnFormClosing(object sender, FormClosingEventArgs e) {
+            CaptureCurrentWindowPlacement();
+            PersistWindowPlacementPreference();
+
             if (!explicitExit && e.CloseReason == CloseReason.UserClosing) {
                 if (closeToTrayEnabled) {
                     e.Cancel = true;
@@ -1359,6 +1603,8 @@ namespace AiStudioPgProxy {
 
         private async Task PerformExplicitExitAsync() {
             if (exitInProgress) return;
+            CaptureCurrentWindowPlacement();
+            PersistWindowPlacementPreference();
             exitInProgress = true;
             explicitExit = true;
 

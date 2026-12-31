@@ -1,34 +1,34 @@
-# AI Studio PG 反代 · Windows 本地桌面版 (`Desktop v1.0.0`)
+# AI Studio PG 反代 · 纯本地端 (`v1.0.0`)
 
-`windows-desktop/` 是本项目的**第四部署形态（Windows 原生本地桌面版）**，与原有的「Windows 命令行一键包」、「Linux / VPS 脚本部署」、「Docker 容器部署」完全并列且互不干扰。
+`windows-desktop/` 是专为 Windows 个人电脑打造的**纯本地运行桌面端**（独立于原有的命令行脚本、Linux 与 Docker 服务器版，源码完全隔离互不干扰）。
 
-当前桌面版基于上游 **`v2026.12.31.1`** 核心构建，专为个人 Windows 电脑本机（`127.0.0.1`）及家庭/办公室局域网（同 Wi-Fi 手机、平板、另一台电脑）轻量直连场景打造。
+当前纯本地端基于上游 **`v2026.12.31.1`** 核心构建，面向个人 Windows 电脑本机（`127.0.0.1`）及同局域网设备（同 Wi-Fi 下的手机、平板、另一台电脑）开箱即用，无任何公网暴露与远程部署模块。
 
 ---
 
 ## 1. 严格零侵入隔离架构（`0` 行上游文件改动）
 
-桌面版采用**100% 目录级隔离**设计：
+纯本地端采用 **100% 目录级隔离** 设计：
 
 - **绝不修改任何上游原始文件**：根目录下的 `src/`、`web/`、`scripts/`、`tests/`、`main.py`、`VERSION.txt`、`README.md` 与 `.gitignore` 均保持与上游 `v2026.12.31.1`（`ca08fcd`）完全一致（`0` 行 diff），日后跟进上游新版本时可直接无冲突合并。
-- **全部桌面代码收敛于 `windows-desktop/`**：
-  - `AiStudioPgProxy.csproj` / `*.cs`：基于 `.NET Framework 4.8` + `WebView2` 的原生单文件桌面外壳（编译产物为单文件 `AI Studio PG 反代.exe`，零同级 `.dll` 依赖，内置 Windows Job Object 子进程防泄漏守护、系统托盘与开机静默自启）。
-  - `desktop_main.py`：桌面端 Python 启动器与运行时钩子（动态注入本机免密管理门禁与桌面版静态版本信息，无需改动 `src/aistudio_api/`）。
-  - `ui/`：专为个人桌面裁剪优化的独立前端工程（构建输出至 `windows-desktop/dist-static/`，绝不覆盖根目录 `src/aistudio_api/static/`）。
+- **全部纯本地桌面代码收敛于 `windows-desktop/`**：
+  - `AiStudioPgProxy.csproj` / `*.cs`：基于 `.NET Framework 4.8` + `WebView2` 的原生单文件桌面外壳（编译产物为单文件 `AI Studio PG 反代.exe`，零同级 `.dll` 依赖，内置高分屏适配、窗口尺寸位置自动记忆、Windows Job Object 子进程防泄漏守护、系统托盘与开机静默自启）。
+  - `desktop_main.py`：纯本地端 Python 启动器与运行时钩子（动态注入本机免密管理门禁、独立版本信息与分浏览器精准唤醒逻辑，无需改动 `src/aistudio_api/`）。
+  - `ui/`：专为纯本地运行精简优化的独立前端工程（构建输出至 `windows-desktop/dist-static/`，绝不覆盖根目录 `src/aistudio_api/static/`）。
   - `scripts/package_windows_desktop.py`：确定性双发行包（`Full.zip` + `Lite.zip`）打包器与发版前安全审计门禁（自动将 `dist-static/` 映射至归档内的 `src/aistudio_api/static/`）。
-  - `tests/test_windows_desktop.py`：桌面端目录隔离、UI 纯净度、运行时钩子与合成归档打包审计单元测试。
+  - `tests/test_windows_desktop.py`：纯本地端目录隔离、UI 纯净度、运行时钩子与合成归档打包审计单元测试。
 
 ---
 
-## 2. 完整保留与专为桌面强化的核心特性
+## 2. 完整保留与专为纯本地强化的核心特性
 
 1. **零黑框原生桌面体验**
-   - 双击 `AI Studio PG 反代.exe` 秒开原生 WebView2 控制台；
+   - 双击 `AI Studio PG 反代.exe` 秒开原生 WebView2 控制台，支持高分屏缩放与窗口大小、位置、最大化状态自动记忆；
    - 点击右上角关闭按钮默认最小化到右下角系统托盘常驻保活；
-   - 右键托盘菜单支持一键打开主窗口、复制 OpenAI / Gemini 接口地址、引导安装 Chrome / Edge / Firefox 保活扩展、切换开机静默自启及彻底安全退出。
-2. **本机 (`127.0.0.1`) 与局域网 (`0.0.0.0`) 一键切换（`LocalNetworkCard.vue`）**
-   - 支持在「系统配置 → 本机与局域网接入」一键切换仅本机监听或局域网共享监听及端口号，方便同 Wi-Fi 下的手机、平板或笔记本直接调用 API；
-   - **管理后台硬隔离保护**：无论监听在 `127.0.0.1` 还是 `0.0.0.0`，Web 管理控制台始终严格锁定**仅限本机 `127.0.0.1` 免密直连**，自动拦截局域网其他 IP 访问后台管理页面。
+   - 右键托盘菜单精简直观：支持打开控制台、切换开机自动启动、自定义关闭窗口行为（最小化到托盘 / 直接退出程序）、创建桌面快捷方式及安全退出程序。
+2. **本机 (`127.0.0.1`) 与局域网 (`0.0.0.0`) 默认同时开启（`LocalNetworkCard.vue`）**
+   - 默认同时支持本机与同 Wi-Fi 局域网设备直接调用 API，在「系统配置 → 本机与局域网接入」可一键复制接口地址或修改端口；
+   - **管理后台硬隔离保护**：Web 管理控制台始终严格锁定**仅限本机 `127.0.0.1` 免密直连**，自动拦截局域网其他 IP 访问后台管理页面。
 3. **默认免密直连 + 单把固定调用密码开关（`SimpleApiKeyCard.vue`）**
    - 默认开启本机与局域网 API 免密直连（Cherry Studio、NextChat、SillyTavern、Roo Code、Cline 等客户端 API Key 留空或填任意占位符如 `123` 即可连接）；
    - 如在公共 Wi-Fi 下开启局域网共享，可一键开启单把固定 API 调用密码。

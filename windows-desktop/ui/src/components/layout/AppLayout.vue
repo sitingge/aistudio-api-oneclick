@@ -238,7 +238,9 @@ onUnmounted(() => {
 
 const currentTitle = computed(() => {
   const t = route.meta.title
-  return typeof t === 'string' ? t.replace(' - AI Studio Proxy', '') : 'AI Studio Proxy'
+  return typeof t === 'string'
+    ? t.replace(' - AI Studio PG 反代 · 纯本地端', '').replace(' - AI Studio Proxy', '')
+    : 'AI Studio PG 反代 · 纯本地端'
 })
 
 async function handleRefresh() {

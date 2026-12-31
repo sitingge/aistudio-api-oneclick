@@ -16,7 +16,7 @@ const emit = defineEmits<{
   <Modal
     :model-value="modelValue"
     max-width="lg"
-    title="AI Studio PG 反代 · Windows 桌面版"
+    title="AI Studio PG 反代 · 纯本地端"
     @update:model-value="emit('update:modelValue', $event)"
   >
     <div class="space-y-4">
@@ -27,13 +27,13 @@ const emit = defineEmits<{
         </div>
         <div class="min-w-0 space-y-1">
           <div class="flex flex-wrap items-center gap-2">
-            <span class="text-sm font-bold text-slate-900">AI Studio PG 反代 · Windows 桌面版</span>
+            <span class="text-sm font-bold text-slate-900">AI Studio PG 反代 · 纯本地端</span>
             <span class="inline-flex items-center rounded-full border border-brand-300 bg-white px-2.5 py-0.5 font-mono text-[11px] font-bold text-brand-700">
-              Desktop v1.0.0
+              v1.0.0
             </span>
           </div>
           <p class="text-xs text-slate-600">
-            Windows 本地与局域网专享简化版
+            Windows 纯本地运行桌面端（支持本机与同局域网设备调用，无远程公网模块）
           </p>
         </div>
       </div>
@@ -43,28 +43,28 @@ const emit = defineEmits<{
         <div class="rounded-xl border border-slate-200/80 bg-slate-50/60 p-3 flex items-start gap-2.5">
           <Cpu class="w-4 h-4 text-brand-600 shrink-0 mt-0.5" />
           <span>
-            原生 Windows 桌面窗口托管，内置网关守护与 WAA 签名服务，支持最小化至系统托盘与开机静默自启；
+            原生 Windows 桌面窗口托管本地反代与 WAA 签名服务，支持窗口尺寸记忆、最小化至系统托盘、自定义关闭窗口行为与开机自动启动；
           </span>
         </div>
 
         <div class="rounded-xl border border-slate-200/80 bg-slate-50/60 p-3 flex items-start gap-2.5">
           <ShieldCheck class="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
           <span>
-            专为本机（<code class="rounded bg-slate-200/70 px-1 py-0.5 font-mono text-[11px]">127.0.0.1</code>）与家庭/办公局域网设计，已移除公网 IP / 域名暴露、后台登录黑白名单及 Linux/Docker/VPS 冗余模块；
+            纯本地运行设计：管理控制台严格锁定仅限本机（<code class="rounded bg-slate-200/70 px-1 py-0.5 font-mono text-[11px]">127.0.0.1</code>）免密操作，API 接口默认同时支持本机与同局域网设备调用，已彻底移除公网暴露、远程登录黑白名单及 Linux / Docker / VPS 冗余模块；
           </span>
         </div>
 
         <div class="rounded-xl border border-slate-200/80 bg-slate-50/60 p-3 flex items-start gap-2.5">
           <Tag class="w-4 h-4 text-sky-600 shrink-0 mt-0.5" />
           <span>
-            独立桌面版版本号，不跟随网页/服务器版 Git 更新提示；
+            独立纯本地端版本号（<code class="rounded bg-slate-200/70 px-1 py-0.5 font-mono text-[11px]">v1.0.0</code>），不跟随网页/服务器版在线 Git 更新提示；
           </span>
         </div>
 
         <div class="rounded-xl border border-slate-200/80 bg-slate-50/60 p-3 flex items-start gap-2.5">
           <HardDrive class="w-4 h-4 text-indigo-600 shrink-0 mt-0.5" />
           <span>
-            本地数据存储：主配置位于程序目录 <code class="rounded bg-slate-200/70 px-1 py-0.5 font-mono text-[11px]">config.yaml</code>，账号凭据位于 <code class="rounded bg-slate-200/70 px-1 py-0.5 font-mono text-[11px]">data\accounts\</code>（仅保存在本机）。
+            纯本地数据存储：主配置位于程序目录 <code class="rounded bg-slate-200/70 px-1 py-0.5 font-mono text-[11px]">config.yaml</code>，账号凭据位于 <code class="rounded bg-slate-200/70 px-1 py-0.5 font-mono text-[11px]">data\accounts\</code>（100% 仅保存在本机）。
           </span>
         </div>
       </div>

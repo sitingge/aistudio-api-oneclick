@@ -9,7 +9,6 @@ import LocalNetworkCard from '@/components/settings/LocalNetworkCard.vue'
 import SimpleApiKeyCard from '@/components/settings/SimpleApiKeyCard.vue'
 import LogConfigCard from '@/components/settings/LogConfigCard.vue'
 import StorageCleanupCard from '@/components/settings/StorageCleanupCard.vue'
-import QuickApiExamples from '@/components/dashboard/QuickApiExamples.vue'
 import Button from '@/components/ui/Button.vue'
 import {
   Cpu,
@@ -215,7 +214,6 @@ onMounted(() => {
     <div v-show="activeTab === 'access'" class="space-y-5">
       <LocalNetworkCard />
       <SimpleApiKeyCard />
-      <QuickApiExamples />
     </div>
 
     <!-- 分页 2：网关增强与模型探测 -->

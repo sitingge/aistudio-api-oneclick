@@ -69,7 +69,7 @@ DESKTOP_VERSION_PAYLOAD: dict[str, Any] = {
     "ok": True,
     "has_update": False,
     "app_version": "Desktop 1.0.0",
-    "version_summary": "Windows 桌面版 v1.0.0（本地与局域网专享）",
+    "version_summary": "AI Studio PG 反代 · 纯本地端 v1.0.0",
     "repo": "windows-desktop",
     "branch": "desktop",
     "local": {
@@ -973,7 +973,7 @@ def _desktop_evaluate_admin_access(request: Any) -> dict[str, object]:
         "allowed": False,
         "auth_enabled": False,
         "code": "desktop_admin_local_only",
-        "message": "Windows 桌面版管理控制台仅允许在本机访问",
+        "message": "纯本地端管理控制台仅允许在本机访问",
         "client_ip": client_ip,
         "mode": "off",
         "reason": "desktop_local_only",
@@ -1058,7 +1058,7 @@ def _install_local_admin_guard(app_mod: Any) -> None:
 
     def _desktop_announce_admin_password(port: int) -> None:
         app_mod.logger.info(
-            "Windows 桌面版安全策略已启用：管理控制台仅限本机免密访问 (http://127.0.0.1:%d)，本机与局域网 API 默认同时开启",
+            "纯本地端安全策略已启用：管理控制台仅限本机免密访问 (http://127.0.0.1:%d)，本机与局域网 API 默认同时开启",
             port,
         )
 

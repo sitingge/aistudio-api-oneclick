@@ -32,15 +32,15 @@ const themeStore = useThemeStore()
     </div>
 
     <div class="flex items-center gap-2 sm:gap-2.5">
-      <!-- 桌面版版本徽标按钮 -->
+      <!-- 纯本地端版本徽标按钮 -->
       <button
         type="button"
         class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-brand-200/80 dark:border-brand-400/30 bg-brand-50/80 dark:bg-brand-500/15 text-xs font-semibold text-brand-700 dark:text-brand-300 hover:bg-brand-100/80 dark:hover:bg-brand-500/25 transition-all cursor-pointer whitespace-nowrap"
-        title="查看 Windows 桌面版版本说明"
+        title="查看纯本地端版本与运行说明"
         @click="emit('openAboutModal')"
       >
         <Info class="w-3.5 h-3.5 text-brand-600 dark:text-brand-400 shrink-0" />
-        <span class="font-mono">Desktop v1.0.0</span>
+        <span>纯本地端 v1.0.0</span>
       </button>
 
       <!-- 白天 / 夜间模式切换按钮 -->

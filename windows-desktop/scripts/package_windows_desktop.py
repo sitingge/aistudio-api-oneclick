@@ -331,38 +331,38 @@ def _prepare_clean_config_bytes(repo_root: Path) -> bytes:
 
 
 def _prepare_desktop_version_bytes(repo_root: Path | None = None) -> bytes:
-    """Generate clean independent VERSION.txt for Windows Desktop Edition."""
+    """Generate clean independent VERSION.txt for Windows Pure Local Edition."""
     del repo_root
     lines = [
-        "AI Studio PG 反代 · Windows 本地桌面版",
+        "AI Studio PG 反代 · 纯本地端",
         f"版本: {DESKTOP_VERSION_LABEL}",
-        "定位: 第四部署形态 · Windows 本机 (127.0.0.1) 与局域网轻量反代桌面应用",
+        "定位: Windows 纯本地运行桌面应用（支持本机 127.0.0.1 与同局域网设备调用）",
         VERSION_LAUNCH_LINE,
     ]
     return ("\r\n".join(lines) + "\r\n").encode("utf-8")
 
 
 def build_desktop_quickstart_guide() -> bytes:
-    """Generate concise, user-friendly UTF-8 使用说明.txt for Windows Desktop Edition."""
+    """Generate concise, user-friendly UTF-8 使用说明.txt for Windows Pure Local Edition."""
     lines = [
         "================================================================",
-        f" AI Studio PG 反代 · Windows 本地桌面版 ({DESKTOP_VERSION_LABEL}) 使用说明",
+        f" AI Studio PG 反代 · 纯本地端 ({DESKTOP_VERSION_LABEL}) 使用说明",
         "================================================================",
         "",
-        "【1. 一键启动（零命令行黑框）】",
+        "【1. 一键启动（纯本地运行 · 零命令行黑框）】",
         "  · 解压压缩包到任意文件夹（支持含中文或空格的路径），直接双击根目录下的",
-        "    「AI Studio PG 反代.exe」即可打开原生桌面控制台。",
-        "  · 全程由原生桌面窗口托管本地反代网关与签名进程，无需打开任何命令行黑框。",
+        "    「AI Studio PG 反代.exe」即可打开原生桌面窗口（自动记忆窗口尺寸与位置）。",
+        "  · 全程由原生桌面窗口在本地托管反代网关与签名进程，无需打开任何命令行黑框。",
         "",
-        "【2. 系统托盘常驻与开机静默自启】",
+        "【2. 系统托盘常驻与右键快捷设置】",
         "  · 点击窗口右上角关闭按钮（×）默认最小化至屏幕右下角系统托盘安静运行，",
         "    后台 API 接口与 Cookie 保活不会中断。",
         "  · 右键点击右下角系统托盘图标，可快捷执行：",
-        "      - 打开主控制台窗口",
-        "      - 一键复制本地 OpenAI / Gemini API 接口地址",
-        "      - 引导安装 Chrome / Edge / Firefox 专用 Cookie 保活扩展",
-        "      - 开启或关闭「开机静默自启」（开机直接驻留托盘并静默保活）",
-        "      - 「彻底退出」（安全停止后台网关与签名器子进程）",
+        "      - 打开控制台（也可直接双击托盘图标恢复主窗口）",
+        "      - 开机自动启动（开启 / 关闭，开机后静默驻留托盘并自动运行）",
+        "      - 关闭窗口时（切换点击右上角 × 是「最小化到托盘」还是「直接退出程序」）",
+        "      - 创建桌面快捷方式",
+        "      - 退出程序（安全停止后台网关与签名器进程）",
         "",
         "【3. 完整即用包（Full）与轻量包（Lite）区别】",
         "  · 完整版（Full）：已内置独立便携 Python 3.12 环境（runtime\\python\\）及全部",
@@ -371,23 +371,23 @@ def build_desktop_quickstart_guide() -> bytes:
         "    自动初始化本地 .venv 运行环境并安装依赖，完成后自动进入主界面。",
         "",
         "【4. 本机与局域网接入及客户端免密直连】",
-        "  · 监听范围切换：默认支持本机 (127.0.0.1:8080) 与局域网 (0.0.0.0:8080，供同",
-        "    Wi-Fi 手机/平板/电脑调用)，可在「系统配置 → 本机与局域网接入」一键切换",
-        "    监听范围与端口（后台管理控制台严格仅限本机 127.0.0.1 免密访问）。",
-        "  · 客户端鉴权开关：默认开启本机与局域网免密直连（客户端 API Key 留空或填任意",
-        "    字符如 123 即可连接），也可在「客户端 API 调用密码」一键开启单把固定调用密码。",
+        "  · 本机 + 局域网默认同时开启：本机客户端（127.0.0.1:8080）与同 Wi-Fi 下的手机、",
+        "    平板、另一台电脑均默认可直接调用 API 接口，可在「系统配置 → 本机与局域网接入」",
+        "    一键复制地址或修改端口（管理控制台严格锁定仅限本机 127.0.0.1 免密访问）。",
+        "  · 客户端鉴权开关：默认开启免密直连（客户端 API Key 留空或填任意字符如 123",
+        "    即可连接），也可在「客户端 API 调用密码」一键开启单把固定调用密码。",
         "  · 默认接口地址：",
         "      - OpenAI 兼容接口：http://127.0.0.1:8080/v1",
         "      - Gemini 原生接口：http://127.0.0.1:8080",
         "  · 首次使用只需两步：",
-        "      ① 在「账号与号池 / Cookie 续期」安装浏览器同步扩展并一键导入账号；",
+        "      ① 在「Cookie 同步与续期」点击安装 Chrome/Edge 或 Firefox 扩展并一键导入账号；",
         "      ② 将上方接口地址填入客户端（如 Cherry Studio / NextChat / SillyTavern /",
         "         Roo Code / Cline 等，API Key 留空或填 123）即可直接开始对话。",
         "",
-        "【5. 数据安全与磁盘一键瘦身】",
-        "  · 账号凭据保存在 data\\accounts\\（等同登录态，请勿外传），主配置保存在 config.yaml。",
+        "【5. 纯本地数据安全与磁盘一键瘦身】",
+        "  · 所有数据 100% 仅保存在本机：账号凭据位于 data\\accounts\\，主配置位于 config.yaml。",
         "  · 内置「磁盘存储占用与一键安全瘦身」面板，可随时一键清理历史日志、请求转储与",
-        "    临时缓存，不触碰 data\\accounts\\ 账号凭据与 config.yaml。",
+        "    临时缓存，绝不触碰 data\\accounts\\ 账号凭据与 config.yaml。",
         "================================================================",
         "",
     ]

@@ -1,4 +1,4 @@
-"""Unit tests for the isolated Windows Desktop deployment mode (windows-desktop/)."""
+"""Unit tests for the isolated Windows Pure Local Desktop app (windows-desktop/)."""
 
 from __future__ import annotations
 
@@ -97,6 +97,7 @@ def test_desktop_ui_removed_server_bloat_and_added_simplified_components() -> No
         "components/modals/UpdateCheckModal.vue",
         "components/modals/TokenSettingsModal.vue",
         "components/config/VisualConfigEditor.vue",
+        "components/dashboard/QuickApiExamples.vue",
     )
     for rel in removed_components:
         assert not (ui_src / rel).exists(), (
@@ -140,10 +141,26 @@ def test_desktop_ui_removed_server_bloat_and_added_simplified_components() -> No
     assert "最小化到托盘" in main_form_cs
     assert "直接退出程序" in main_form_cs
     assert "desktop_shell_prefs.json" in main_form_cs
+    assert "GetDpiForMonitor" in main_form_cs
+    assert "window_width" in main_form_cs
+    assert "window_height" in main_form_cs
+    assert "window_maximized" in main_form_cs
 
     launcher_cs = (DESKTOP_DIR / "BrowserSilentLauncher.cs").read_text(encoding="utf-8")
     assert "HasOpenBrowserWindow" in launcher_cs
     assert "already_open" in launcher_cs
+
+    program_cs = (DESKTOP_DIR / "Program.cs").read_text(encoding="utf-8")
+    assert "AI Studio PG 反代 · 纯本地端 v1.0.0" in program_cs
+
+    about_modal = (
+        ui_src / "components" / "modals" / "DesktopAboutModal.vue"
+    ).read_text(encoding="utf-8")
+    assert "纯本地端" in about_modal
+
+    readme_md = (DESKTOP_DIR / "README.md").read_text(encoding="utf-8")
+    assert "纯本地端" in readme_md
+    assert "第四部署形态" not in readme_md
 
 
 # ---------------------------------------------------------------------------
@@ -1087,8 +1104,12 @@ def test_package_windows_desktop_synthetic_archives(tmp_path: Path) -> None:
 
             ver_txt = zf.read("VERSION.txt").decode("utf-8")
             assert "Desktop v1.0.0" in ver_txt
+            assert "纯本地端" in ver_txt
+            assert "第四部署形态" not in ver_txt
 
             guide_txt = zf.read("使用说明.txt").decode("utf-8")
+            assert "纯本地端" in guide_txt
+            assert "第四部署形态" not in guide_txt
             assert "本机与局域网接入" in guide_txt
             assert "一键安全瘦身" in guide_txt
 

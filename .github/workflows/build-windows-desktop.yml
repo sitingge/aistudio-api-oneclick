@@ -10,7 +10,7 @@ on:
       release_title:
         description: "GitHub Release title"
         required: false
-        default: "AI Studio PG 反代 · Windows 本地桌面版 v1.0.0"
+        default: "AI Studio PG 反代 · 纯本地端 v1.0.0"
   push:
     branches:
       - save
@@ -435,7 +435,7 @@ jobs:
           }
           $title = "${{ inputs.release_title }}"
           if ([string]::IsNullOrWhiteSpace($title)) {
-            $title = "AI Studio PG 反代 · Windows 本地桌面版 v1.0.0"
+            $title = "AI Studio PG 反代 · 纯本地端 v1.0.0"
           }
 
           $shaContent = (Get-Content -LiteralPath "dist-release/SHA256SUMS.txt" -Raw -Encoding UTF8).Trim()
@@ -443,12 +443,12 @@ jobs:
           $shortSha = "${{ github.sha }}".Substring(0, 7)
 
           $notesLines = @(
-            "## AI Studio PG 反代 · Windows 本地桌面版 v1.0.0 (第四部署形态)",
+            "## AI Studio PG 反代 · 纯本地端 v1.0.0",
             "",
-            "- **桌面版本**: ``Desktop v1.0.0``（基于上游 ``v2026.12.31.1`` 反代内核构建，上游源码 ``0`` 侵入隔离架构）",
+            "- **当前版本**: ``纯本地端 v1.0.0``（基于上游 ``v2026.12.31.1`` 反代内核构建，上游源码 ``0`` 侵入隔离架构）",
             "- **构建提交**: ``$shortSha`` (分支/引用: ``${{ github.ref_name }}``) · **构建时间**: $buildTimeUtc",
-            "- **零命令行黑框**: 双击根目录 **``AI Studio PG 反代.exe``** 即可启动原生 WebView2 桌面控制台，关闭按钮默认最小化到右下角系统托盘常驻运行，支持右键托盘菜单一键复制 API 地址、安装 Chrome / Edge / Firefox 保活扩展与开机静默自启。",
-            "- **本机 + 局域网轻量直连**: 默认支持本机 (``127.0.0.1:8080``) 与局域网 (``0.0.0.0:8080``，供同 Wi-Fi 手机/平板/电脑调用) 一键切换；客户端默认免密直连（也可一键开启单把固定调用密码），管理控制台严格锁定仅限本机 ``127.0.0.1`` 免密访问。",
+            "- **纯本地零黑框桌面体验**: 双击根目录 **``AI Studio PG 反代.exe``** 即可启动原生 WebView2 桌面窗口（自动记忆窗口尺寸与位置），支持右下角系统托盘常驻、自定义关闭窗口行为、桌面快捷方式创建与开机自动启动。",
+            "- **本机 + 局域网默认同时开启**: 本机 (``127.0.0.1``) 与同 Wi-Fi 局域网设备默认同时可用；客户端默认免密直连（也可一键开启单把固定调用密码），管理控制台严格锁定仅限本机 ``127.0.0.1`` 免密访问。",
             "- **磁盘安全瘦身**: 内置「磁盘存储占用与一键安全瘦身」面板，安全清理日志、转储与临时缓存，绝不触碰 ``data\accounts\`` 账号凭据与 ``config.yaml``。",
             "",
             "### 发行包选型指南",

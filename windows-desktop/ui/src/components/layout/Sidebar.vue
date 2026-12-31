@@ -71,8 +71,8 @@ function handleNav(path: string) {
         AI
       </div>
       <div class="flex flex-col">
-        <span class="font-bold text-sm text-slate-900 dark:text-slate-100 leading-tight">AI Studio Proxy</span>
-        <span class="text-[10px] font-mono text-slate-400">Windows 桌面版 · v1.0.0</span>
+        <span class="font-bold text-sm text-slate-900 dark:text-slate-100 leading-tight">AI Studio PG 反代</span>
+        <span class="text-[10px] font-mono text-slate-400">纯本地端 · v1.0.0</span>
       </div>
     </div>
 
@@ -108,7 +108,7 @@ function handleNav(path: string) {
       >
         <div class="flex items-center gap-2 min-w-0">
           <Info class="w-4 h-4 shrink-0 text-brand-500 dark:text-brand-400" />
-          <span class="truncate">桌面版 v1.0.0 · 关于</span>
+          <span class="truncate">纯本地端 v1.0.0 · 关于</span>
         </div>
         <span class="text-[10px] text-slate-400 font-mono shrink-0">说明</span>
       </button>

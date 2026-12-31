@@ -6,6 +6,7 @@ app.ico
 # Desktop UI build dependencies & staged static assets
 ui/node_modules/
 ui/dist/
+ui/*.tsbuildinfo
 dist-static/
 
 # Python bytecode & test caches

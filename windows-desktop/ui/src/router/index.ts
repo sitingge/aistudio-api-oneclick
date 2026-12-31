@@ -54,6 +54,6 @@ export const router = createRouter({
 
 router.beforeEach((to) => {
   if (to.meta.title && typeof to.meta.title === 'string') {
-    document.title = `${to.meta.title} - AI Studio Proxy`
+    document.title = `${to.meta.title} - AI Studio PG 反代 · 纯本地端`
   }
 })
