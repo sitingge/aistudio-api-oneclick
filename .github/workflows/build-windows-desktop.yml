@@ -1,0 +1,511 @@
+name: Build Windows Desktop (Full & Lite)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub Release tag"
+        required: false
+        default: "v1.0.0-windows-desktop"
+      release_title:
+        description: "GitHub Release title"
+        required: false
+        default: "AI Studio PG 反代 · Windows 本地桌面版 v1.0.0"
+  push:
+    branches:
+      - save
+      - main
+      - master
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-windows-desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: "utf-8"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  DOTNET_NOLOGO: "1"
+
+jobs:
+  build-windows-x64:
+    name: Build & Audit Windows x64 Desktop v1.0.0 (Full + Lite)
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Build isolated Desktop Web UI (windows-desktop/ui) and verify browser extensions
+        shell: pwsh
+        run: |
+          Push-Location windows-desktop/ui
+          try {
+            $prevNativePref = $PSNativeCommandUseErrorActionPreference
+            $PSNativeCommandUseErrorActionPreference = $false
+            bun install --frozen-lockfile
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "Frozen lockfile install failed (exit=$LASTEXITCODE); falling back to bun install..."
+              bun install
+              if ($LASTEXITCODE -ne 0) { throw "bun install failed with exit code $LASTEXITCODE" }
+            }
+            $PSNativeCommandUseErrorActionPreference = $prevNativePref
+
+            bun run build
+            if ($LASTEXITCODE -ne 0) { throw "bun run build failed with exit code $LASTEXITCODE" }
+          } finally {
+            Pop-Location
+          }
+
+          if (-not (Test-Path -LiteralPath "windows-desktop/dist-static/index.html")) {
+            throw "Missing windows-desktop/dist-static/index.html after Desktop Web UI build"
+          }
+          $jsCount = @(Get-ChildItem -LiteralPath "windows-desktop/dist-static/assets" -Filter "*.js" -File -ErrorAction SilentlyContinue).Count
+          $cssCount = @(Get-ChildItem -LiteralPath "windows-desktop/dist-static/assets" -Filter "*.css" -File -ErrorAction SilentlyContinue).Count
+          if ($jsCount -le 0 -or $cssCount -le 0) {
+            throw "Expected non-empty .js and .css bundles under windows-desktop/dist-static/assets (found js=$jsCount, css=$cssCount)"
+          }
+
+          if ((-not (Test-Path -LiteralPath "extension-firefox/aistudio-pg-cookie-sync.xpi")) -or (-not (Test-Path -LiteralPath "extension/extension.zip"))) {
+            python scripts/pack_extensions.py
+            if ($LASTEXITCODE -ne 0) { throw "scripts/pack_extensions.py failed with exit code $LASTEXITCODE" }
+          }
+
+      - name: Install Python test dependencies and run Desktop unit tests
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          if ($LASTEXITCODE -ne 0) { throw "pip upgrade failed" }
+
+          python -m pip install -r requirements.txt "pytest>=8.0.0" "pytest-asyncio>=0.24.0" pillow
+          if ($LASTEXITCODE -ne 0) { throw "Failed to install Python test dependencies" }
+
+          pytest windows-desktop/tests/test_windows_desktop.py -v
+          if ($LASTEXITCODE -ne 0) { throw "Desktop unit tests failed with exit code $LASTEXITCODE" }
+
+      - name: Check prebuilt waa-signer.exe
+        id: check_signer
+        shell: pwsh
+        run: |
+          $signerExe = "waa-signer/bin/waa-signer.exe"
+          if ((Test-Path -LiteralPath $signerExe) -and ((Get-Item -LiteralPath $signerExe).Length -gt 5MB)) {
+            $mb = [math]::Round((Get-Item -LiteralPath $signerExe).Length / 1MB, 2)
+            Write-Host "Found prebuilt $signerExe ($mb MB)"
+            "needs_build=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } else {
+            Write-Host "$signerExe is missing or <= 5 MB; will build from source."
+            "needs_build=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+
+      - name: Set up Go 1.24+ (if waa-signer.exe needs compilation)
+        if: steps.check_signer.outputs.needs_build == 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version: ">=1.24.0"
+          cache: false
+
+      - name: Build waa-signer.exe offline toolchain (if missing)
+        if: steps.check_signer.outputs.needs_build == 'true'
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-signer-offline.ps1 -Mirror ""
+          if ($LASTEXITCODE -ne 0) { throw "scripts/build-signer-offline.ps1 failed with exit code $LASTEXITCODE" }
+
+      - name: Verify waa-signer.exe binary
+        shell: pwsh
+        run: |
+          $signerExe = "waa-signer/bin/waa-signer.exe"
+          if (-not (Test-Path -LiteralPath $signerExe)) {
+            throw "Missing required binary: $signerExe"
+          }
+          $sizeBytes = (Get-Item -LiteralPath $signerExe).Length
+          if ($sizeBytes -le 5MB) {
+            throw "$signerExe is unexpectedly small ($sizeBytes bytes)"
+          }
+          $checkOut = & $signerExe -check 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0) {
+            throw "waa-signer.exe -check failed (exit=$LASTEXITCODE): $checkOut"
+          }
+          Write-Host "Verified $signerExe ($sizeBytes bytes): $($checkOut.Trim())"
+
+      - name: Set up .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Generate desktop icon, build net48 single-file EXE, and run standalone self-test
+        shell: pwsh
+        run: |
+          python windows-desktop/generate_icon.py
+          if ($LASTEXITCODE -ne 0) { throw "windows-desktop/generate_icon.py failed with exit code $LASTEXITCODE" }
+
+          if (-not (Test-Path -LiteralPath "windows-desktop/app.ico") -or ((Get-Item -LiteralPath "windows-desktop/app.ico").Length -le 0)) {
+            throw "Missing or empty windows-desktop/app.ico after generate_icon.py"
+          }
+
+          dotnet build windows-desktop/AiStudioPgProxy.csproj -c Release
+          if ($LASTEXITCODE -ne 0) { throw "dotnet build failed with exit code $LASTEXITCODE" }
+
+          $canonicalExe = "windows-desktop/bin/Release/net48/AI Studio PG 反代.exe"
+          if (-not (Test-Path -LiteralPath $canonicalExe)) {
+            $foundExe = Get-ChildItem -Path "windows-desktop/bin/Release" -Filter "AI Studio PG 反代.exe" -Recurse -File -ErrorAction SilentlyContinue |
+              Select-Object -First 1
+            if (-not $foundExe) {
+              throw "Compiled 'AI Studio PG 反代.exe' not found under windows-desktop/bin/Release"
+            }
+            New-Item -ItemType Directory -Path (Split-Path -Parent $canonicalExe) -Force | Out-Null
+            Copy-Item -LiteralPath $foundExe.FullName -Destination $canonicalExe -Force
+          }
+
+          $exeSize = (Get-Item -LiteralPath $canonicalExe).Length
+          Write-Host "Compiled desktop EXE: $canonicalExe ($exeSize bytes)"
+
+          # Copy EXE ALONE into an isolated directory with ZERO .dll files next to it
+          $selfTestDir = Join-Path $env:RUNNER_TEMP "self_test_dir"
+          if (Test-Path -LiteralPath $selfTestDir) {
+            Remove-Item -LiteralPath $selfTestDir -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path $selfTestDir -Force | Out-Null
+          $isolatedExe = Join-Path $selfTestDir "AI Studio PG 反代.exe"
+          Copy-Item -LiteralPath $canonicalExe -Destination $isolatedExe -Force
+
+          $dllCount = @(Get-ChildItem -LiteralPath $selfTestDir -Filter "*.dll" -Recurse -Force).Count
+          if ($dllCount -ne 0) {
+            throw "Expected ZERO .dll files in $selfTestDir, found $dllCount"
+          }
+
+          $psi = New-Object System.Diagnostics.ProcessStartInfo
+          $psi.FileName = $isolatedExe
+          $psi.Arguments = "--self-test"
+          $psi.WorkingDirectory = $selfTestDir
+          $psi.UseShellExecute = $false
+          $psi.RedirectStandardOutput = $true
+          $psi.RedirectStandardError = $true
+          $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+          $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+
+          $proc = New-Object System.Diagnostics.Process
+          $proc.StartInfo = $psi
+          [void]$proc.Start()
+          $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+          $stderrTask = $proc.StandardError.ReadToEndAsync()
+          if (-not $proc.WaitForExit(30000)) {
+            try { $proc.Kill() } catch {}
+            throw "Standalone '--self-test' timed out after 30 seconds"
+          }
+          $proc.WaitForExit()
+          $selfOut = $stdoutTask.GetAwaiter().GetResult()
+          $selfErr = $stderrTask.GetAwaiter().GetResult()
+
+          Write-Host "Standalone --self-test stdout: $($selfOut.Trim())"
+          if (-not [string]::IsNullOrWhiteSpace($selfErr)) {
+            Write-Host "Standalone --self-test stderr: $($selfErr.Trim())"
+          }
+          if ($proc.ExitCode -ne 0) {
+            throw "Standalone '--self-test' exited with non-zero code $($proc.ExitCode). Stdout: $selfOut`nStderr: $selfErr"
+          }
+          if ($selfOut -notmatch "SELF_TEST_OK") {
+            throw "Standalone '--self-test' stdout did not contain SELF_TEST_OK. Actual stdout: $selfOut"
+          }
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v4
+
+      - name: Prepare relocatable Portable Python 3.12
+        shell: pwsh
+        run: |
+          $uvPyDir = Join-Path $env:RUNNER_TEMP "uv-py"
+          $portablePyDir = Join-Path $env:RUNNER_TEMP "portable-python"
+          $relocatedBase = Join-Path $env:RUNNER_TEMP "便携测试 PG反代"
+          $relocatedRuntimeDir = Join-Path $relocatedBase "runtime"
+          $relocatedPyDir = Join-Path $relocatedRuntimeDir "python"
+
+          foreach ($dir in @($uvPyDir, $portablePyDir, $relocatedBase)) {
+            if (Test-Path -LiteralPath $dir) {
+              Remove-Item -LiteralPath $dir -Recurse -Force
+            }
+          }
+
+          # 1. Install standalone CPython 3.12 via uv
+          uv python install 3.12 --install-dir $uvPyDir
+          if ($LASTEXITCODE -ne 0) { throw "uv python install 3.12 failed with exit code $LASTEXITCODE" }
+
+          $installedPyExe = Get-ChildItem -LiteralPath $uvPyDir -Filter "python.exe" -Recurse -File |
+            Where-Object { $_.Directory.Name -notmatch '^Scripts$' -and $_.FullName -notmatch '\\venv\\' } |
+            Select-Object -First 1
+          if (-not $installedPyExe) {
+            throw "Could not locate standalone CPython 3.12 python.exe under $uvPyDir"
+          }
+          $cpythonRoot = $installedPyExe.Directory.FullName
+          Write-Host "Located standalone CPython 3.12 directory: $cpythonRoot"
+
+          # 2. Copy to staging portable-python and strip any pyvenv.cfg or PEP 668 EXTERNALLY-MANAGED lock
+          Copy-Item -LiteralPath $cpythonRoot -Destination $portablePyDir -Recurse -Force
+          Get-ChildItem -LiteralPath $portablePyDir -Include @("pyvenv.cfg", "EXTERNALLY-MANAGED") -Recurse -Force -ErrorAction SilentlyContinue |
+            Remove-Item -Force
+
+          $stagePyExe = Join-Path $portablePyDir "python.exe"
+          if (-not (Test-Path -LiteralPath $stagePyExe)) {
+            throw "Missing $stagePyExe"
+          }
+
+          # 3. Bootstrap pip inside standalone runtime and install requirements.txt directly into Lib/site-packages
+          & $stagePyExe -m ensurepip --upgrade
+          if ($LASTEXITCODE -ne 0) { throw "ensurepip failed inside portable python" }
+
+          $prevNativePref = $PSNativeCommandUseErrorActionPreference
+          $PSNativeCommandUseErrorActionPreference = $false
+          uv pip install --python $stagePyExe --system --break-system-packages --no-cache -r requirements.txt
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "uv pip install --system returned $LASTEXITCODE; falling back to python -m pip install..."
+            & $stagePyExe -m pip install --no-cache-dir --no-warn-script-location --prefer-binary -r requirements.txt
+            if ($LASTEXITCODE -ne 0) { throw "pip install -r requirements.txt failed inside portable python" }
+          }
+          $PSNativeCommandUseErrorActionPreference = $prevNativePref
+
+          Get-ChildItem -LiteralPath $portablePyDir -Include @("pyvenv.cfg", "EXTERNALLY-MANAGED") -Recurse -Force -ErrorAction SilentlyContinue |
+            Remove-Item -Force
+
+          # 4. Relocate runtime to a directory containing spaces & Chinese characters (destroying original path)
+          New-Item -ItemType Directory -Path $relocatedRuntimeDir -Force | Out-Null
+          Move-Item -LiteralPath $portablePyDir -Destination $relocatedPyDir
+          if (Test-Path -LiteralPath $portablePyDir) {
+            throw "Original $portablePyDir still exists after Move-Item"
+          }
+
+          $relocatedPyExe = Join-Path $relocatedPyDir "python.exe"
+          $depCheckOut = & $relocatedPyExe -c "import sys, ctypes, ssl, sqlite3, asyncio, venv, ensurepip, pip, fastapi, httpx, pydantic, yaml, uvicorn, dotenv, tzdata, multipart; print('SYS_PREFIX=' + sys.prefix); print('PORTABLE_DEPS_OK')"
+          if ($LASTEXITCODE -ne 0 -or ($depCheckOut -join "`n") -notmatch "PORTABLE_DEPS_OK") {
+            throw "Relocated portable Python dependency check failed: $($depCheckOut -join "`n")"
+          }
+          Write-Host ($depCheckOut -join "`n")
+
+      - name: Package and audit Windows Desktop Dual ZIPs (Full + Lite)
+        shell: pwsh
+        run: |
+          $portablePyPath = Join-Path $env:RUNNER_TEMP "便携测试 PG反代\runtime\python"
+          python windows-desktop/scripts/package_windows_desktop.py `
+            --exe "windows-desktop/bin/Release/net48/AI Studio PG 反代.exe" `
+            --portable-python $portablePyPath `
+            --desktop-static windows-desktop/dist-static `
+            --out-dir dist-release
+          if ($LASTEXITCODE -ne 0) { throw "windows-desktop/scripts/package_windows_desktop.py failed with exit code $LASTEXITCODE" }
+
+      - name: End-to-End Smoke Test on extracted Full.zip
+        shell: pwsh
+        run: |
+          $fullZip = "dist-release/AI-Studio-PG-Proxy-Windows-x64-Full.zip"
+          if (-not (Test-Path -LiteralPath $fullZip)) {
+            throw "Missing built Full.zip at $fullZip"
+          }
+
+          $extractDir = Join-Path $env:RUNNER_TEMP "桌面版解压冒烟测试 Full"
+          if (Test-Path -LiteralPath $extractDir) {
+            Remove-Item -LiteralPath $extractDir -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
+
+          python -c "import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" $fullZip $extractDir
+          if ($LASTEXITCODE -ne 0) { throw "Failed to extract $fullZip into $extractDir" }
+
+          $packagedExe = Join-Path $extractDir "AI Studio PG 反代.exe"
+          $packagedPy = Join-Path $extractDir "runtime\python\python.exe"
+          $desktopMain = Join-Path $extractDir "windows-desktop\desktop_main.py"
+          foreach ($reqPath in @($packagedExe, $packagedPy, $desktopMain)) {
+            if (-not (Test-Path -LiteralPath $reqPath)) {
+              throw "Missing required extracted entry: $reqPath"
+            }
+          }
+
+          # 1. Verify packaged single-file EXE --self-test inside extracted Full.zip
+          $exeSelfOut = & $packagedExe --self-test 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0 -or $exeSelfOut -notmatch "SELF_TEST_OK") {
+            throw "Extracted EXE --self-test failed (exit=$LASTEXITCODE): $exeSelfOut"
+          }
+          Write-Host "Extracted EXE --self-test passed: $($exeSelfOut.Trim())"
+
+          # 2. Launch runtime\python\python.exe windows-desktop\desktop_main.py server --host 127.0.0.1 --port 18089
+          $smokeDataDir = Join-Path $extractDir "data"
+          New-Item -ItemType Directory -Path $smokeDataDir -Force | Out-Null
+          $smokeOutLog = Join-Path $env:RUNNER_TEMP "desktop_smoke_out.log"
+          $smokeErrLog = Join-Path $env:RUNNER_TEMP "desktop_smoke_err.log"
+          $prevDataDir = $env:AISTUDIO_DATA_DIR
+          $env:AISTUDIO_DATA_DIR = $smokeDataDir
+          $serverProc = $null
+          try {
+            $serverProc = Start-Process -FilePath $packagedPy `
+              -ArgumentList @("windows-desktop\desktop_main.py", "server", "--host", "127.0.0.1", "--port", "18089") `
+              -WorkingDirectory $extractDir `
+              -RedirectStandardOutput $smokeOutLog `
+              -RedirectStandardError $smokeErrLog `
+              -PassThru -NoNewWindow
+
+            $healthy = $false
+            for ($attempt = 1; $attempt -le 60; $attempt++) {
+              if ($serverProc.HasExited) {
+                break
+              }
+              try {
+                $resp = Invoke-WebRequest -Uri "http://127.0.0.1:18089/health" -UseBasicParsing -TimeoutSec 2
+                if ($resp.StatusCode -eq 200) {
+                  Write-Host "GET /health passed (attempt $attempt): $($resp.Content)"
+                  $healthy = $true
+                  break
+                }
+              } catch {
+                Start-Sleep -Milliseconds 500
+              }
+            }
+
+            if (-not $healthy) {
+              $outContent = if (Test-Path -LiteralPath $smokeOutLog) { Get-Content -LiteralPath $smokeOutLog -Raw } else { "" }
+              $errContent = if (Test-Path -LiteralPath $smokeErrLog) { Get-Content -LiteralPath $smokeErrLog -Raw } else { "" }
+              throw "Extracted desktop gateway /health failed to return HTTP 200.`nStdout:`n$outContent`nStderr:`n$errContent"
+            }
+
+            # Verify GET / -> 200 HTML
+            $rootResp = Invoke-WebRequest -Uri "http://127.0.0.1:18089/" -Headers @{ Accept = "text/html" } -UseBasicParsing -TimeoutSec 5
+            if ($rootResp.StatusCode -ne 200 -or $rootResp.Content -notmatch "(?i)<!doctype html>|<html") {
+              throw "GET / did not return expected 200 HTML page (status=$($rootResp.StatusCode))"
+            }
+            Write-Host "GET / returned HTTP 200 HTML ($($rootResp.Content.Length) chars)"
+
+            # Verify GET /system/update/check -> has_update == false & Desktop 1.0.0
+            $updResp = Invoke-WebRequest -Uri "http://127.0.0.1:18089/system/update/check" -Headers @{ Accept = "application/json" } -UseBasicParsing -TimeoutSec 5
+            if ($updResp.StatusCode -ne 200) {
+              throw "GET /system/update/check returned HTTP $($updResp.StatusCode)"
+            }
+            $updJson = $updResp.Content | ConvertFrom-Json
+            if ($updJson.has_update -ne $false) {
+              throw "Expected has_update == false from desktop /system/update/check, got: $($updResp.Content)"
+            }
+            if ([string]$updJson.app_version -notmatch "Desktop\s*v?1\.0\.0") {
+              throw "Expected app_version to contain 'Desktop 1.0.0' (or 'Desktop v1.0.0'), got: $($updResp.Content)"
+            }
+            Write-Host "GET /system/update/check verified: $($updResp.Content)"
+          } finally {
+            if ($null -eq $prevDataDir) {
+              Remove-Item Env:AISTUDIO_DATA_DIR -ErrorAction SilentlyContinue
+            } else {
+              $env:AISTUDIO_DATA_DIR = $prevDataDir
+            }
+            if ($serverProc -and -not $serverProc.HasExited) {
+              $prevNativePref = $PSNativeCommandUseErrorActionPreference
+              $PSNativeCommandUseErrorActionPreference = $false
+              taskkill /T /F /PID $serverProc.Id *> $null
+              $PSNativeCommandUseErrorActionPreference = $prevNativePref
+              Stop-Process -Id $serverProc.Id -Force -ErrorAction SilentlyContinue
+              try { [void]$serverProc.WaitForExit(5000) } catch {}
+            }
+            Start-Sleep -Milliseconds 500
+          }
+          Write-Host "Clean shutdown of extracted Full.zip smoke test verified."
+
+      - name: Upload Windows Desktop workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: AI-Studio-PG-Proxy-Windows-x64-v1.0.0
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            dist-release/AI-Studio-PG-Proxy-Windows-x64-Full.zip
+            dist-release/AI-Studio-PG-Proxy-Windows-x64-Lite.zip
+            dist-release/SHA256SUMS.txt
+
+      - name: Publish / Update GitHub Release v1.0.0-windows-desktop
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.release_tag }}"
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            $tag = "v1.0.0-windows-desktop"
+          }
+          $title = "${{ inputs.release_title }}"
+          if ([string]::IsNullOrWhiteSpace($title)) {
+            $title = "AI Studio PG 反代 · Windows 本地桌面版 v1.0.0"
+          }
+
+          $shaContent = (Get-Content -LiteralPath "dist-release/SHA256SUMS.txt" -Raw -Encoding UTF8).Trim()
+          $buildTimeUtc = (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd HH:mm:ss 'UTC'")
+          $shortSha = "${{ github.sha }}".Substring(0, 7)
+
+          $notesLines = @(
+            "## AI Studio PG 反代 · Windows 本地桌面版 v1.0.0 (第四部署形态)",
+            "",
+            "- **桌面版本**: ``Desktop v1.0.0``（基于上游 ``v2026.12.31.1`` 反代内核构建，上游源码 ``0`` 侵入隔离架构）",
+            "- **构建提交**: ``$shortSha`` (分支/引用: ``${{ github.ref_name }}``) · **构建时间**: $buildTimeUtc",
+            "- **零命令行黑框**: 双击根目录 **``AI Studio PG 反代.exe``** 即可启动原生 WebView2 桌面控制台，关闭按钮默认最小化到右下角系统托盘常驻运行，支持右键托盘菜单一键复制 API 地址、安装 Chrome / Edge / Firefox 保活扩展与开机静默自启。",
+            "- **本机 + 局域网轻量直连**: 默认支持本机 (``127.0.0.1:8080``) 与局域网 (``0.0.0.0:8080``，供同 Wi-Fi 手机/平板/电脑调用) 一键切换；客户端默认免密直连（也可一键开启单把固定调用密码），管理控制台严格锁定仅限本机 ``127.0.0.1`` 免密访问。",
+            "- **磁盘安全瘦身**: 内置「磁盘存储占用与一键安全瘦身」面板，安全清理日志、转储与临时缓存，绝不触碰 ``data\accounts\`` 账号凭据与 ``config.yaml``。",
+            "",
+            "### 发行包选型指南",
+            "| 发行包 | 适用场景 | 运行环境说明 |",
+            "| :--- | :--- | :--- |",
+            "| **``AI-Studio-PG-Proxy-Windows-x64-Full.zip``** *(推荐)* | **完整离线即用版** | 已内置 100% 路径无关的便携 Python 3.12 环境 (``runtime/python/``) 与全部依赖 + ``waa-signer.exe``，任意目录（支持中文与空格路径）解压双击秒开即用，无需联网装环境。 |",
+            "| **``AI-Studio-PG-Proxy-Windows-x64-Lite.zip``** | **轻量纯净版** | 不含 ``runtime/``，体积小巧；首次双击 ``AI Studio PG 反代.exe`` 时在原生窗口内自动执行 ``scripts/setup-portable.ps1`` 初始化 ``.venv`` 环境。 |",
+            "",
+            "### SHA-256 校验摘要与文件大小 (``SHA256SUMS.txt``)",
+            "``````text",
+            $shaContent,
+            "``````"
+          )
+          $notesFile = Join-Path $env:RUNNER_TEMP "release_notes_v1_0_0_windows_desktop.md"
+          [System.IO.File]::WriteAllText($notesFile, ($notesLines -join "`n"), (New-Object System.Text.UTF8Encoding($false)))
+
+          $prevNativePref = $PSNativeCommandUseErrorActionPreference
+          $PSNativeCommandUseErrorActionPreference = $false
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Removing existing release and tag '$tag'..."
+            gh release delete $tag --cleanup-tag -y
+          }
+          git ls-remote --exit-code --tags origin "refs/tags/$tag" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Removing leftover remote tag '$tag'..."
+            git push origin ":refs/tags/$tag"
+          }
+          $PSNativeCommandUseErrorActionPreference = $prevNativePref
+
+          gh release create $tag `
+            --target "${{ github.sha }}" `
+            --title $title `
+            --notes-file $notesFile
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed with exit code $LASTEXITCODE" }
+
+          foreach ($assetPath in @(
+            "dist-release/SHA256SUMS.txt",
+            "dist-release/AI-Studio-PG-Proxy-Windows-x64-Lite.zip",
+            "dist-release/AI-Studio-PG-Proxy-Windows-x64-Full.zip"
+          )) {
+            $uploaded = $false
+            for ($try = 1; $try -le 4; $try++) {
+              Write-Host "Uploading $assetPath to release '$tag' (attempt $try/4)..."
+              $prevNativePref = $PSNativeCommandUseErrorActionPreference
+              $PSNativeCommandUseErrorActionPreference = $false
+              gh release upload $tag $assetPath --clobber
+              $rc = $LASTEXITCODE
+              $PSNativeCommandUseErrorActionPreference = $prevNativePref
+              if ($rc -eq 0) {
+                $uploaded = $true
+                break
+              }
+              Write-Warning "Upload attempt $try failed for $assetPath (exit=$rc); retrying in 4s..."
+              Start-Sleep -Seconds 4
+            }
+            if (-not $uploaded) {
+              throw "Failed to upload $assetPath after 4 attempts"
+            }
+          }

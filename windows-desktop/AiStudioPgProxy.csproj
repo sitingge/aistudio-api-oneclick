@@ -1,0 +1,67 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <Prefer32Bit>false</Prefer32Bit>
+    <AssemblyName>AI Studio PG 反代</AssemblyName>
+    <RootNamespace>AiStudioPgProxy</RootNamespace>
+    <LangVersion>latest</LangVersion>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <ApplicationIcon>app.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
+    <Product>AI Studio PG 反代 · 桌面版 v1.0.0</Product>
+    <AssemblyTitle>AI Studio PG 反代 · 桌面版 v1.0.0</AssemblyTitle>
+    <Version>1.0.0</Version>
+    <InformationalVersion>1.0.0</InformationalVersion>
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <FileVersion>1.0.0.0</FileVersion>
+    <Deterministic>true</Deterministic>
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+    <NoWarn>$(NoWarn);MSB3277;CS4014</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="System.Net.Http" />
+    <Reference Include="System.Web.Extensions" />
+    <Reference Include="Microsoft.CSharp" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.3124.44" GeneratePathProperty="true" />
+  </ItemGroup>
+
+  <Target Name="EmbedSingleFileDependencies" BeforeTargets="PrepareForBuild">
+    <PropertyGroup>
+      <_Wv2LibDir Condition="Exists('$(PkgMicrosoft_Web_WebView2)\lib\net462\Microsoft.Web.WebView2.Core.dll')">$(PkgMicrosoft_Web_WebView2)\lib\net462</_Wv2LibDir>
+      <_Wv2LibDir Condition="'$(_Wv2LibDir)' == '' And Exists('$(PkgMicrosoft_Web_WebView2)\lib\net45\Microsoft.Web.WebView2.Core.dll')">$(PkgMicrosoft_Web_WebView2)\lib\net45</_Wv2LibDir>
+    </PropertyGroup>
+    <Error Condition="!Exists('app.ico')"
+           Text="Missing windows-desktop\app.ico. Run generate_icon.py before building." />
+    <Error Condition="'$(_Wv2LibDir)' == '' Or !Exists('$(_Wv2LibDir)\Microsoft.Web.WebView2.Core.dll')"
+           Text="Unable to locate Microsoft.Web.WebView2.Core.dll under '$(PkgMicrosoft_Web_WebView2)'." />
+    <Error Condition="!Exists('$(_Wv2LibDir)\Microsoft.Web.WebView2.WinForms.dll')"
+           Text="Unable to locate Microsoft.Web.WebView2.WinForms.dll under '$(_Wv2LibDir)'." />
+    <Error Condition="!Exists('$(PkgMicrosoft_Web_WebView2)\runtimes\win-x64\native\WebView2Loader.dll')"
+           Text="Unable to locate x64 WebView2Loader.dll under '$(PkgMicrosoft_Web_WebView2)'." />
+
+    <ItemGroup>
+      <EmbeddedResource Include="app.ico">
+        <LogicalName>AiStudioPgProxy.app.ico</LogicalName>
+      </EmbeddedResource>
+      <EmbeddedResource Include="$(_Wv2LibDir)\Microsoft.Web.WebView2.Core.dll">
+        <LogicalName>EmbeddedDll.Microsoft.Web.WebView2.Core.dll</LogicalName>
+      </EmbeddedResource>
+      <EmbeddedResource Include="$(_Wv2LibDir)\Microsoft.Web.WebView2.WinForms.dll">
+        <LogicalName>EmbeddedDll.Microsoft.Web.WebView2.WinForms.dll</LogicalName>
+      </EmbeddedResource>
+      <EmbeddedResource Include="$(PkgMicrosoft_Web_WebView2)\runtimes\win-x64\native\WebView2Loader.dll">
+        <LogicalName>EmbeddedNative.WebView2Loader.dll</LogicalName>
+      </EmbeddedResource>
+    </ItemGroup>
+  </Target>
+</Project>
