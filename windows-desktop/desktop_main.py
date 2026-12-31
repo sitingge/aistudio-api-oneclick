@@ -6,17 +6,18 @@ under ``src/`` or root ``main.py``:
 1. Mounts ``windows-desktop/dist-static`` when present in dev/staging builds
    (falling back to ``src/aistudio_api/static`` in packaged ZIPs).
 2. Enforces a pure-local passwordless admin console guard while keeping
-   ``/v1/*`` and ``/v1beta/*`` API endpoints accessible to LAN clients via API Key.
+   ``/v1/*`` and ``/v1beta/*`` API endpoints accessible to both localhost and
+   LAN clients simultaneously by default (``0.0.0.0``).
 3. Overrides ``/system/update/check`` and exposes ``/api/desktop/version`` with
    independent desktop version metadata (no upstream GitHub update polling).
-4. Provides ``POST /api/desktop/browsers/launch-silent`` for windowless
-   (Chrome/Edge ``--no-startup-window``) or minimized non-focus (Firefox
-   ``SW_SHOWMINNOACTIVE``) browser extension keepalive startup on localhost.
-5. Detects closed Windows browser processes in real time (eliminating the 90s
-   fake-online lag), auto-relaunches closed keepalive browsers during both
-   one-click Cookie import and scheduled Cookie renewal, and exposes
-   ``DELETE /api/desktop/extension/instances/{instance_id}`` for manual ``×``
-   deletion of offline 0-account extension records (no automatic deletion).
+4. Enhances Windows Edge / Chrome unpacked extension profile discovery (handling
+   ``FILE_SHARE_DELETE`` locked ``Preferences``, ``protection.macs`` entries, and
+   active/bound instance linkage so Edge cards always render in UI).
+5. Isolates browser auto-wakeup strictly to the target browser profile or account
+   owner (never launching Firefox when pulling/renewing an Edge account), forces
+   newly spawned Firefox windows minimized to the taskbar via Win32 ``ShowWindowAsync``,
+   and exposes ``DELETE /api/desktop/extension/instances/{instance_id}`` for manual
+   ``×`` deletion of offline 0-account extension records.
 """
 
 from __future__ import annotations
@@ -27,12 +28,17 @@ import copy
 import ctypes
 import json
 import os
+import re
 import subprocess
 import sys
+import threading
 import time
 from ctypes import wintypes
 from pathlib import Path
 from typing import Any
+
+from fastapi import APIRouter, Body, Depends, HTTPException, Request
+from pydantic import BaseModel
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
 if (_SCRIPT_DIR / "src" / "aistudio_api").is_dir():
@@ -56,8 +62,6 @@ if PROJECT_ROOT.is_dir():
 
 os.environ["AISTUDIO_DESKTOP_SHELL"] = "1"
 os.environ.pop("AISTUDIO_WEB_PASSWORD", None)
-
-from fastapi import APIRouter, Depends, HTTPException, Request  # noqa: E402
 
 DESKTOP_APP_VERSION = "Desktop 1.0.0"
 
@@ -87,12 +91,16 @@ _EXE_TO_BROWSER_FAMILY: dict[str, str] = {
     "chrome.exe": "chrome",
     "chromium.exe": "chromium",
 }
+_SW_MINIMIZE = 6
 _SW_SHOWMINNOACTIVE = 7
+_MAX_SHARED_PREF_READ_BYTES = 16 * 1024 * 1024
+_INSTANCE_ID_SCAN_RE = re.compile(r"br_[0-9a-f]{8,24}")
 
 # Saved original upstream callables so install_desktop_hooks() is 100% idempotent
 _ORIG_EXT_IS_CONNECTED: Any = None
 _ORIG_EXT_GET_CONNECTED_INSTANCES: Any = None
 _ORIG_EXT_GET_STATUS: Any = None
+_ORIG_EXT_DISCOVER_PROFILES: Any = None
 _ORIG_EXT_REQUEST_REFRESH: Any = None
 _ORIG_CK_REFRESH_ALL: Any = None
 _ORIG_CK_SILENT_LOOP: Any = None
@@ -111,6 +119,208 @@ class _PROCESSENTRY32W(ctypes.Structure):
         ("dwFlags", wintypes.DWORD),
         ("szExeFile", wintypes.WCHAR * 260),
     ]
+
+
+class _DesktopExtensionTriggerRequest(BaseModel):
+    account_id: str | None = None
+    instance_id: str | None = None
+    profile_key: str | None = None
+    force_tab: bool = True
+    open_browser: bool = False
+    mode: str = "update_only"
+    name_prefix: str = "Google Account"
+    group: str = "default"
+    reason: str = "manual_ui"
+
+
+def _read_file_bytes_shared(fp: Path) -> bytes | None:
+    """Read a file even if Chromium/Edge holds a Windows FILE_SHARE_DELETE handle on it."""
+    try:
+        if not fp.is_file():
+            return None
+    except OSError:
+        return None
+
+    try:
+        return fp.read_bytes()
+    except OSError:
+        if sys.platform != "win32":
+            return None
+
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        GENERIC_READ = 0x80000000
+        FILE_SHARE_ALL = 0x00000001 | 0x00000002 | 0x00000004
+        OPEN_EXISTING = 3
+        FILE_ATTRIBUTE_NORMAL = 0x00000080
+        INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+        k32.CreateFileW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.HANDLE,
+        ]
+        k32.CreateFileW.restype = wintypes.HANDLE
+        k32.GetFileSizeEx.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.LARGE_INTEGER),
+        ]
+        k32.GetFileSizeEx.restype = wintypes.BOOL
+        k32.ReadFile.argtypes = [
+            wintypes.HANDLE,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+            wintypes.LPVOID,
+        ]
+        k32.ReadFile.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+
+        handle = k32.CreateFileW(
+            str(fp),
+            GENERIC_READ,
+            FILE_SHARE_ALL,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+        if not handle or handle == INVALID_HANDLE_VALUE:
+            return None
+        try:
+            fsize = wintypes.LARGE_INTEGER()
+            if not k32.GetFileSizeEx(handle, ctypes.byref(fsize)):
+                return None
+            nbytes = int(fsize.value)
+            if nbytes <= 0:
+                return b""
+            if nbytes > _MAX_SHARED_PREF_READ_BYTES:
+                nbytes = _MAX_SHARED_PREF_READ_BYTES
+            buf = ctypes.create_string_buffer(nbytes)
+            read_n = wintypes.DWORD(0)
+            if not k32.ReadFile(
+                handle, buf, nbytes, ctypes.byref(read_n), None
+            ):
+                return None
+            return buf.raw[: int(read_n.value)]
+        finally:
+            k32.CloseHandle(handle)
+    except Exception:
+        return None
+
+
+def _read_chromium_profile_instance_ids_shared(
+    profile_dir: Path, extension_id: str
+) -> list[str]:
+    """Scan Chromium Local Extension Settings using shared-handle reads."""
+    ext_storage_dir = profile_dir / "Local Extension Settings" / extension_id
+    try:
+        if not ext_storage_dir.is_dir():
+            return []
+        files = sorted(
+            ext_storage_dir.iterdir(),
+            key=lambda p: p.stat().st_mtime if p.is_file() else 0.0,
+        )
+    except OSError:
+        return []
+
+    found: list[str] = []
+    seen: set[str] = set()
+    for fp in files:
+        if fp.suffix.lower() not in (".log", ".ldb", ".sst"):
+            continue
+        raw_bytes = _read_file_bytes_shared(fp)
+        if not raw_bytes:
+            continue
+        raw_text = raw_bytes.decode("utf-8", errors="ignore")
+        for match in _INSTANCE_ID_SCAN_RE.findall(raw_text):
+            if match not in seen:
+                seen.add(match)
+                found.append(match)
+    return found
+
+
+def _snapshot_mozilla_hwnds() -> set[int]:
+    """Return all currently existing top-level MozillaWindowClass HWNDs on Windows."""
+    if sys.platform != "win32" or os.getenv("PYTEST_CURRENT_TEST"):
+        return set()
+    try:
+        user32 = ctypes.windll.user32
+        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        hwnds: set[int] = set()
+        cls_buf = ctypes.create_unicode_buffer(64)
+
+        def _cb(hwnd: int, _lparam: int) -> bool:
+            length = user32.GetClassNameW(hwnd, cls_buf, 64)
+            if length > 0 and cls_buf.value == "MozillaWindowClass":
+                hwnds.add(int(hwnd))
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(_cb), 0)
+        return hwnds
+    except Exception:
+        return set()
+
+
+def _start_firefox_minimize_watcher(pre_existing_hwnds: set[int]) -> None:
+    """Force newly created Firefox windows minimized to taskbar without stealing focus.
+
+    Firefox on Windows restores its saved window ``sizemode`` from ``xulstore.json``
+    shortly after creation, ignoring ``STARTUPINFO.wShowWindow = SW_SHOWMINNOACTIVE``.
+    Watching new ``MozillaWindowClass`` HWNDs for ~1.4s after initial appearance keeps
+    background keepalive/import launches neatly minimized in the taskbar.
+    """
+    if sys.platform != "win32" or os.getenv("PYTEST_CURRENT_TEST"):
+        return
+
+    def _worker() -> None:
+        try:
+            user32 = ctypes.windll.user32
+            WNDENUMPROC = ctypes.WINFUNCTYPE(
+                wintypes.BOOL, wintypes.HWND, wintypes.LPARAM
+            )
+            cls_buf = ctypes.create_unicode_buffer(64)
+            deadline = time.monotonic() + 5.0
+            first_seen_at: float | None = None
+
+            while time.monotonic() < deadline:
+                time.sleep(0.06)
+                saw_new_visible = False
+
+                def _cb(hwnd: int, _lparam: int) -> bool:
+                    nonlocal saw_new_visible
+                    h_int = int(hwnd)
+                    if h_int in pre_existing_hwnds:
+                        return True
+                    if not user32.IsWindowVisible(hwnd):
+                        return True
+                    length = user32.GetClassNameW(hwnd, cls_buf, 64)
+                    if length > 0 and cls_buf.value == "MozillaWindowClass":
+                        saw_new_visible = True
+                        if not user32.IsIconic(hwnd):
+                            user32.ShowWindowAsync(hwnd, _SW_MINIMIZE)
+                    return True
+
+                user32.EnumWindows(WNDENUMPROC(_cb), 0)
+                if saw_new_visible:
+                    now_m = time.monotonic()
+                    if first_seen_at is None:
+                        first_seen_at = now_m
+                    elif (now_m - first_seen_at) >= 1.4:
+                        break
+        except Exception:
+            pass
+
+    threading.Thread(
+        target=_worker,
+        name="firefox-silent-minimizer",
+        daemon=True,
+    ).start()
 
 
 def _get_running_browser_families() -> set[str] | None:
@@ -197,6 +407,12 @@ def sync_live_extension_process_state() -> set[str] | None:
     return running
 
 
+def _has_active_wait_poll(inst: dict[str, Any]) -> bool:
+    ev = inst.get("wait_event")
+    waiters = getattr(ev, "_waiters", None)
+    return bool(waiters and any(not w.done() for w in waiters))
+
+
 def _expire_superseded_in_memory_instances() -> None:
     """Prevent 25s broadcast timeouts when an extension reload created a newer instance_id.
 
@@ -233,11 +449,370 @@ def _expire_superseded_in_memory_instances() -> None:
         group.sort(key=lambda item: float(item.get("last_seen_at") or 0.0), reverse=True)
         newest = group[0]
         for older in group[1:]:
-            ev = older.get("wait_event")
-            waiters = getattr(ev, "_waiters", None)
-            has_active_poll = bool(waiters and any(not w.done() for w in waiters))
-            if not has_active_poll and older is not newest:
+            if not _has_active_wait_poll(older) and older is not newest:
                 older["last_seen_at"] = 0.0
+
+
+def _discover_windows_chromium_profiles_supplement(
+    existing_profiles: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Supplement upstream discover_extension_profiles() for Windows Edge / Chrome.
+
+    Upstream ``fp.read_text(encoding='utf-8')`` fails when Edge holds a Windows
+    ``FILE_SHARE_DELETE`` lock or Browser Data Protection on ``Secure Preferences`` /
+    ``Preferences``, or when Edge stores unpacked developer extensions under
+    ``protection.macs.extensions.settings`` instead of ``extensions.settings``.
+    """
+    from aistudio_api.infrastructure.browser import extension_bridge
+
+    ext_id = extension_bridge.EXTENSION_ID
+    prefs = extension_bridge.load_launcher_prefs()
+    disabled = {str(x) for x in (prefs.get("disabled_profiles") or []) if x}
+    raw_aliases = prefs.get("profile_aliases")
+    aliases: dict[str, Any] = raw_aliases if isinstance(raw_aliases, dict) else {}
+
+    found: list[dict[str, Any]] = [
+        dict(p) for p in existing_profiles if isinstance(p, dict)
+    ]
+    found_by_key: dict[str, dict[str, Any]] = {
+        str(p.get("profile_key") or ""): p for p in found if p.get("profile_key")
+    }
+
+    now = time.time()
+    records = extension_bridge._load_instance_records()
+    known_iids_by_family: dict[str, list[str]] = {}
+    active_or_bound_families: set[str] = set()
+
+    for iid, inst in list(extension_bridge._instances.items()):
+        if not isinstance(inst, dict):
+            continue
+        fam = extension_bridge._normalize_browser_family(inst.get("browser_hint"))
+        ts = inst.get("last_seen_at")
+        is_online = isinstance(ts, (int, float)) and (now - float(ts)) <= 90.0
+        if fam in ("edge", "chrome") and is_online:
+            active_or_bound_families.add(fam)
+            lst = known_iids_by_family.setdefault(fam, [])
+            if iid and iid not in lst:
+                lst.append(iid)
+
+    for iid, rec in records.items():
+        if not isinstance(rec, dict):
+            continue
+        fam = extension_bridge._normalize_browser_family(rec.get("browser_hint"))
+        if fam not in ("edge", "chrome"):
+            continue
+        lst = known_iids_by_family.setdefault(fam, [])
+        if iid and iid != "default" and iid not in lst:
+            lst.append(iid)
+        if (rec.get("account_ids") or []) or (rec.get("cookie_ids") or []):
+            active_or_bound_families.add(fam)
+
+    for b_type, b_name, root in extension_bridge._browser_roots():
+        if b_type not in ("edge", "chrome"):
+            continue
+        try:
+            if not root.is_dir():
+                continue
+        except OSError:
+            continue
+
+        info_cache: dict[str, Any] = {}
+        ls_bytes = _read_file_bytes_shared(root / "Local State")
+        if ls_bytes:
+            with contextlib.suppress(Exception):
+                ls_data = json.loads(ls_bytes.decode("utf-8", errors="ignore"))
+                if isinstance(ls_data, dict):
+                    raw_ic = (ls_data.get("profile") or {}).get("info_cache")
+                    if isinstance(raw_ic, dict):
+                        info_cache = raw_ic
+
+        try:
+            candidate_dirs = [
+                entry
+                for entry in sorted(root.iterdir())
+                if entry.is_dir()
+                and (entry.name == "Default" or entry.name.startswith("Profile "))
+            ]
+        except OSError:
+            candidate_dirs = []
+
+        storage_dirs_for_browser: list[Path] = []
+        for entry in candidate_dirs:
+            try:
+                if (entry / "Local Extension Settings" / ext_id).is_dir() or (
+                    entry / "Sync Extension Settings" / ext_id
+                ).is_dir():
+                    storage_dirs_for_browser.append(entry)
+            except OSError:
+                continue
+
+        for entry in candidate_dirs:
+            profile_key = f"{b_type}:{entry.name}"
+            if profile_key in found_by_key:
+                existing_prof = found_by_key[profile_key]
+                if not existing_prof.get("instance_ids"):
+                    shared_iids = _read_chromium_profile_instance_ids_shared(
+                        entry, ext_id
+                    )
+                    if shared_iids:
+                        existing_prof["instance_ids"] = shared_iids
+                continue
+
+            has_ext = False
+            ext_enabled = False
+            any_pref_parsed = False
+            explicitly_disabled = False
+            raw_id_mentioned = False
+
+            ext_install_dir = entry / "Extensions" / ext_id
+            with contextlib.suppress(OSError):
+                if ext_install_dir.is_dir() and any(ext_install_dir.iterdir()):
+                    has_ext = True
+                    ext_enabled = True
+
+            for fname in ("Secure Preferences", "Preferences"):
+                fp = entry / fname
+                raw_bytes = _read_file_bytes_shared(fp)
+                if raw_bytes is None:
+                    continue
+                text = raw_bytes.decode("utf-8", errors="ignore")
+                if ext_id in text:
+                    raw_id_mentioned = True
+                try:
+                    pdata = json.loads(text)
+                except Exception:
+                    continue
+                if not isinstance(pdata, dict):
+                    continue
+                any_pref_parsed = True
+
+                ext_cfg = (pdata.get("extensions") or {}).get("settings") or {}
+                if isinstance(ext_cfg, dict):
+                    matched_entry: dict[str, Any] | None = None
+                    if ext_id in ext_cfg and isinstance(ext_cfg[ext_id], dict):
+                        matched_entry = ext_cfg[ext_id]
+                    else:
+                        for cfg_val in ext_cfg.values():
+                            if not isinstance(cfg_val, dict):
+                                continue
+                            manifest = cfg_val.get("manifest")
+                            m_name = (
+                                str(manifest.get("name") or "")
+                                if isinstance(manifest, dict)
+                                else ""
+                            )
+                            p_val = (
+                                str(cfg_val.get("path") or "")
+                                .replace("\\", "/")
+                                .rstrip("/")
+                            )
+                            if "AI Studio PG" in m_name or p_val.endswith(
+                                "/extension"
+                            ):
+                                matched_entry = cfg_val
+                                break
+
+                    if matched_entry is not None:
+                        has_ext = True
+                        state_val = matched_entry.get("state")
+                        dis_reasons = matched_entry.get("disable_reasons")
+                        ext_enabled = (
+                            state_val is None or state_val == 1
+                        ) and not dis_reasons
+                        if not ext_enabled:
+                            explicitly_disabled = True
+                        break
+
+                mac_settings = (
+                    (((pdata.get("protection") or {}).get("macs") or {}).get("extensions") or {}).get("settings")
+                    or {}
+                )
+                if (
+                    not has_ext
+                    and isinstance(mac_settings, dict)
+                    and ext_id in mac_settings
+                ):
+                    has_ext = True
+                    ext_enabled = not explicitly_disabled
+
+            prof_iids = _read_chromium_profile_instance_ids_shared(entry, ext_id)
+            has_storage = entry in storage_dirs_for_browser
+
+            if not has_ext and not explicitly_disabled and has_storage:
+                fam_known_iids = set(known_iids_by_family.get(b_type, ()))
+                if (
+                    raw_id_mentioned
+                    or (not any_pref_parsed)
+                    or bool(set(prof_iids) & fam_known_iids)
+                    or (
+                        b_type in active_or_bound_families
+                        and len(storage_dirs_for_browser) == 1
+                    )
+                ):
+                    has_ext = True
+                    ext_enabled = True
+
+            if not has_ext:
+                continue
+
+            meta = (
+                info_cache.get(entry.name, {})
+                if isinstance(info_cache, dict)
+                else {}
+            )
+            meta_dict = meta if isinstance(meta, dict) else {}
+            prof_name = str(meta_dict.get("name") or entry.name)
+            short_browser = "Edge" if b_type == "edge" else "Chrome"
+            default_display = f"{short_browser} · {prof_name}"
+            display_name = str(aliases.get(profile_key) or default_display)
+
+            prof_record: dict[str, Any] = {
+                "profile_key": profile_key,
+                "browser": b_type,
+                "browser_name": b_name,
+                "profile_dir": entry.name,
+                "profile_name": prof_name,
+                "display_name": display_name,
+                "gaia_email": str(meta_dict.get("user_name") or ""),
+                "extension_installed": True,
+                "extension_enabled": ext_enabled,
+                "auto_launch": profile_key not in disabled,
+                "instance_ids": prof_iids,
+            }
+            found.append(prof_record)
+            found_by_key[profile_key] = prof_record
+
+        # Safety net: if an Edge/Chrome extension is actively connected or bound to pool
+        # accounts on this machine, ensure Default profile card is visible even before storage flushes.
+        has_any_for_family = any(
+            str(p.get("browser") or "").strip().lower() == b_type for p in found
+        )
+        default_dir = root / "Default"
+        if (
+            not has_any_for_family
+            and b_type in active_or_bound_families
+            and default_dir.is_dir()
+        ):
+            profile_key = f"{b_type}:Default"
+            meta = (
+                info_cache.get("Default", {})
+                if isinstance(info_cache, dict)
+                else {}
+            )
+            meta_dict = meta if isinstance(meta, dict) else {}
+            prof_name = str(meta_dict.get("name") or "Default")
+            short_browser = "Edge" if b_type == "edge" else "Chrome"
+            default_display = f"{short_browser} · {prof_name}"
+            display_name = str(aliases.get(profile_key) or default_display)
+            prof_record = {
+                "profile_key": profile_key,
+                "browser": b_type,
+                "browser_name": b_name,
+                "profile_dir": "Default",
+                "profile_name": prof_name,
+                "display_name": display_name,
+                "gaia_email": str(meta_dict.get("user_name") or ""),
+                "extension_installed": True,
+                "extension_enabled": True,
+                "auto_launch": profile_key not in disabled,
+                "instance_ids": list(known_iids_by_family.get(b_type, ())),
+            }
+            found.append(prof_record)
+            found_by_key[profile_key] = prof_record
+
+        # When there is a single discovered profile for Edge/Chrome and LevelDB lock prevented
+        # reading instance_ids directly from disk, attach known same-family instance_ids.
+        same_family_profiles = [
+            p for p in found if str(p.get("browser") or "").strip().lower() == b_type
+        ]
+        if len(same_family_profiles) == 1 and known_iids_by_family.get(b_type):
+            only_prof = same_family_profiles[0]
+            merged_iids = list(only_prof.get("instance_ids") or [])
+            for kiid in known_iids_by_family[b_type]:
+                if kiid not in merged_iids:
+                    merged_iids.append(kiid)
+            only_prof["instance_ids"] = merged_iids
+
+    return found
+
+
+def _resolve_bound_browser_targets_for_accounts(
+    account_ids: list[str],
+) -> tuple[set[str], set[str]]:
+    """Resolve exact bound (profile_keys, browser_families) for the given pool account IDs.
+
+    Checks both ``find_account_browser_profile`` AND ``data/browser_instances.json``
+    (matching ``account_ids``, ``cookie_ids``, and ``anchors``) so an Edge-bound account
+    NEVER falls back to launching Firefox!
+    """
+    from aistudio_api.api.state import runtime_state
+    from aistudio_api.infrastructure.account.cookie_parser import (
+        compute_session_anchor,
+        load_cookies_from_auth_file,
+    )
+    from aistudio_api.infrastructure.browser import extension_bridge
+
+    if not account_ids:
+        return set(), set()
+
+    service = runtime_state.account_service
+    records = extension_bridge._load_instance_records()
+    profile_keys: set[str] = set()
+    families: set[str] = set()
+
+    for aid in account_ids:
+        clean_aid = str(aid or "").strip()
+        if not clean_aid:
+            continue
+
+        with contextlib.suppress(Exception):
+            prof = extension_bridge.find_account_browser_profile(
+                clean_aid, runtime_state
+            )
+            if isinstance(prof, dict):
+                pk = str(prof.get("profile_key") or "").strip()
+                bf = extension_bridge._normalize_browser_family(prof.get("browser"))
+                if pk:
+                    profile_keys.add(pk)
+                if bf:
+                    families.add(bf)
+
+        acc_cid: str | None = None
+        acc_anchor: str = ""
+        if service is not None:
+            acc_meta = service.get_account(clean_aid)
+            if acc_meta is not None and getattr(acc_meta, "cookie_id", None):
+                acc_cid = str(acc_meta.cookie_id)
+            get_apath = getattr(service, "get_account_auth_path", None)
+            if callable(get_apath):
+                apath = get_apath(clean_aid)
+                if isinstance(apath, (str, Path)):
+                    with contextlib.suppress(Exception):
+                        acc_anchor = compute_session_anchor(
+                            load_cookies_from_auth_file(apath)
+                        )
+
+        for rec in records.values():
+            if not isinstance(rec, dict):
+                continue
+            rec_aids = {str(x) for x in (rec.get("account_ids") or []) if x}
+            rec_cids = {str(x) for x in (rec.get("cookie_ids") or []) if x}
+            rec_anchors = {str(x) for x in (rec.get("anchors") or []) if x}
+            if isinstance(rec.get("anchor"), str) and rec["anchor"]:
+                rec_anchors.add(rec["anchor"])
+
+            if (
+                clean_aid in rec_aids
+                or (acc_cid is not None and acc_cid in rec_cids)
+                or (acc_anchor and acc_anchor in rec_anchors)
+            ):
+                bf = extension_bridge._normalize_browser_family(
+                    rec.get("browser_hint")
+                )
+                if bf:
+                    families.add(bf)
+
+    return profile_keys, families
 
 
 def _desktop_AuthDisabledSource() -> str:
@@ -371,7 +946,7 @@ def _install_local_admin_guard(app_mod: Any) -> None:
 
     def _desktop_announce_admin_password(port: int) -> None:
         app_mod.logger.info(
-            "Windows 桌面版安全策略已启用：管理控制台仅限本机免密访问 (http://127.0.0.1:%d)，对外 API 接口按 API Key 鉴权",
+            "Windows 桌面版安全策略已启用：管理控制台仅限本机免密访问 (http://127.0.0.1:%d)，本机与局域网 API 默认同时开启",
             port,
         )
 
@@ -386,7 +961,8 @@ def launch_extension_browsers_silently(
     """Launch enabled browser extension profiles in the background with NO URL tab.
 
     - Chromium / Edge / Chrome: ``--no-startup-window`` (100% windowless background).
-    - Firefox: ``-P <profile>`` with Win32 ``SW_SHOWMINNOACTIVE`` (minimized, no focus steal).
+    - Firefox: ``-P <profile>`` with Win32 ``SW_SHOWMINNOACTIVE`` + post-spawn
+      ``MozillaWindowClass`` ``ShowWindowAsync(SW_MINIMIZE)`` enforcer.
     """
     from aistudio_api.infrastructure.browser import extension_bridge
 
@@ -412,7 +988,7 @@ def launch_extension_browsers_silently(
             if not isinstance(prof, dict):
                 continue
             pkey = str(prof.get("profile_key") or "")
-            b_fam = str(prof.get("browser") or "").strip().lower()
+            b_fam = extension_bridge._normalize_browser_family(prof.get("browser"))
             if (
                 not prof.get("auto_launch", True)
                 or prof.get("extension_enabled") is False
@@ -422,6 +998,33 @@ def launch_extension_browsers_silently(
             if only_families is not None and b_fam not in only_families:
                 continue
             target_profiles.append(prof)
+
+        # Fallback: if caller explicitly requested specific Chromium families (e.g. "edge")
+        # that weren't in discovered profiles (and weren't explicitly disabled), launch Default silently.
+        if only_families and not target_profiles:
+            prefs = extension_bridge.load_launcher_prefs()
+            disabled_keys = {
+                str(x) for x in (prefs.get("disabled_profiles") or []) if x
+            }
+            for req_fam in sorted(only_families):
+                if req_fam not in ("edge", "chrome"):
+                    continue
+                fallback_key = f"{req_fam}:Default"
+                if fallback_key in disabled_keys:
+                    continue
+                exe_chk, fam_chk = extension_bridge.find_real_browser_executable(
+                    req_fam, strict=True
+                )
+                if exe_chk and fam_chk == req_fam:
+                    target_profiles.append(
+                        {
+                            "profile_key": fallback_key,
+                            "browser": req_fam,
+                            "profile_dir": "Default",
+                            "auto_launch": True,
+                            "extension_enabled": True,
+                        }
+                    )
 
     launched: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
@@ -464,7 +1067,9 @@ def launch_extension_browsers_silently(
             "stdout": subprocess.DEVNULL,
             "stderr": subprocess.DEVNULL,
         }
+        pre_ff_hwnds: set[int] = set()
         if actual_family == "firefox":
+            pre_ff_hwnds = _snapshot_mozilla_hwnds()
             args = [exe, "-P", safe_profile]
             if os.name == "nt" and hasattr(subprocess, "STARTUPINFO"):
                 si = subprocess.STARTUPINFO()
@@ -477,6 +1082,8 @@ def launch_extension_browsers_silently(
 
         try:
             subprocess.Popen(args, **popen_kwargs)
+            if actual_family == "firefox":
+                _start_firefox_minimize_watcher(pre_ff_hwnds)
             launched.append(
                 {
                     "profile_key": pkey,
@@ -509,16 +1116,85 @@ def launch_extension_browsers_silently(
     return result
 
 
+async def _wait_for_launched_extensions_ready(
+    *,
+    expected_families: set[str],
+    instance_id: str | None,
+    wait_seconds: float,
+) -> None:
+    """Wait until freshly launched browser extension(s) connect AND open /pool/extension/wait."""
+    from aistudio_api.infrastructure.browser import extension_bridge
+
+    get_conn = _ORIG_EXT_GET_CONNECTED_INSTANCES or extension_bridge.get_connected_instances
+    deadline = time.monotonic() + max(1.0, float(wait_seconds))
+    connected_at: float | None = None
+
+    while time.monotonic() < deadline:
+        await asyncio.sleep(0.2)
+        sync_live_extension_process_state()
+        now_conn = get_conn()
+        now_by_id = {str(c.get("instance_id") or ""): c for c in now_conn}
+        now_fams = {
+            extension_bridge._normalize_browser_family(c.get("browser_hint"))
+            for c in now_conn
+            if c.get("browser_hint")
+        }
+
+        matched_conn = False
+        if instance_id and instance_id in now_by_id:
+            matched_conn = True
+        elif expected_families and expected_families.issubset(now_fams):
+            matched_conn = True
+
+        if not matched_conn:
+            continue
+
+        if connected_at is None:
+            connected_at = time.monotonic()
+
+        # On real Windows runtime, wait up to 2.5s after initial /sync so background.js
+        # finishes opening its /pool/extension/wait long-poll listener on cold boot.
+        if os.getenv("PYTEST_CURRENT_TEST"):
+            break
+
+        relevant_insts = [
+            inst
+            for iid, inst in list(extension_bridge._instances.items())
+            if isinstance(inst, dict)
+            and (
+                (instance_id and iid == instance_id)
+                or (
+                    extension_bridge._normalize_browser_family(inst.get("browser_hint"))
+                    in expected_families
+                )
+            )
+            and iid in now_by_id
+        ]
+        if any(_has_active_wait_poll(inst) for inst in relevant_insts):
+            break
+        if (time.monotonic() - connected_at) >= 2.5:
+            break
+
+
 async def ensure_browsers_awake_for_extension(
     *,
+    profile_key: str | None = None,
     instance_id: str | None = None,
     account_id: str | None = None,
+    only_account_ids: list[str] | None = None,
+    mode: str = "update_only",
     wait_seconds: float = 15.0,
 ) -> str | None:
-    """Auto-relaunch closed keepalive browsers before import or scheduled Cookie renewal.
+    """Auto-relaunch ONLY the relevant closed browser(s) before import or scheduled renewal.
 
-    Returns the effective ``instance_id`` to target (remapping to a newly connected
-    same-family instance if the user reinstalled the extension while the browser was closed).
+    Strict browser isolation rules:
+    1. ``profile_key`` given (card "导入账号"): wake ONLY ``profile_key`` and target its ``instance_id``.
+    2. ``instance_id`` given: wake ONLY that instance's browser profile/family.
+    3. ``account_id`` / ``only_account_ids`` / ``mode == 'update_only'`` (account renewal):
+       wake ONLY the browser(s) bound to those pool accounts (never waking Firefox for an Edge account!).
+    4. Global ``mode == 'import_all'`` (top "一键导入扩展 Cookie"):
+       if >=1 browser is ALREADY open & connected, import from it immediately WITHOUT launching closed browsers;
+       only launch enabled profiles when ZERO browsers are currently connected.
     """
     from aistudio_api.api.state import runtime_state
     from aistudio_api.infrastructure.browser import extension_bridge
@@ -534,113 +1210,272 @@ async def ensure_browsers_awake_for_extension(
     connected_list = get_conn()
     connected_by_id = {str(c.get("instance_id") or ""): c for c in connected_list}
     connected_families = {
-        str(c.get("browser_hint") or "").strip().lower()
+        extension_bridge._normalize_browser_family(c.get("browser_hint"))
         for c in connected_list
         if c.get("browser_hint")
     }
 
-    if instance_id and instance_id in connected_by_id:
-        return instance_id
+    clean_pkey = str(profile_key or "").strip() or None
+    clean_iid = str(instance_id or "").strip() or None
 
-    target_family: str | None = None
-    target_profile_key: str | None = None
-
-    if instance_id:
-        mem_inst = extension_bridge._instances.get(instance_id)
-        if isinstance(mem_inst, dict) and mem_inst.get("browser_hint"):
-            target_family = str(mem_inst["browser_hint"]).strip().lower()
-        if not target_family:
-            rec = extension_bridge._load_instance_records().get(instance_id)
-            if isinstance(rec, dict) and rec.get("browser_hint"):
-                target_family = str(rec["browser_hint"]).strip().lower()
-    elif account_id:
-        with contextlib.suppress(Exception):
-            prof = extension_bridge.find_account_browser_profile(
-                account_id, runtime_state
-            )
-            if isinstance(prof, dict):
-                if prof.get("connected"):
-                    return instance_id
-                target_profile_key = str(prof.get("profile_key") or "").strip() or None
-                target_family = str(prof.get("browser") or "").strip().lower() or None
-
-    enabled_profiles = [
-        p
-        for p in extension_bridge.discover_extension_profiles()
-        if isinstance(p, dict)
-        and p.get("auto_launch", True)
-        and p.get("extension_enabled") is not False
-    ]
-    if not enabled_profiles:
-        return instance_id
-
-    families_to_launch: set[str] = set()
-    if target_profile_key:
-        launch_res = launch_extension_browsers_silently(profile_key=target_profile_key)
-    else:
-        if target_family:
-            if target_family not in connected_families:
-                families_to_launch.add(target_family)
-        else:
-            for p in enabled_profiles:
-                fam = str(p.get("browser") or "").strip().lower()
-                if fam and fam not in connected_families:
-                    families_to_launch.add(fam)
-
-        if not families_to_launch:
-            return instance_id
-
-        launch_res = launch_extension_browsers_silently(
-            only_families=families_to_launch
+    # --- Rule 1: Specific browser card profile_key ---
+    if clean_pkey:
+        req_family = extension_bridge._normalize_browser_family(
+            clean_pkey.partition(":")[0]
         )
+        overview = extension_bridge.get_browsers_overview(runtime_state)
+        matched_prof = next(
+            (
+                p
+                for p in (overview.get("profiles") or [])
+                if isinstance(p, dict)
+                and str(p.get("profile_key") or "") == clean_pkey
+            ),
+            None,
+        )
+        if matched_prof is not None and matched_prof.get("connected"):
+            prof_iid = str(matched_prof.get("instance_id") or "").strip()
+            if prof_iid and prof_iid in connected_by_id:
+                return prof_iid
+            if clean_iid and clean_iid in connected_by_id:
+                return clean_iid
 
+        launch_res = launch_extension_browsers_silently(profile_key=clean_pkey)
+        launched_items = [
+            item
+            for item in (launch_res.get("launched") or [])
+            if isinstance(item, dict) and item.get("ok")
+        ]
+        if launched_items:
+            expected = {
+                extension_bridge._normalize_browser_family(item.get("browser_family"))
+                for item in launched_items
+                if item.get("browser_family")
+            }
+            await _wait_for_launched_extensions_ready(
+                expected_families=expected,
+                instance_id=clean_iid,
+                wait_seconds=wait_seconds,
+            )
+            _expire_superseded_in_memory_instances()
+
+        refreshed_overview = extension_bridge.get_browsers_overview(runtime_state)
+        refreshed_prof = next(
+            (
+                p
+                for p in (refreshed_overview.get("profiles") or [])
+                if isinstance(p, dict)
+                and str(p.get("profile_key") or "") == clean_pkey
+            ),
+            None,
+        )
+        if refreshed_prof is not None and refreshed_prof.get("connected"):
+            resolved_iid = str(refreshed_prof.get("instance_id") or "").strip()
+            if resolved_iid:
+                return resolved_iid
+
+        final_conn = get_conn()
+        same_fam = [
+            str(c.get("instance_id") or "")
+            for c in final_conn
+            if extension_bridge._normalize_browser_family(c.get("browser_hint"))
+            == req_family
+            and c.get("instance_id")
+        ]
+        if len(same_fam) == 1:
+            return same_fam[0]
+        return clean_iid
+
+    # --- Rule 2: Specific instance_id ---
+    if clean_iid:
+        if clean_iid in connected_by_id:
+            return clean_iid
+
+        target_family: str | None = None
+        target_profile_key: str | None = None
+
+        mem_inst = extension_bridge._instances.get(clean_iid)
+        if isinstance(mem_inst, dict) and mem_inst.get("browser_hint"):
+            target_family = extension_bridge._normalize_browser_family(
+                mem_inst.get("browser_hint")
+            )
+        if not target_family:
+            rec = extension_bridge._load_instance_records().get(clean_iid)
+            if isinstance(rec, dict) and rec.get("browser_hint"):
+                target_family = extension_bridge._normalize_browser_family(
+                    rec.get("browser_hint")
+                )
+
+        overview = extension_bridge.get_browsers_overview(runtime_state)
+        for p in overview.get("profiles") or []:
+            if not isinstance(p, dict):
+                continue
+            p_iids = {str(x) for x in (p.get("instance_ids") or []) if x}
+            if p.get("instance_id"):
+                p_iids.add(str(p["instance_id"]))
+            if clean_iid in p_iids:
+                target_profile_key = str(p.get("profile_key") or "").strip() or None
+                target_family = (
+                    extension_bridge._normalize_browser_family(p.get("browser"))
+                    or target_family
+                )
+                break
+
+        if not target_profile_key and not target_family:
+            return clean_iid
+
+        if target_profile_key:
+            launch_res = launch_extension_browsers_silently(
+                profile_key=target_profile_key
+            )
+        elif target_family and target_family not in connected_families:
+            launch_res = launch_extension_browsers_silently(
+                only_families={target_family}
+            )
+        else:
+            return clean_iid
+
+        launched_items = [
+            item
+            for item in (launch_res.get("launched") or [])
+            if isinstance(item, dict) and item.get("ok")
+        ]
+        if launched_items:
+            expected = {
+                extension_bridge._normalize_browser_family(item.get("browser_family"))
+                for item in launched_items
+                if item.get("browser_family")
+            }
+            await _wait_for_launched_extensions_ready(
+                expected_families=expected,
+                instance_id=clean_iid,
+                wait_seconds=wait_seconds,
+            )
+            _expire_superseded_in_memory_instances()
+
+        final_conn = get_conn()
+        if any(str(c.get("instance_id") or "") == clean_iid for c in final_conn):
+            return clean_iid
+        if target_family:
+            same_fam = [
+                str(c.get("instance_id") or "")
+                for c in final_conn
+                if extension_bridge._normalize_browser_family(c.get("browser_hint"))
+                == target_family
+                and c.get("instance_id")
+            ]
+            if len(same_fam) == 1:
+                return same_fam[0]
+        return clean_iid
+
+    # --- Rule 3: Account renewal (single account_id, only_account_ids, or update_only) ---
+    if account_id or only_account_ids or mode != "import_all":
+        if account_id:
+            target_aids = [account_id]
+        elif only_account_ids:
+            target_aids = [str(x) for x in only_account_ids if x]
+        else:
+            service = runtime_state.account_service
+            all_accs = service.list_accounts() if service is not None else []
+            target_aids = [
+                str(a.id)
+                for a in all_accs
+                if getattr(a, "enabled", True)
+                and not getattr(a, "needs_verification", False)
+            ]
+
+        bound_pkeys, bound_families = _resolve_bound_browser_targets_for_accounts(
+            target_aids
+        )
+        if not bound_pkeys and not bound_families:
+            return None
+
+        offline_families = {
+            fam for fam in bound_families if fam and fam not in connected_families
+        }
+        if not offline_families and not bound_pkeys:
+            return None
+
+        launched_items = []
+        if bound_pkeys:
+            overview = extension_bridge.get_browsers_overview(runtime_state)
+            conn_pkeys = {
+                str(p.get("profile_key") or "")
+                for p in (overview.get("profiles") or [])
+                if isinstance(p, dict) and p.get("connected")
+            }
+            covered_fams: set[str] = set()
+            for pk in sorted(bound_pkeys):
+                pk_fam = extension_bridge._normalize_browser_family(
+                    pk.partition(":")[0]
+                )
+                covered_fams.add(pk_fam)
+                if pk in conn_pkeys:
+                    continue
+                with contextlib.suppress(HTTPException):
+                    res_pk = launch_extension_browsers_silently(profile_key=pk)
+                    launched_items.extend(
+                        item
+                        for item in (res_pk.get("launched") or [])
+                        if isinstance(item, dict) and item.get("ok")
+                    )
+            rem_fams = offline_families - covered_fams
+            if rem_fams:
+                res_rem = launch_extension_browsers_silently(only_families=rem_fams)
+                launched_items.extend(
+                    item
+                    for item in (res_rem.get("launched") or [])
+                    if isinstance(item, dict) and item.get("ok")
+                )
+        elif offline_families:
+            res_fam = launch_extension_browsers_silently(
+                only_families=offline_families
+            )
+            launched_items.extend(
+                item
+                for item in (res_fam.get("launched") or [])
+                if isinstance(item, dict) and item.get("ok")
+            )
+
+        if launched_items:
+            expected = {
+                extension_bridge._normalize_browser_family(item.get("browser_family"))
+                for item in launched_items
+                if item.get("browser_family")
+            }
+            await _wait_for_launched_extensions_ready(
+                expected_families=expected,
+                instance_id=None,
+                wait_seconds=wait_seconds,
+            )
+            _expire_superseded_in_memory_instances()
+        return None
+
+    # --- Rule 4: Global import_all (top "一键导入扩展 Cookie") ---
+    # If >= 1 browser extension is ALREADY connected (e.g., user has Edge open right now),
+    # import directly from the open browser(s) WITHOUT launching closed Firefox!
+    if connected_list:
+        return None
+
+    launch_res = launch_extension_browsers_silently()
     launched_items = [
         item
         for item in (launch_res.get("launched") or [])
         if isinstance(item, dict) and item.get("ok")
     ]
-    if not launched_items:
-        return instance_id
-
-    expected_families = {
-        str(item.get("browser_family") or "").strip().lower()
-        for item in launched_items
-        if item.get("browser_family")
-    }
-
-    deadline = time.monotonic() + max(1.0, float(wait_seconds))
-    while time.monotonic() < deadline:
-        await asyncio.sleep(0.25)
-        sync_live_extension_process_state()
-        now_conn = get_conn()
-        now_by_id = {str(c.get("instance_id") or ""): c for c in now_conn}
-        now_fams = {
-            str(c.get("browser_hint") or "").strip().lower()
-            for c in now_conn
-            if c.get("browser_hint")
+    if launched_items:
+        expected = {
+            extension_bridge._normalize_browser_family(item.get("browser_family"))
+            for item in launched_items
+            if item.get("browser_family")
         }
-        if instance_id and instance_id in now_by_id:
-            await asyncio.sleep(0.2)
-            return instance_id
-        if expected_families and expected_families.issubset(now_fams):
-            await asyncio.sleep(0.2)
-            break
-
-    _expire_superseded_in_memory_instances()
-    if instance_id:
-        final_conn = get_conn()
-        if any(str(c.get("instance_id") or "") == instance_id for c in final_conn):
-            return instance_id
-        if target_family:
-            same_fam = [
-                str(c.get("instance_id") or "")
-                for c in final_conn
-                if str(c.get("browser_hint") or "").strip().lower() == target_family
-                and c.get("instance_id")
-            ]
-            if len(same_fam) == 1:
-                return same_fam[0]
-    return instance_id
+        await _wait_for_launched_extensions_ready(
+            expected_families=expected,
+            instance_id=None,
+            wait_seconds=wait_seconds,
+        )
+        _expire_superseded_in_memory_instances()
+    return None
 
 
 def delete_offline_empty_extension_instance(instance_id: str) -> dict[str, Any]:
@@ -700,10 +1535,11 @@ def delete_offline_empty_extension_instance(instance_id: str) -> dict[str, Any]:
 
 
 def _install_extension_and_keepalive_hooks() -> None:
-    """Install real-time browser process check and closed-browser auto-wake hooks."""
+    """Install Windows Chromium profile discovery, live process check, and isolated auto-wake hooks."""
     global _ORIG_EXT_IS_CONNECTED
     global _ORIG_EXT_GET_CONNECTED_INSTANCES
     global _ORIG_EXT_GET_STATUS
+    global _ORIG_EXT_DISCOVER_PROFILES
     global _ORIG_EXT_REQUEST_REFRESH
     global _ORIG_CK_REFRESH_ALL
     global _ORIG_CK_SILENT_LOOP
@@ -715,22 +1551,39 @@ def _install_extension_and_keepalive_hooks() -> None:
         get_configured_cookie_keepalive,
     )
 
-    if _ORIG_EXT_IS_CONNECTED is None:
+    if _ORIG_EXT_IS_CONNECTED is None or not getattr(
+        extension_bridge.is_connected, "_is_desktop_hook", False
+    ):
         _ORIG_EXT_IS_CONNECTED = extension_bridge.is_connected
-    if _ORIG_EXT_GET_CONNECTED_INSTANCES is None:
+    if _ORIG_EXT_GET_CONNECTED_INSTANCES is None or not getattr(
+        extension_bridge.get_connected_instances, "_is_desktop_hook", False
+    ):
         _ORIG_EXT_GET_CONNECTED_INSTANCES = extension_bridge.get_connected_instances
-    if _ORIG_EXT_GET_STATUS is None:
+    if _ORIG_EXT_GET_STATUS is None or not getattr(
+        extension_bridge.get_status, "_is_desktop_hook", False
+    ):
         _ORIG_EXT_GET_STATUS = extension_bridge.get_status
-    if _ORIG_EXT_REQUEST_REFRESH is None:
+    if _ORIG_EXT_DISCOVER_PROFILES is None or not getattr(
+        extension_bridge.discover_extension_profiles, "_is_desktop_hook", False
+    ):
+        _ORIG_EXT_DISCOVER_PROFILES = extension_bridge.discover_extension_profiles
+    if _ORIG_EXT_REQUEST_REFRESH is None or not getattr(
+        extension_bridge.request_refresh, "_is_desktop_hook", False
+    ):
         _ORIG_EXT_REQUEST_REFRESH = extension_bridge.request_refresh
-    if _ORIG_CK_REFRESH_ALL is None:
+    if _ORIG_CK_REFRESH_ALL is None or not getattr(
+        cookie_keepalive.refresh_all, "_is_desktop_hook", False
+    ):
         _ORIG_CK_REFRESH_ALL = cookie_keepalive.refresh_all
-    if _ORIG_CK_SILENT_LOOP is None:
+    if _ORIG_CK_SILENT_LOOP is None or not getattr(
+        cookie_keepalive.silent_browser_keepalive_loop, "_is_desktop_hook", False
+    ):
         _ORIG_CK_SILENT_LOOP = cookie_keepalive.silent_browser_keepalive_loop
 
     orig_is_conn = _ORIG_EXT_IS_CONNECTED
     orig_get_conn = _ORIG_EXT_GET_CONNECTED_INSTANCES
     orig_get_status = _ORIG_EXT_GET_STATUS
+    orig_discover = _ORIG_EXT_DISCOVER_PROFILES
     orig_req_refresh = _ORIG_EXT_REQUEST_REFRESH
     orig_refresh_all = _ORIG_CK_REFRESH_ALL
 
@@ -748,10 +1601,15 @@ def _install_extension_and_keepalive_hooks() -> None:
         sync_live_extension_process_state()
         return dict(orig_get_status())
 
+    def _desktop_discover_extension_profiles() -> list[dict[str, Any]]:
+        base_profiles = list(orig_discover())
+        return _discover_windows_chromium_profiles_supplement(base_profiles)
+
     async def _desktop_request_refresh(
         *,
         account_id: str | None = None,
         instance_id: str | None = None,
+        profile_key: str | None = None,
         strict_account_binding: bool = False,
         force_tab: bool = False,
         mode: str = "update_only",
@@ -761,11 +1619,12 @@ def _install_extension_and_keepalive_hooks() -> None:
         timeout: float = 20.0,
     ) -> dict[str, Any]:
         effective_iid = await ensure_browsers_awake_for_extension(
+            profile_key=profile_key,
             instance_id=instance_id,
             account_id=account_id,
+            mode=mode,
         )
         _expire_superseded_in_memory_instances()
-        # Keep timeout >= 35s so Firefox MV3's 30s event-page keepalive alarm can wake & reply
         effective_timeout = max(float(timeout), 35.0)
         return await orig_req_refresh(
             account_id=account_id,
@@ -789,14 +1648,18 @@ def _install_extension_and_keepalive_hooks() -> None:
         if not bool(cfg.get("allow_direct_rotate", False)):
             service = runtime_state.account_service
             accounts = service.list_accounts() if service is not None else []
-            has_targets = any(
-                (acc.id in only_ids if only_ids else getattr(acc, "enabled", True))
-                and (force or not getattr(acc, "needs_verification", False))
+            target_aids = [
+                str(acc.id)
                 for acc in accounts
-            )
-            if has_targets:
-                target_aid = only_ids[0] if (only_ids and len(only_ids) == 1) else None
-                await ensure_browsers_awake_for_extension(account_id=target_aid)
+                if (acc.id in only_ids if only_ids else getattr(acc, "enabled", True))
+                and (force or not getattr(acc, "needs_verification", False))
+            ]
+            if target_aids:
+                await ensure_browsers_awake_for_extension(
+                    account_id=target_aids[0] if len(target_aids) == 1 else None,
+                    only_account_ids=target_aids,
+                    mode="update_only",
+                )
         return await orig_refresh_all(reason=reason, only_ids=only_ids, force=force)
 
     async def _desktop_silent_browser_keepalive_loop() -> None:
@@ -824,13 +1687,17 @@ def _install_extension_and_keepalive_hooks() -> None:
                 try:
                     service = runtime_state.account_service
                     accounts = service.list_accounts() if service is not None else []
-                    has_enabled = any(
-                        getattr(a, "enabled", True)
-                        and not getattr(a, "needs_verification", False)
+                    enabled_aids = [
+                        str(a.id)
                         for a in accounts
-                    )
-                    if has_enabled and not extension_bridge.is_connected():
-                        await ensure_browsers_awake_for_extension()
+                        if getattr(a, "enabled", True)
+                        and not getattr(a, "needs_verification", False)
+                    ]
+                    if enabled_aids:
+                        await ensure_browsers_awake_for_extension(
+                            only_account_ids=enabled_aids,
+                            mode="update_only",
+                        )
                     if extension_bridge.is_connected():
                         res = await extension_bridge.request_refresh(
                             force_tab=False,
@@ -855,9 +1722,23 @@ def _install_extension_and_keepalive_hooks() -> None:
             if woken:
                 skip_next_refresh = True
 
+    for _hook_fn in (
+        _desktop_is_connected,
+        _desktop_get_connected_instances,
+        _desktop_get_status,
+        _desktop_discover_extension_profiles,
+        _desktop_request_refresh,
+        _desktop_refresh_all,
+        _desktop_silent_browser_keepalive_loop,
+    ):
+        setattr(_hook_fn, "_is_desktop_hook", True)
+
     extension_bridge.is_connected = _desktop_is_connected  # type: ignore[assignment]
     extension_bridge.get_connected_instances = _desktop_get_connected_instances  # type: ignore[assignment]
     extension_bridge.get_status = _desktop_get_status  # type: ignore[assignment]
+    extension_bridge.discover_extension_profiles = (  # type: ignore[assignment]
+        _desktop_discover_extension_profiles
+    )
     extension_bridge.request_refresh = _desktop_request_refresh  # type: ignore[assignment]
     cookie_keepalive.refresh_all = _desktop_refresh_all  # type: ignore[assignment]
     cookie_keepalive.silent_browser_keepalive_loop = (  # type: ignore[assignment]
@@ -866,8 +1747,9 @@ def _install_extension_and_keepalive_hooks() -> None:
 
 
 def _register_desktop_routes(app_mod: Any) -> None:
-    """Register priority desktop version, silent browser & instance cleanup routes."""
+    """Register priority desktop version, silent browser, trigger & instance cleanup routes."""
     from aistudio_api.api import dependencies as deps_mod
+    from aistudio_api.infrastructure.browser import extension_bridge
     from aistudio_api.infrastructure.utils.activity_log import is_direct_local_request
 
     desktop_router = APIRouter()
@@ -889,6 +1771,50 @@ def _register_desktop_routes(app_mod: Any) -> None:
     )
     async def desktop_version_info() -> dict[str, Any]:
         return copy.deepcopy(DESKTOP_VERSION_PAYLOAD)
+
+    @desktop_router.post(
+        "/pool/extension/trigger",
+        dependencies=[Depends(deps_mod.require_web_auth)],
+    )
+    async def desktop_pool_extension_trigger(
+        request: Request,
+        req: _DesktopExtensionTriggerRequest = Body(
+            default_factory=_DesktopExtensionTriggerRequest
+        ),
+    ) -> dict[str, Any]:
+        if req.open_browser:
+            if not is_direct_local_request(request):
+                raise HTTPException(
+                    status_code=403,
+                    detail="仅允许在本机（127.0.0.1）控制台拉起宿主机浏览器",
+                )
+            opened = extension_bridge.launch_enabled_extension_browsers()
+            if not opened.get("launched"):
+                opened = extension_bridge.open_pg_in_real_browser()
+            if extension_bridge.is_connected():
+                res = await extension_bridge.request_refresh(
+                    account_id=req.account_id,
+                    force_tab=False,
+                    reason=req.reason,
+                    timeout=20.0,
+                )
+                return {**res, "opened_browser": opened}
+            return {
+                "ok": True,
+                "opened_browser": opened,
+                "message": "已在已启用的真实浏览器打开 Google AI Studio PG，请确认已登录并开启同步扩展",
+            }
+        return await extension_bridge.request_refresh(
+            account_id=req.account_id,
+            instance_id=req.instance_id,
+            profile_key=req.profile_key,
+            force_tab=req.force_tab,
+            mode=req.mode,
+            name_prefix=req.name_prefix,
+            group=req.group,
+            reason=req.reason,
+            timeout=35.0 if req.mode == "import_all" else 25.0,
+        )
 
     @desktop_router.post("/api/desktop/browsers/launch-silent")
     async def desktop_launch_browsers_silent(request: Request) -> dict[str, Any]:
@@ -932,6 +1858,24 @@ def _register_desktop_routes(app_mod: Any) -> None:
     app_mod.app.openapi_schema = None
 
 
+def _ensure_default_lan_listen_host() -> None:
+    """Ensure config.yaml & settings listen on 0.0.0.0 (localhost + LAN active together)."""
+    if os.getenv("AISTUDIO_HOST") or os.getenv("AISTUDIO_BIND_IP"):
+        return
+    with contextlib.suppress(Exception):
+        from aistudio_api.config import settings
+        from aistudio_api.infrastructure.gateway.model_defaults import (
+            get_configured_server_settings,
+            update_configured_server_settings,
+        )
+
+        cfg = get_configured_server_settings()
+        cur_host = str(cfg.get("host") or "").strip().lower()
+        if cur_host in ("127.0.0.1", "localhost", "::1"):
+            update_configured_server_settings(host="0.0.0.0")
+        settings.host = "0.0.0.0"
+
+
 def install_desktop_hooks(
     *,
     static_dir_override: Path | None = None,
@@ -952,6 +1896,7 @@ def install_desktop_hooks(
 def main() -> None:
     if PROJECT_ROOT.is_dir():
         os.chdir(PROJECT_ROOT)
+    _ensure_default_lan_listen_host()
     install_desktop_hooks()
 
     try:

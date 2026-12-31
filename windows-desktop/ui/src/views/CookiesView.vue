@@ -144,14 +144,17 @@ async function launchBrowserPg(profileKey?: string) {
   }
 }
 
-async function importAllFromBrowsers(instanceId?: string) {
+async function importAllFromBrowsers(opts?: { instanceId?: string; profileKey?: string }) {
   loading.value = true
   try {
+    const instanceId = opts?.instanceId || undefined
+    const profileKey = opts?.profileKey || undefined
     const res = await poolApi.triggerExtensionSync({
-      instance_id: instanceId || undefined,
+      instance_id: instanceId,
+      profile_key: profileKey,
       mode: 'import_all',
       force_tab: false,
-      reason: instanceId ? 'cookies_view_import_profile' : 'cookies_view_import_all',
+      reason: instanceId || profileKey ? 'cookies_view_import_profile' : 'cookies_view_import_all',
     })
     if (res.ok) {
       const message = res.message || `导入完成：新增 ${res.imported_count ?? 0} 个，更新 ${res.updated_count ?? 0} 个`
@@ -541,8 +544,11 @@ usePolling(() => void loadAll(false), 15000)
                 variant="primary"
                 size="sm"
                 :loading="loading"
-                title="若浏览器未运行，将自动在后台拉起浏览器并导入账号"
-                @click="importAllFromBrowsers(prof.connected && prof.instance_id ? prof.instance_id : undefined)"
+                title="若该浏览器未运行，将仅在后台拉起当前浏览器配置并导入账号"
+                @click="importAllFromBrowsers({
+                  instanceId: prof.connected && prof.instance_id ? prof.instance_id : undefined,
+                  profileKey: prof.profile_key,
+                })"
               >
                 <Download class="w-3 h-3" /><span>导入账号</span>
               </Button>

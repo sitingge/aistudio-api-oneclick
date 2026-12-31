@@ -113,6 +113,14 @@ def test_desktop_ui_removed_server_bloat_and_added_simplified_components() -> No
         assert comp_path.is_file(), f"Missing simplified desktop UI component: {comp_path}"
         assert comp_path.stat().st_size > 0, f"Desktop UI component is empty: {comp_path}"
 
+    local_net_card = (
+        ui_src / "components" / "settings" / "LocalNetworkCard.vue"
+    ).read_text(encoding="utf-8")
+    assert "选择允许调用接口的设备范围" not in local_net_card
+    assert "仅本机访问" not in local_net_card
+    assert "本机 + 局域网默认同时开启" in local_net_card
+    assert "host: '0.0.0.0'" in local_net_card
+
     cookies_view = (ui_src / "views" / "CookiesView.vue").read_text(encoding="utf-8")
     assert "纯 VPS 无人值守直连续期" not in cookies_view
     assert "setup-linux-browser.sh" not in cookies_view
@@ -173,6 +181,7 @@ async def test_desktop_main_hooks_update_check_and_localhost_only_admin(
     orig_ext_is_connected = extension_bridge.is_connected
     orig_ext_get_connected = extension_bridge.get_connected_instances
     orig_ext_get_status = extension_bridge.get_status
+    orig_ext_discover = extension_bridge.discover_extension_profiles
     orig_ext_request_refresh = extension_bridge.request_refresh
     orig_ck_refresh_all = cookie_keepalive.refresh_all
     orig_ck_silent_loop = cookie_keepalive.silent_browser_keepalive_loop
@@ -245,6 +254,7 @@ async def test_desktop_main_hooks_update_check_and_localhost_only_admin(
         extension_bridge.is_connected = orig_ext_is_connected
         extension_bridge.get_connected_instances = orig_ext_get_connected
         extension_bridge.get_status = orig_ext_get_status
+        extension_bridge.discover_extension_profiles = orig_ext_discover
         extension_bridge.request_refresh = orig_ext_request_refresh
         cookie_keepalive.refresh_all = orig_ck_refresh_all
         cookie_keepalive.silent_browser_keepalive_loop = orig_ck_silent_loop
@@ -301,6 +311,7 @@ async def test_manual_delete_offline_empty_instance_and_closed_browser_auto_wake
     orig_ext_is_connected = extension_bridge.is_connected
     orig_ext_get_connected = extension_bridge.get_connected_instances
     orig_ext_get_status = extension_bridge.get_status
+    orig_ext_discover = extension_bridge.discover_extension_profiles
     orig_ext_request_refresh = extension_bridge.request_refresh
     orig_ck_refresh_all = cookie_keepalive.refresh_all
     orig_ck_silent_loop = cookie_keepalive.silent_browser_keepalive_loop
@@ -452,6 +463,245 @@ async def test_manual_delete_offline_empty_instance_and_closed_browser_auto_wake
         extension_bridge.is_connected = orig_ext_is_connected
         extension_bridge.get_connected_instances = orig_ext_get_connected
         extension_bridge.get_status = orig_ext_get_status
+        extension_bridge.discover_extension_profiles = orig_ext_discover
+        extension_bridge.request_refresh = orig_ext_request_refresh
+        cookie_keepalive.refresh_all = orig_ck_refresh_all
+        cookie_keepalive.silent_browser_keepalive_loop = orig_ck_silent_loop
+        app_module.app.router.routes[:] = orig_app_routes
+        app_module.app.openapi_schema = None
+        os.chdir(prev_cwd)
+        model_defaults.invalidate_config_cache()
+
+
+@pytest.mark.asyncio
+async def test_edge_profile_discovery_and_strict_browser_wakeup_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify locked Edge profile discovery and that pulling/renewing Edge accounts never opens Firefox."""
+    import time as time_mod
+
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text("api_keys: []\n", encoding="utf-8")
+    data_dir = tmp_path / "data"
+    (data_dir / "accounts").mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setenv("AISTUDIO_CONFIG_FILE", str(config_file))
+    monkeypatch.setenv("AISTUDIO_DATA_DIR", str(data_dir))
+    monkeypatch.delenv("AISTUDIO_WEB_PASSWORD", raising=False)
+
+    from aistudio_api.api import app as app_module, dependencies
+    from aistudio_api.application import admin_access, cookie_keepalive
+    from aistudio_api.infrastructure.browser import extension_bridge
+    from aistudio_api.infrastructure.gateway import model_defaults
+    from aistudio_api.infrastructure.utils import activity_log
+
+    monkeypatch.setattr(activity_log, "_TEST_PEER_NAMES", frozenset())
+    model_defaults.invalidate_config_cache()
+
+    orig_dep_eval = dependencies.evaluate_admin_access
+    orig_app_routes = list(app_module.app.router.routes)
+    orig_is_web_auth_enabled = admin_access.is_web_auth_enabled
+    orig_get_web_auth_source = admin_access.get_web_auth_source
+    orig_is_admin_config_locked = admin_access.is_admin_config_locked
+    orig_ensure_initial_password = admin_access.ensure_initial_password
+    orig_ext_is_connected = extension_bridge.is_connected
+    orig_ext_get_connected = extension_bridge.get_connected_instances
+    orig_ext_get_status = extension_bridge.get_status
+    orig_ext_discover = extension_bridge.discover_extension_profiles
+    orig_ext_request_refresh = extension_bridge.request_refresh
+    orig_ck_refresh_all = cookie_keepalive.refresh_all
+    orig_ck_silent_loop = cookie_keepalive.silent_browser_keepalive_loop
+    orig_instances = dict(extension_bridge._instances)
+    orig_state = dict(extension_bridge._state)
+    prev_cwd = Path.cwd()
+
+    try:
+        # Synthetic Edge User Data root where Preferences cannot be opened (locked/protected),
+        # while Local Extension Settings/<EXTENSION_ID> exists on disk, alongside a Firefox profile.
+        fake_edge_root = tmp_path / "EdgeUserData"
+        edge_ext_storage = (
+            fake_edge_root
+            / "Default"
+            / "Local Extension Settings"
+            / extension_bridge.EXTENSION_ID
+        )
+        edge_ext_storage.mkdir(parents=True, exist_ok=True)
+        (edge_ext_storage / "000003.log").write_bytes(b"instance=br_edge_acc1")
+
+        monkeypatch.setattr(
+            extension_bridge,
+            "_browser_roots",
+            lambda: [("edge", "Microsoft Edge", fake_edge_root)],
+        )
+        # Upstream discover only sees Firefox (simulating upstream failing to parse locked Edge Preferences)
+        monkeypatch.setattr(
+            extension_bridge,
+            "discover_extension_profiles",
+            lambda: [
+                {
+                    "profile_key": "firefox:default-esr",
+                    "browser": "firefox",
+                    "browser_name": "Mozilla Firefox",
+                    "profile_dir": "default-esr",
+                    "profile_name": "default-esr",
+                    "display_name": "Firefox · default-esr",
+                    "gaia_email": "",
+                    "extension_installed": True,
+                    "extension_enabled": True,
+                    "auto_launch": True,
+                    "instance_ids": [],
+                }
+            ],
+        )
+
+        desktop_mod = _load_module_from_path(
+            "windows_desktop_main_edge_isolation_test",
+            DESKTOP_DIR / "desktop_main.py",
+        )
+
+        extension_bridge._save_instance_records(
+            {
+                "br_edge_acc1": {
+                    "instance_id": "br_edge_acc1",
+                    "browser_hint": "edge",
+                    "browser_label": "Microsoft Edge",
+                    "cookie_ids": ["cookie_edge_1"],
+                    "account_ids": ["acc_edge_1"],
+                    "anchors": ["anchor_edge_1"],
+                    "last_sync_at": time_mod.time() - 10,
+                }
+            }
+        )
+        extension_bridge._instances.clear()
+        extension_bridge._instances["br_edge_acc1"] = {
+            "instance_id": "br_edge_acc1",
+            "browser_hint": "edge",
+            "browser_label": "Microsoft Edge",
+            "extension_version": "2.3.10",
+            "last_seen_at": time_mod.time(),
+        }
+
+        running_set: set[str] = {"edge"}
+        monkeypatch.setattr(
+            desktop_mod, "_get_running_browser_families", lambda: set(running_set)
+        )
+        monkeypatch.setattr(
+            extension_bridge,
+            "find_real_browser_executable",
+            lambda preferred, strict=True: (
+                (r"C:\Fake\msedge.exe", "edge")
+                if str(preferred or "").lower() == "edge"
+                else (r"C:\Fake\firefox.exe", "firefox")
+            ),
+        )
+
+        spawned_cmds: list[list[str]] = []
+
+        def _fake_popen(args: list[str], **kwargs: Any) -> object:
+            spawned_cmds.append(list(args))
+            exe_lower = args[0].lower()
+            if "msedge" in exe_lower:
+                running_set.add("edge")
+                extension_bridge._instances["br_edge_acc1"]["last_seen_at"] = (
+                    time_mod.time()
+                )
+            elif "firefox" in exe_lower:
+                running_set.add("firefox")
+            return object()
+
+        monkeypatch.setattr(desktop_mod.subprocess, "Popen", _fake_popen)
+
+        captured_calls: list[dict[str, Any]] = []
+
+        async def _fake_orig_refresh(**kwargs: Any) -> dict[str, Any]:
+            captured_calls.append(kwargs)
+            return {"ok": True, "imported_count": 1, "updated_count": 1}
+
+        desktop_mod.install_desktop_hooks()
+        monkeypatch.setattr(desktop_mod, "_ORIG_EXT_REQUEST_REFRESH", _fake_orig_refresh)
+        desktop_mod._install_extension_and_keepalive_hooks()
+
+        # 1) Edge profile MUST be discovered and visible in /pool/extension/browsers
+        discovered = extension_bridge.discover_extension_profiles()
+        discovered_keys = {p["profile_key"] for p in discovered}
+        assert "edge:Default" in discovered_keys
+        assert "firefox:default-esr" in discovered_keys
+
+        overview = extension_bridge.get_browsers_overview()
+        edge_card = next(
+            p for p in overview["profiles"] if p["profile_key"] == "edge:Default"
+        )
+        assert edge_card["connected"] is True
+        assert edge_card["instance_id"] == "br_edge_acc1"
+
+        local_transport = httpx.ASGITransport(
+            app=app_module.app, client=("127.0.0.1", 50000)
+        )
+        async with httpx.AsyncClient(
+            transport=local_transport,
+            base_url="http://127.0.0.1:8080",
+        ) as local_client:
+            # 2) Global import_all while Edge is ALREADY online & Firefox is closed -> MUST NOT launch Firefox!
+            trig_online = await local_client.post(
+                "/pool/extension/trigger",
+                json={"mode": "import_all", "force_tab": False},
+            )
+            assert trig_online.status_code == 200
+            assert trig_online.json()["ok"] is True
+            assert spawned_cmds == []
+
+            # 3) Both browsers closed -> clicking "导入账号" on Edge card (profile_key='edge:Default')
+            # MUST launch ONLY Edge (--no-startup-window) and NEVER launch Firefox!
+            running_set.clear()
+            captured_calls.clear()
+            trig_edge_card = await local_client.post(
+                "/pool/extension/trigger",
+                json={
+                    "mode": "import_all",
+                    "profile_key": "edge:Default",
+                    "force_tab": False,
+                },
+            )
+            assert trig_edge_card.status_code == 200
+            assert spawned_cmds == [
+                [
+                    r"C:\Fake\msedge.exe",
+                    "--profile-directory=Default",
+                    "--no-startup-window",
+                ]
+            ]
+            assert captured_calls[-1]["instance_id"] == "br_edge_acc1"
+
+        # 4) Both browsers closed -> renewing Edge-bound account acc_edge_1 MUST wake ONLY Edge, NEVER Firefox!
+        running_set.clear()
+        spawned_cmds.clear()
+        renew_res = await extension_bridge.request_refresh(
+            account_id="acc_edge_1",
+            mode="update_only",
+        )
+        assert renew_res["ok"] is True
+        assert spawned_cmds == [
+            [
+                r"C:\Fake\msedge.exe",
+                "--profile-directory=Default",
+                "--no-startup-window",
+            ]
+        ]
+    finally:
+        extension_bridge._instances.clear()
+        extension_bridge._instances.update(orig_instances)
+        extension_bridge._state.clear()
+        extension_bridge._state.update(orig_state)
+        dependencies.evaluate_admin_access = orig_dep_eval
+        admin_access.is_web_auth_enabled = orig_is_web_auth_enabled
+        admin_access.get_web_auth_source = orig_get_web_auth_source
+        admin_access.is_admin_config_locked = orig_is_admin_config_locked
+        admin_access.ensure_initial_password = orig_ensure_initial_password
+        extension_bridge.is_connected = orig_ext_is_connected
+        extension_bridge.get_connected_instances = orig_ext_get_connected
+        extension_bridge.get_status = orig_ext_get_status
+        extension_bridge.discover_extension_profiles = orig_ext_discover
         extension_bridge.request_refresh = orig_ext_request_refresh
         cookie_keepalive.refresh_all = orig_ck_refresh_all
         cookie_keepalive.silent_browser_keepalive_loop = orig_ck_silent_loop

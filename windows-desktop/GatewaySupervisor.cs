@@ -148,7 +148,16 @@ namespace AiStudioPgProxy {
             }
 
             if (port <= 0) port = 8080;
-            if (string.IsNullOrEmpty(host)) host = "0.0.0.0";
+            // Desktop edition enables both localhost (127.0.0.1) and LAN (0.0.0.0) simultaneously by default
+            // unless explicitly overridden by AISTUDIO_HOST environment variable.
+            if (string.IsNullOrWhiteSpace(envHost) && (
+                string.IsNullOrEmpty(host) ||
+                string.Equals(host, "127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase))) {
+                host = "0.0.0.0";
+            } else if (string.IsNullOrEmpty(host)) {
+                host = "0.0.0.0";
+            }
 
             return new GatewayEndpointConfig {
                 Host = host,

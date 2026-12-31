@@ -225,6 +225,7 @@ export const poolApi = {
   triggerExtensionSync(payload: {
     account_id?: string
     instance_id?: string
+    profile_key?: string
     force_tab?: boolean
     open_browser?: boolean
     mode?: 'update_only' | 'import_all'

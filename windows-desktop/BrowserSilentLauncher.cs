@@ -22,6 +22,25 @@ namespace AiStudioPgProxy {
         public const string FirefoxExtensionId = "aistudio-pg-cookie-sync@aistudio-api.local";
         public const string AiStudioPgUrl = "https://aistudio.google.com/prompts/new_chat";
 
+        private const int SwMinimize = 6;
+
+        private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
+
         private sealed class DiscoveredBrowserProfile {
             public string ProfileKey;
             public string BrowserFamily;
@@ -178,8 +197,10 @@ namespace AiStudioPgProxy {
                 }
 
                 try {
+                    bool isFirefox = string.Equals(prof.BrowserFamily, "firefox", StringComparison.OrdinalIgnoreCase);
+                    HashSet<IntPtr> preFirefoxWindows = isFirefox ? SnapshotMozillaWindows() : null;
                     string args;
-                    if (string.Equals(prof.BrowserFamily, "firefox", StringComparison.OrdinalIgnoreCase)) {
+                    if (isFirefox) {
                         // Launch Firefox profile with NO URL so zero unwanted AI Studio tabs open.
                         args = "-P \"" + prof.ProfileDirOrName + "\"";
                     } else {
@@ -191,9 +212,13 @@ namespace AiStudioPgProxy {
                         FileName = prof.ExecutablePath,
                         Arguments = args,
                         UseShellExecute = false,
-                        CreateNoWindow = true
+                        CreateNoWindow = !isFirefox,
+                        WindowStyle = isFirefox ? ProcessWindowStyle.Minimized : ProcessWindowStyle.Hidden
                     };
                     using (Process.Start(psi)) {}
+                    if (isFirefox && preFirefoxWindows != null) {
+                        Task.Run(() => MinimizeNewFirefoxWindowsAsync(preFirefoxWindows));
+                    }
                     launchedLabels.Add(prof.BrowserDisplayName + " (" + prof.ProfileDirOrName + ")");
                 } catch (Exception) {}
             }
@@ -461,12 +486,21 @@ namespace AiStudioPgProxy {
                     }
                 }
 
+                bool anyPrefParsed = false;
+                bool explicitlyDisabled = false;
                 string[] prefFiles = new[] { "Secure Preferences", "Preferences" };
                 for (int i = 0; i < prefFiles.Length; i++) {
                     string fp = Path.Combine(profileDir, prefFiles[i]);
                     if (!File.Exists(fp)) continue;
                     try {
-                        string raw = File.ReadAllText(fp, Encoding.UTF8);
+                        string raw = ReadAllTextShared(fp);
+                        if (string.IsNullOrEmpty(raw)) continue;
+
+                        Dictionary<string, object> root = DeserializeJsonObject(raw);
+                        if (root != null) {
+                            anyPrefParsed = true;
+                        }
+
                         bool matchesId = raw.IndexOf(ChromiumExtensionId, StringComparison.OrdinalIgnoreCase) >= 0;
                         bool matchesPath = !string.IsNullOrEmpty(normExtBackslash) && (
                             raw.IndexOf(normExtEscapedJson, StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -475,7 +509,6 @@ namespace AiStudioPgProxy {
 
                         if (!matchesId && !matchesPath) continue;
 
-                        Dictionary<string, object> root = DeserializeJsonObject(raw);
                         if (root != null) {
                             object extObj;
                             if (root.TryGetValue("extensions", out extObj)) {
@@ -489,19 +522,108 @@ namespace AiStudioPgProxy {
                                             var itemDict = itemObj as Dictionary<string, object>;
                                             if (itemDict != null) {
                                                 int state = ReadInt(itemDict, "state", 1);
-                                                return state != 0;
+                                                if (state == 0) {
+                                                    explicitlyDisabled = true;
+                                                    return false;
+                                                }
+                                                return true;
                                             }
                                             return true;
                                         }
                                     }
                                 }
                             }
+
+                            object protObj;
+                            if (!explicitlyDisabled && root.TryGetValue("protection", out protObj)) {
+                                var protDict = protObj as Dictionary<string, object>;
+                                object macsObj;
+                                if (protDict != null && protDict.TryGetValue("macs", out macsObj)) {
+                                    var macsDict = macsObj as Dictionary<string, object>;
+                                    object macExtObj;
+                                    if (macsDict != null && macsDict.TryGetValue("extensions", out macExtObj)) {
+                                        var macExtDict = macExtObj as Dictionary<string, object>;
+                                        object macSettingsObj;
+                                        if (macExtDict != null && macExtDict.TryGetValue("settings", out macSettingsObj)) {
+                                            var macSettingsDict = macSettingsObj as Dictionary<string, object>;
+                                            if (macSettingsDict != null && macSettingsDict.ContainsKey(ChromiumExtensionId)) {
+                                                return true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
-                        return true;
+                        if (!explicitlyDisabled) {
+                            return true;
+                        }
                     } catch (Exception) {}
+                }
+
+                // Fallback when running Edge locks or App-protects Preferences while Local Extension Settings exists
+                if (!anyPrefParsed && !explicitlyDisabled) {
+                    string localExtStorage = Path.Combine(profileDir, "Local Extension Settings", ChromiumExtensionId);
+                    if (Directory.Exists(localExtStorage)) {
+                        return true;
+                    }
                 }
             } catch (Exception) {}
             return false;
+        }
+
+        private static string ReadAllTextShared(string path) {
+            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var sr = new StreamReader(fs, Encoding.UTF8, true)) {
+                return sr.ReadToEnd();
+            }
+        }
+
+        private static HashSet<IntPtr> SnapshotMozillaWindows() {
+            var set = new HashSet<IntPtr>();
+            try {
+                EnumWindows(delegate(IntPtr hWnd, IntPtr lParam) {
+                    var sb = new StringBuilder(64);
+                    if (GetClassName(hWnd, sb, sb.Capacity) > 0 &&
+                        string.Equals(sb.ToString(), "MozillaWindowClass", StringComparison.Ordinal)) {
+                        set.Add(hWnd);
+                    }
+                    return true;
+                }, IntPtr.Zero);
+            } catch (Exception) {}
+            return set;
+        }
+
+        private static async Task MinimizeNewFirefoxWindowsAsync(HashSet<IntPtr> preExisting) {
+            try {
+                DateTime deadline = DateTime.UtcNow.AddSeconds(5.0);
+                DateTime firstMinimizedAt = DateTime.MinValue;
+                while (DateTime.UtcNow < deadline) {
+                    await Task.Delay(60).ConfigureAwait(false);
+                    bool sawTarget = false;
+                    EnumWindows(delegate(IntPtr hWnd, IntPtr lParam) {
+                        if (preExisting.Contains(hWnd) || !IsWindowVisible(hWnd)) {
+                            return true;
+                        }
+                        var sb = new StringBuilder(64);
+                        if (GetClassName(hWnd, sb, sb.Capacity) > 0 &&
+                            string.Equals(sb.ToString(), "MozillaWindowClass", StringComparison.Ordinal)) {
+                            sawTarget = true;
+                            if (!IsIconic(hWnd)) {
+                                ShowWindowAsync(hWnd, SwMinimize);
+                            }
+                        }
+                        return true;
+                    }, IntPtr.Zero);
+
+                    if (sawTarget) {
+                        if (firstMinimizedAt == DateTime.MinValue) {
+                            firstMinimizedAt = DateTime.UtcNow;
+                        } else if ((DateTime.UtcNow - firstMinimizedAt).TotalMilliseconds >= 1400) {
+                            break;
+                        }
+                    }
+                }
+            } catch (Exception) {}
         }
 
         public static string FindBrowserExecutable(string browserFamily) {
