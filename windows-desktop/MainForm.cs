@@ -65,12 +65,8 @@ namespace AiStudioPgProxy {
         private NotifyIcon trayIcon;
         private ContextMenuStrip trayMenu;
 
-        private ToolStripMenuItem trayStatusItem;
-        private ToolStripMenuItem trayCopyEndpointItem;
-        private ToolStripMenuItem trayStartItem;
-        private ToolStripMenuItem trayRestartItem;
-        private ToolStripMenuItem trayStopItem;
-        private ToolStripMenuItem trayAutoStartItem;
+        private ToolStripMenuItem trayAutoStartEnableItem;
+        private ToolStripMenuItem trayAutoStartDisableItem;
 
         private bool allowVisible;
         private bool isLightTheme;
@@ -883,116 +879,46 @@ namespace AiStudioPgProxy {
         private void InitializeTray() {
             trayMenu = new ContextMenuStrip();
 
-            var openConsoleItem = new ToolStripMenuItem("打开主控制台");
+            var openConsoleItem = new ToolStripMenuItem("打开控制台");
             try {
                 openConsoleItem.Font = new Font(trayMenu.Font, FontStyle.Bold);
             } catch (Exception) {}
             openConsoleItem.Click += delegate { RestoreFromTray(); };
 
-            trayStatusItem = new ToolStripMenuItem("状态：正在启动…") {
-                Enabled = false
+            bool isAutoStart = IsAutoStartRegistered();
+            var autoStartSubmenu = new ToolStripMenuItem("开机自动启动");
+
+            trayAutoStartEnableItem = new ToolStripMenuItem("开启") {
+                Checked = isAutoStart
             };
+            trayAutoStartEnableItem.Click += delegate { SetAutoStartEnabled(true); };
 
-            trayCopyEndpointItem = new ToolStripMenuItem(
-                "复制 OpenAI 接口地址 (http://127.0.0.1:" + supervisor.CurrentPort.ToString(CultureInfo.InvariantCulture) + "/v1)");
-            trayCopyEndpointItem.Click += delegate { CopyOpenAiEndpointToClipboard(); };
-
-            trayStartItem = new ToolStripMenuItem("启动服务");
-            trayStartItem.Click += delegate { TriggerStartOrRestartFromUi(false); };
-
-            trayRestartItem = new ToolStripMenuItem("重启反代服务");
-            trayRestartItem.Click += delegate { TriggerStartOrRestartFromUi(true); };
-
-            trayStopItem = new ToolStripMenuItem("停止反代服务");
-            trayStopItem.Click += delegate { TriggerStopFromUi(); };
-
-            // Submenu 1: 浏览器保活扩展
-            var browserSubmenu = new ToolStripMenuItem("浏览器保活扩展");
-
-            var silentSyncNowItem = new ToolStripMenuItem("立即静默拉起浏览器同步（不弹网页）");
-            silentSyncNowItem.Click += async delegate {
-                string feedback = await BrowserSilentLauncher.ManualSilentLaunchAsync(appRoot, dataDir, supervisor.CurrentPort);
-                ShowTrayBalloon(AppTitle, feedback, ToolTipIcon.Info);
+            trayAutoStartDisableItem = new ToolStripMenuItem("关闭") {
+                Checked = !isAutoStart
             };
+            trayAutoStartDisableItem.Click += delegate { SetAutoStartEnabled(false); };
 
-            var installEdgeExtItem = new ToolStripMenuItem("安装 Microsoft Edge 扩展…");
-            installEdgeExtItem.Click += delegate {
-                BrowserSilentLauncher.OpenChromiumExtensionInstallGuide(this, appRoot, "edge");
-            };
-
-            var installChromeExtItem = new ToolStripMenuItem("安装 Google Chrome 扩展…");
-            installChromeExtItem.Click += delegate {
-                BrowserSilentLauncher.OpenChromiumExtensionInstallGuide(this, appRoot, "chrome");
-            };
-
-            var installFirefoxExtItem = new ToolStripMenuItem("安装 Firefox 扩展…");
-            installFirefoxExtItem.Click += delegate {
-                BrowserSilentLauncher.OpenFirefoxExtensionInstallGuide(this, appRoot);
-            };
-
-            var openAiStudioWebItem = new ToolStripMenuItem("打开 Google AI Studio 网页");
-            openAiStudioWebItem.Click += delegate {
-                BrowserSilentLauncher.OpenUrlInDefaultBrowser(BrowserSilentLauncher.AiStudioPgUrl);
-            };
-
-            browserSubmenu.DropDownItems.AddRange(new ToolStripItem[] {
-                silentSyncNowItem,
-                new ToolStripSeparator(),
-                installEdgeExtItem,
-                installChromeExtItem,
-                installFirefoxExtItem,
-                new ToolStripSeparator(),
-                openAiStudioWebItem
+            autoStartSubmenu.DropDownItems.AddRange(new ToolStripItem[] {
+                trayAutoStartEnableItem,
+                trayAutoStartDisableItem
             });
-
-            // Submenu 2: 系统与目录
-            var systemSubmenu = new ToolStripMenuItem("系统与目录");
-
-            trayAutoStartItem = new ToolStripMenuItem("开机自动启动（静默驻留托盘）") {
-                CheckOnClick = true,
-                Checked = IsAutoStartRegistered()
-            };
-            trayAutoStartItem.Click += delegate { OnToggleAutoStartClicked(); };
 
             var createDesktopShortcutItem = new ToolStripMenuItem("创建桌面快捷方式");
             createDesktopShortcutItem.Click += delegate { CreateDesktopShortcut(); };
 
-            var openDataDirItem = new ToolStripMenuItem("打开配置与数据目录");
-            openDataDirItem.Click += delegate { OpenConfigAndDataDirectory(); };
-
-            var viewGatewayLogItem = new ToolStripMenuItem("查看网关运行日志 (gateway.log)");
-            viewGatewayLogItem.Click += delegate { OpenGatewayLogFile(); };
-
-            systemSubmenu.DropDownItems.AddRange(new ToolStripItem[] {
-                trayAutoStartItem,
-                createDesktopShortcutItem,
-                new ToolStripSeparator(),
-                openDataDirItem,
-                viewGatewayLogItem
-            });
-
-            var exitAppItem = new ToolStripMenuItem("彻底退出");
+            var exitAppItem = new ToolStripMenuItem("退出程序");
             exitAppItem.Click += async delegate { await PerformExplicitExitAsync(); };
 
             trayMenu.Items.AddRange(new ToolStripItem[] {
                 openConsoleItem,
-                trayStatusItem,
-                trayCopyEndpointItem,
-                new ToolStripSeparator(),
-                trayStartItem,
-                trayRestartItem,
-                trayStopItem,
-                new ToolStripSeparator(),
-                browserSubmenu,
-                systemSubmenu,
+                autoStartSubmenu,
+                createDesktopShortcutItem,
                 new ToolStripSeparator(),
                 exitAppItem
             });
 
             trayMenu.Opening += delegate {
-                if (trayAutoStartItem != null) {
-                    trayAutoStartItem.Checked = IsAutoStartRegistered();
-                }
+                RefreshAutoStartMenuChecks();
             };
 
             trayIcon = new NotifyIcon {
@@ -1021,37 +947,37 @@ namespace AiStudioPgProxy {
 
             switch (st) {
                 case GatewayRunState.Running:
-                    statusText = "状态：运行中 (127.0.0.1:" + portStr + ")";
+                    statusText = "运行中 (127.0.0.1:" + portStr + ")";
                     windowTitle = AppTitle + "  ·  127.0.0.1:" + portStr;
                     badgeDotColor = Color.FromArgb(0x10, 0xB9, 0x81); // Emerald
                     break;
                 case GatewayRunState.PreparingEnvironment:
-                    statusText = "状态：首次运行配置环境中…";
+                    statusText = "首次运行配置环境中…";
                     windowTitle = AppTitle + "  ·  正在初始化环境";
                     badgeDotColor = Color.FromArgb(0x0E, 0xA5, 0xE9); // Cyan-Blue
                     break;
                 case GatewayRunState.Starting:
-                    statusText = "状态：正在启动…";
+                    statusText = "正在启动…";
                     windowTitle = AppTitle;
                     badgeDotColor = Color.FromArgb(0xF5, 0x9E, 0x0B); // Amber
                     break;
                 case GatewayRunState.HotRestarting:
-                    statusText = "状态：正在平滑重启…";
+                    statusText = "正在平滑重启…";
                     windowTitle = AppTitle + "  ·  正在重启";
                     badgeDotColor = Color.FromArgb(0xF5, 0x9E, 0x0B);
                     break;
                 case GatewayRunState.Stopping:
-                    statusText = "状态：正在停止…";
+                    statusText = "正在停止…";
                     windowTitle = AppTitle;
                     badgeDotColor = Color.FromArgb(0xF5, 0x9E, 0x0B);
                     break;
                 case GatewayRunState.Crashed:
-                    statusText = "状态：异常已停止";
+                    statusText = "异常已停止";
                     windowTitle = AppTitle + "  ·  异常已停止";
                     badgeDotColor = Color.FromArgb(0xEF, 0x44, 0x44); // Red
                     break;
                 default:
-                    statusText = "状态：已停止";
+                    statusText = "已停止";
                     windowTitle = AppTitle + "  ·  已停止";
                     badgeDotColor = Color.FromArgb(0x94, 0xA3, 0xB8); // Slate
                     break;
@@ -1059,22 +985,8 @@ namespace AiStudioPgProxy {
 
             Text = windowTitle;
 
-            if (trayStatusItem != null) {
-                trayStatusItem.Text = statusText;
-            }
-            if (trayCopyEndpointItem != null) {
-                trayCopyEndpointItem.Text = "复制 OpenAI 接口地址 (http://127.0.0.1:" + portStr + "/v1)";
-            }
-
-            bool isStoppedLike = st == GatewayRunState.Stopped || st == GatewayRunState.Crashed;
-            bool isBusyTransition = st == GatewayRunState.Stopping || st == GatewayRunState.PreparingEnvironment;
-
-            if (trayStartItem != null) trayStartItem.Enabled = isStoppedLike;
-            if (trayRestartItem != null) trayRestartItem.Enabled = !isBusyTransition;
-            if (trayStopItem != null) trayStopItem.Enabled = !isStoppedLike && st != GatewayRunState.Stopping;
-
             if (trayIcon != null) {
-                string tooltip = AppTitle + " - " + statusText.Replace("状态：", "");
+                string tooltip = AppTitle + " - " + statusText;
                 trayIcon.Text = tooltip.Length > 63 ? tooltip.Substring(0, 63) : tooltip;
                 UpdateBadgedTrayIcon(badgeDotColor);
             }
@@ -1121,22 +1033,6 @@ namespace AiStudioPgProxy {
                     await supervisor.StartGatewayAsync().ConfigureAwait(false);
                 }
             });
-        }
-
-        private void TriggerStopFromUi() {
-            Task.Run(async delegate {
-                await supervisor.StopGatewayAsync().ConfigureAwait(false);
-            });
-        }
-
-        private void CopyOpenAiEndpointToClipboard() {
-            string endpoint = "http://127.0.0.1:" + supervisor.CurrentPort.ToString(CultureInfo.InvariantCulture) + "/v1";
-            try {
-                Clipboard.SetText(endpoint);
-                ShowTrayBalloon(AppTitle, "已复制 OpenAI 兼容接口地址：\n" + endpoint, ToolTipIcon.Info);
-            } catch (Exception ex) {
-                MessageBox.Show(this, "复制剪贴板失败：" + ex.Message, AppTitle, MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            }
         }
 
         // ==================== AutoStart, Desktop Shortcut & Explorer Helpers ====================
@@ -1197,8 +1093,17 @@ namespace AiStudioPgProxy {
             }
         }
 
-        private void OnToggleAutoStartClicked() {
-            bool wantEnabled = trayAutoStartItem != null && trayAutoStartItem.Checked;
+        private void RefreshAutoStartMenuChecks() {
+            bool isAutoStart = IsAutoStartRegistered();
+            if (trayAutoStartEnableItem != null) {
+                trayAutoStartEnableItem.Checked = isAutoStart;
+            }
+            if (trayAutoStartDisableItem != null) {
+                trayAutoStartDisableItem.Checked = !isAutoStart;
+            }
+        }
+
+        private void SetAutoStartEnabled(bool wantEnabled) {
             try {
                 string exePath = GetCurrentExecutablePath();
                 using (RegistryKey key = Registry.CurrentUser.CreateSubKey(AutoStartRunSubKey)) {
@@ -1215,10 +1120,9 @@ namespace AiStudioPgProxy {
                     }
                 }
             } catch (Exception ex) {
-                if (trayAutoStartItem != null) {
-                    trayAutoStartItem.Checked = IsAutoStartRegistered();
-                }
                 MessageBox.Show(this, "更新开机自启设置失败：" + ex.Message, AppTitle, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            } finally {
+                RefreshAutoStartMenuChecks();
             }
         }
 
@@ -1325,7 +1229,7 @@ namespace AiStudioPgProxy {
                 shownMinimizeBalloonOnce = true;
                 ShowTrayBalloon(
                     AppTitle + " 仍在后台运行",
-                    "网关服务继续在后台提供 API 接口，双击托盘图标可随时恢复主控制台；如需完全退出请右键托盘选择「彻底退出」。",
+                    "网关服务继续在后台提供 API 接口，双击托盘图标可随时恢复主控制台；如需完全退出请右键托盘选择「退出程序」。",
                     ToolTipIcon.Info);
             }
         }

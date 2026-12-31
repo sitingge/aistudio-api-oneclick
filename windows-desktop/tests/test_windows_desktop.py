@@ -124,6 +124,8 @@ def test_desktop_ui_removed_server_bloat_and_added_simplified_components() -> No
     cookies_view = (ui_src / "views" / "CookiesView.vue").read_text(encoding="utf-8")
     assert "纯 VPS 无人值守直连续期" not in cookies_view
     assert "setup-linux-browser.sh" not in cookies_view
+    assert "安装 Chrome/Edge 扩展" in cookies_view
+    assert "安装 Firefox 扩展" in cookies_view
 
     diagnostics_view = (ui_src / "views" / "DiagnosticsView.vue").read_text(encoding="utf-8")
     assert "拦截 / 通过记录" not in diagnostics_view
@@ -231,6 +233,28 @@ async def test_desktop_main_hooks_update_check_and_localhost_only_admin(
             assert auth_json.get("admin_access_allowed") is True
             assert auth_json.get("auth_enabled") is False
 
+            cr_guide = await local_client.post(
+                "/api/desktop/extension/open-install-guide",
+                json={"browser": "chromium"},
+            )
+            assert cr_guide.status_code == 200
+            cr_json = cr_guide.json()
+            assert isinstance(cr_json.get("ok"), bool)
+            assert cr_json.get("browser") == "chromium"
+            assert Path(cr_json["directory"]).name == "extension"
+            assert cr_json.get("xpi_path") == ""
+
+            ff_guide = await local_client.post(
+                "/api/desktop/extension/open-install-guide",
+                json={"browser": "firefox"},
+            )
+            assert ff_guide.status_code == 200
+            ff_json = ff_guide.json()
+            assert isinstance(ff_json.get("ok"), bool)
+            assert ff_json.get("browser") == "firefox"
+            assert Path(ff_json["directory"]).name == "extension-firefox"
+            assert str(ff_json["target_path"]).startswith(str(ff_json["directory"]))
+
         lan_transport = httpx.ASGITransport(
             app=app_module.app, client=("192.168.1.50", 50000)
         )
@@ -245,6 +269,12 @@ async def test_desktop_main_hooks_update_check_and_localhost_only_admin(
 
             lan_cfg = await lan_client.get("/config")
             assert lan_cfg.status_code == 403
+
+            lan_guide = await lan_client.post(
+                "/api/desktop/extension/open-install-guide",
+                json={"browser": "chromium"},
+            )
+            assert lan_guide.status_code == 403
     finally:
         dependencies.evaluate_admin_access = orig_dep_eval
         admin_access.is_web_auth_enabled = orig_is_web_auth_enabled
@@ -447,7 +477,10 @@ async def test_manual_delete_offline_empty_instance_and_closed_browser_auto_wake
         res = await extension_bridge.request_refresh(mode="import_all")
         assert res["ok"] is True
         assert res["imported_count"] == 4
-        assert spawned_cmds == [[r"C:\Fake\firefox.exe", "-P", "default-esr"]]
+        assert spawned_cmds == [
+            [r"C:\Fake\firefox.exe", "-P", "default-esr", "about:blank"]
+        ]
+        assert desktop_mod._SW_SHOWNOACTIVATE == 4
         assert extension_bridge.is_connected() is True
         assert captured_calls and captured_calls[0]["timeout"] >= 35.0
     finally:

@@ -91,6 +91,7 @@ _EXE_TO_BROWSER_FAMILY: dict[str, str] = {
     "chrome.exe": "chrome",
     "chromium.exe": "chromium",
 }
+_SW_SHOWNOACTIVATE = 4
 _SW_MINIMIZE = 6
 _SW_SHOWMINNOACTIVE = 7
 _MAX_SHARED_PREF_READ_BYTES = 16 * 1024 * 1024
@@ -327,8 +328,9 @@ def _start_browser_minimize_watcher(
     pre_existing_hwnds: set[int],
     window_class: str,
     browser_family: str,
+    visible_hold_seconds: float = 3.5,
 ) -> None:
-    """Force newly created browser windows minimized to taskbar without stealing focus.
+    """Display newly created browser ``about:blank`` window for ``visible_hold_seconds`` without stealing focus, then minimize to taskbar.
 
     Strictly verifies that the window PID belongs to ``browser_family`` (``msedge.exe``,
     ``chrome.exe``, or ``firefox.exe``) so Electron / WebView2 windows are never touched.
@@ -343,19 +345,19 @@ def _start_browser_minimize_watcher(
                 wintypes.BOOL, wintypes.HWND, wintypes.LPARAM
             )
             cls_buf = ctypes.create_unicode_buffer(64)
-            deadline = time.monotonic() + 5.5
+            hold_secs = max(0.0, float(visible_hold_seconds))
+            deadline = time.monotonic() + 14.0
             first_seen_at: float | None = None
 
             while time.monotonic() < deadline:
-                time.sleep(0.05)
+                time.sleep(0.08)
                 by_fam = _get_pids_by_browser_family() or {}
                 family_pids = by_fam.get(browser_family) or set()
                 if not family_pids:
                     continue
-                saw_new_visible = False
 
                 def _cb(hwnd: int, _lparam: int) -> bool:
-                    nonlocal saw_new_visible
+                    nonlocal first_seen_at
                     h_int = int(hwnd)
                     if h_int in pre_existing_hwnds:
                         return True
@@ -367,17 +369,17 @@ def _start_browser_minimize_watcher(
                         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(win_pid))
                         if int(win_pid.value) not in family_pids:
                             return True
-                        saw_new_visible = True
-                        if not user32.IsIconic(hwnd):
-                            user32.ShowWindowAsync(hwnd, _SW_MINIMIZE)
+                        now_cb = time.monotonic()
+                        if first_seen_at is None:
+                            first_seen_at = now_cb
+                        if (now_cb - first_seen_at) >= hold_secs:
+                            if not user32.IsIconic(hwnd):
+                                user32.ShowWindowAsync(hwnd, _SW_MINIMIZE)
                     return True
 
                 user32.EnumWindows(WNDENUMPROC(_cb), 0)
-                if saw_new_visible:
-                    now_m = time.monotonic()
-                    if first_seen_at is None:
-                        first_seen_at = now_m
-                    elif (now_m - first_seen_at) >= 1.4:
+                if first_seen_at is not None:
+                    if (time.monotonic() - first_seen_at) >= (hold_secs + 1.0):
                         break
         except Exception:
             pass
@@ -1143,7 +1145,7 @@ def launch_extension_browsers_silently(
         if os.name == "nt" and hasattr(subprocess, "STARTUPINFO"):
             si = subprocess.STARTUPINFO()
             si.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 1)
-            si.wShowWindow = _SW_SHOWMINNOACTIVE
+            si.wShowWindow = _SW_SHOWNOACTIVATE
             popen_kwargs["startupinfo"] = si
 
         win_cls = (
@@ -1154,12 +1156,12 @@ def launch_extension_browsers_silently(
         pre_hwnds = _snapshot_browser_hwnds(win_cls)
 
         if actual_family == "firefox":
-            args = [exe, "-P", safe_profile]
+            args = [exe, "-P", safe_profile, "about:blank"]
         else:
             # NOTE: Upstream MV3 extension/manifest.json has no "background" permission,
             # so "--no-startup-window" causes Edge/Chrome to exit in ~200ms with 0 keepalives!
-            # Launching a minimized blank window ("--new-window about:blank") keeps Edge/Chrome
-            # alive in the taskbar with zero Google tabs and immediately wakes background.js.
+            # Launching a clean blank window ("--new-window about:blank") with SW_SHOWNOACTIVATE
+            # displays calmly for 3.5s without stealing focus and then minimizes to the taskbar.
             args = [
                 exe,
                 f"--profile-directory={safe_profile}",
@@ -1921,6 +1923,60 @@ def _register_desktop_routes(app_mod: Any) -> None:
                 profile_key = cleaned or None
 
         return launch_extension_browsers_silently(profile_key=profile_key)
+
+    @desktop_router.post("/api/desktop/extension/open-install-guide")
+    async def desktop_open_extension_install_guide(
+        request: Request,
+    ) -> dict[str, Any]:
+        if not is_direct_local_request(request):
+            raise HTTPException(
+                status_code=403,
+                detail="仅限本机控制台打开扩展安装目录",
+            )
+
+        browser_raw = "chromium"
+        raw_body = await request.body()
+        if raw_body and raw_body.strip():
+            try:
+                payload = json.loads(raw_body)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400, detail="请求体不是合法的 JSON"
+                ) from exc
+            if isinstance(payload, dict) and payload.get("browser") is not None:
+                browser_raw = str(payload.get("browser") or "").strip()
+
+        is_firefox = browser_raw.lower() == "firefox"
+        if is_firefox:
+            target_dir = (PROJECT_ROOT / "extension-firefox").resolve()
+            cand_xpi = target_dir / "aistudio-pg-cookie-sync.xpi"
+            cand_manifest = target_dir / "manifest.json"
+            highlight_path = (
+                cand_xpi
+                if cand_xpi.is_file()
+                else (cand_manifest if cand_manifest.is_file() else target_dir)
+            )
+        else:
+            target_dir = (PROJECT_ROOT / "extension").resolve()
+            cand_xpi = None
+            highlight_path = target_dir
+
+        if sys.platform == "win32" and not os.getenv("PYTEST_CURRENT_TEST"):
+            with contextlib.suppress(Exception):
+                if is_firefox and highlight_path.is_file():
+                    subprocess.Popen(["explorer.exe", f"/select,{highlight_path}"])
+                elif target_dir.is_dir():
+                    subprocess.Popen(["explorer.exe", str(target_dir)])
+
+        return {
+            "ok": target_dir.is_dir(),
+            "browser": "firefox" if is_firefox else "chromium",
+            "directory": str(target_dir),
+            "target_path": str(highlight_path),
+            "xpi_path": str(cand_xpi)
+            if (is_firefox and cand_xpi is not None and cand_xpi.is_file())
+            else "",
+        }
 
     @desktop_router.delete("/api/desktop/extension/instances/{instance_id}")
     async def desktop_delete_offline_instance(

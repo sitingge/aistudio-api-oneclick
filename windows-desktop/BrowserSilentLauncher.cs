@@ -208,11 +208,11 @@ namespace AiStudioPgProxy {
                     HashSet<IntPtr> preBrowserWindows = SnapshotBrowserWindows(winClass);
                     string args;
                     if (isFirefox) {
-                        // Launch Firefox profile with NO URL so zero unwanted AI Studio tabs open.
-                        args = "-P \"" + prof.ProfileDirOrName + "\"";
+                        // Open clean about:blank calmly for 3.5s before minimizing so users clearly see a harmless blank browser window.
+                        args = "-P \"" + prof.ProfileDirOrName + "\" about:blank";
                     } else {
                         // Upstream MV3 extension/manifest.json has no "background" permission, so
-                        // "--no-startup-window" exits immediately; launch a minimized blank window instead.
+                        // "--no-startup-window" exits immediately; open a clean about:blank window calmly for 3.5s before minimizing.
                         args = "--profile-directory=\"" + prof.ProfileDirOrName + "\" --new-window about:blank";
                     }
 
@@ -221,7 +221,7 @@ namespace AiStudioPgProxy {
                         Arguments = args,
                         UseShellExecute = false,
                         CreateNoWindow = false,
-                        WindowStyle = ProcessWindowStyle.Minimized
+                        WindowStyle = ProcessWindowStyle.Normal
                     };
                     using (Process.Start(psi)) {}
                     if (preBrowserWindows != null) {
@@ -603,8 +603,8 @@ namespace AiStudioPgProxy {
 
         private static async Task MinimizeNewBrowserWindowsAsync(HashSet<IntPtr> preExisting, string windowClass, string expectedProcessName) {
             try {
-                DateTime deadline = DateTime.UtcNow.AddSeconds(5.5);
-                DateTime firstMinimizedAt = DateTime.MinValue;
+                DateTime deadline = DateTime.UtcNow.AddSeconds(14.0);
+                DateTime firstSeenAt = DateTime.MinValue;
                 while (DateTime.UtcNow < deadline) {
                     await Task.Delay(50).ConfigureAwait(false);
                     var matchingPids = new HashSet<uint>();
@@ -615,35 +615,44 @@ namespace AiStudioPgProxy {
                             finally { try { procs[i].Dispose(); } catch (Exception) {} }
                         }
                     } catch (Exception) {}
-                    if (matchingPids.Count == 0) continue;
 
-                    bool sawTarget = false;
-                    EnumWindows(delegate(IntPtr hWnd, IntPtr lParam) {
-                        if (preExisting.Contains(hWnd) || !IsWindowVisible(hWnd)) {
-                            return true;
-                        }
-                        var sb = new StringBuilder(64);
-                        if (GetClassName(hWnd, sb, sb.Capacity) > 0 &&
-                            string.Equals(sb.ToString(), windowClass, StringComparison.Ordinal)) {
-                            uint winPid;
-                            GetWindowThreadProcessId(hWnd, out winPid);
-                            if (!matchingPids.Contains(winPid)) {
+                    if (matchingPids.Count > 0) {
+                        bool shouldMinimizeNow = firstSeenAt != DateTime.MinValue &&
+                            (DateTime.UtcNow - firstSeenAt).TotalMilliseconds >= 3500;
+                        bool sawTarget = false;
+
+                        EnumWindows(delegate(IntPtr hWnd, IntPtr lParam) {
+                            if (preExisting.Contains(hWnd) || !IsWindowVisible(hWnd)) {
                                 return true;
                             }
-                            sawTarget = true;
-                            if (!IsIconic(hWnd)) {
-                                ShowWindowAsync(hWnd, SwMinimize);
+                            var sb = new StringBuilder(64);
+                            if (GetClassName(hWnd, sb, sb.Capacity) > 0 &&
+                                string.Equals(sb.ToString(), windowClass, StringComparison.Ordinal)) {
+                                uint winPid;
+                                GetWindowThreadProcessId(hWnd, out winPid);
+                                if (!matchingPids.Contains(winPid)) {
+                                    return true;
+                                }
+                                sawTarget = true;
+                                if (shouldMinimizeNow && !IsIconic(hWnd)) {
+                                    ShowWindowAsync(hWnd, SwMinimize);
+                                }
+                            }
+                            return true;
+                        }, IntPtr.Zero);
+
+                        if (sawTarget && firstSeenAt == DateTime.MinValue) {
+                            firstSeenAt = DateTime.UtcNow;
+                            DateTime minHoldDeadline = firstSeenAt.AddSeconds(5.5);
+                            if (minHoldDeadline > deadline) {
+                                deadline = minHoldDeadline;
                             }
                         }
-                        return true;
-                    }, IntPtr.Zero);
+                    }
 
-                    if (sawTarget) {
-                        if (firstMinimizedAt == DateTime.MinValue) {
-                            firstMinimizedAt = DateTime.UtcNow;
-                        } else if ((DateTime.UtcNow - firstMinimizedAt).TotalMilliseconds >= 1400) {
-                            break;
-                        }
+                    if (firstSeenAt != DateTime.MinValue &&
+                        (DateTime.UtcNow - firstSeenAt).TotalMilliseconds >= 4500) {
+                        break;
                     }
                 }
             } catch (Exception) {}

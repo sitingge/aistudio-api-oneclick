@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref } from 'vue'
 import { poolApi } from '@/api/pool.ts'
+import { useClipboard } from '@/composables/useClipboard.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import { usePolling } from '@/composables/usePolling.ts'
 import type {
@@ -9,13 +10,18 @@ import type {
   ExtensionSyncStatus,
 } from '@/types/pool.ts'
 import Button from '@/components/ui/Button.vue'
+import Modal from '@/components/ui/Modal.vue'
 import CookieImportModal from '@/components/modals/CookieImportModal.vue'
 import {
+  Check,
   CheckCircle2,
+  Copy,
   Download,
   ExternalLink,
+  FolderOpen,
   Globe,
   KeyRound,
+  Puzzle,
   RefreshCw,
   Save,
   ShieldAlert,
@@ -24,6 +30,7 @@ import {
 } from 'lucide-vue-next'
 
 const toast = useToastStore()
+const { copied, copy } = useClipboard()
 
 const cookieStatus = ref<CookieKeepalive | null>(null)
 const extensionStatus = ref<ExtensionSyncStatus | null>(null)
@@ -33,6 +40,18 @@ const saving = ref(false)
 const switchingConsent = ref(false)
 const deletingInstanceId = ref<string | null>(null)
 const importModalOpen = ref(false)
+const installGuideOpen = ref(false)
+const installGuideKind = ref<'chromium' | 'firefox'>('chromium')
+const openingGuideKind = ref<'chromium' | 'firefox' | null>(null)
+const installGuidePaths = ref<{
+  directory: string
+  targetPath: string
+  xpiPath: string
+}>({
+  directory: '',
+  targetPath: '',
+  xpiPath: '',
+})
 const formInitialized = ref(false)
 const activeLoginPolls = new Map<string, AbortController>()
 let unmounted = false
@@ -144,11 +163,79 @@ async function launchBrowserPg(profileKey?: string) {
   }
 }
 
+function shouldNotifyBrowserWakeForRenewal(accountId?: string): boolean {
+  if (accountId) {
+    const matchedRow = cookieStatus.value?.rows?.find((r) => r.id === accountId)
+    if (matchedRow && matchedRow.extension_bound === false) {
+      return false
+    }
+    const boundOfflineProf = browsersData.value?.profiles?.some(
+      (p) => !p.connected && p.accounts?.some((a) => a.id === accountId),
+    )
+    const boundOfflineInst = browsersData.value?.instances?.some(
+      (inst) => !inst.connected && inst.accounts?.some((a) => a.id === accountId),
+    )
+    if (boundOfflineProf || boundOfflineInst) return true
+    return !extensionStatus.value?.connected
+  }
+  const anyBoundOfflineProf = browsersData.value?.profiles?.some(
+    (p) => !p.connected && (p.accounts?.length ?? 0) > 0,
+  )
+  const anyBoundOfflineInst = browsersData.value?.instances?.some(
+    (inst) => !inst.connected && (inst.accounts?.length ?? 0) > 0,
+  )
+  return Boolean(!extensionStatus.value?.connected || anyBoundOfflineProf || anyBoundOfflineInst)
+}
+
+async function openInstallGuide(kind: 'chromium' | 'firefox') {
+  installGuideKind.value = kind
+  openingGuideKind.value = kind
+  try {
+    const res = await poolApi.openExtensionInstallGuide(kind)
+    installGuidePaths.value = {
+      directory: res.directory,
+      targetPath: res.target_path,
+      xpiPath: res.xpi_path,
+    }
+    installGuideOpen.value = true
+    const primaryText = kind === 'firefox' ? (res.target_path || res.directory) : res.directory
+    if (primaryText) {
+      await copy(
+        primaryText,
+        kind === 'firefox' ? 'guide-ff-path' : 'guide-cr-dir',
+        kind === 'firefox'
+          ? '已自动打开目录并复制 Firefox 扩展文件路径，按弹窗步骤操作即可'
+          : '已自动打开 extension 文件夹并复制目录路径，按弹窗 3 步加载即可',
+      )
+    } else {
+      toast.success('已打开扩展安装目录与指引')
+    }
+  } catch (err) {
+    installGuideOpen.value = true
+    toast.error(err instanceof Error ? err.message : '打开扩展目录失败，请按弹窗步骤手动定位')
+  } finally {
+    openingGuideKind.value = null
+  }
+}
+
+function copyGuideText(text: string, key: string, message: string) {
+  if (!text) return
+  void copy(text, key, message)
+}
+
 async function importAllFromBrowsers(opts?: { instanceId?: string; profileKey?: string }) {
   loading.value = true
   try {
     const instanceId = opts?.instanceId || undefined
     const profileKey = opts?.profileKey || undefined
+    if (profileKey) {
+      const matchedProf = browsersData.value?.profiles?.find((p) => p.profile_key === profileKey)
+      if (!matchedProf?.connected) {
+        toast.info('正在唤醒浏览器同步 Cookie（空白页将停留约 3.5 秒供您确认，随后自动收起至任务栏）...', 5500)
+      }
+    } else if (!extensionStatus.value?.connected) {
+      toast.info('正在唤醒浏览器同步 Cookie（空白页将停留约 3.5 秒供您确认，随后自动收起至任务栏）...', 5500)
+    }
     const res = await poolApi.triggerExtensionSync({
       instance_id: instanceId,
       profile_key: profileKey,
@@ -231,6 +318,9 @@ async function openPgAndSync() {
 
 async function refreshCookiesNow(accountId?: string) {
   loading.value = true
+  if (shouldNotifyBrowserWakeForRenewal(accountId)) {
+    toast.info('正在后台唤醒所属浏览器续期 Cookie（空白页停留约 3.5 秒后自动最小化收起）...', 5500)
+  }
   try {
     await poolApi.refreshCookies(accountId ? [accountId] : undefined)
     await loadAll(false)
@@ -245,6 +335,9 @@ async function refreshCookiesNow(accountId?: string) {
 
 async function browserRefreshOne(accountId: string) {
   loading.value = true
+  if (shouldNotifyBrowserWakeForRenewal(accountId)) {
+    toast.info('正在后台唤醒所属浏览器续期 Cookie（空白页停留约 3.5 秒后自动最小化收起）...', 5500)
+  }
   try {
     const res = await poolApi.browserRefresh(accountId)
     if (res.ok) {
@@ -478,23 +571,65 @@ usePolling(() => void loadAll(false), 15000)
     <!-- 多浏览器与多配置文件管理（自动拉起开关 + 各自名下账号） -->
     <div class="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-2xs space-y-3">
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="flex items-center gap-2">
+        <div class="flex items-center gap-2 flex-wrap">
           <Globe class="w-4 h-4 text-brand-600" />
           <h3 class="text-sm font-semibold text-slate-900">已安装扩展的浏览器与配置文件</h3>
           <span class="text-xs text-slate-400">
             （Edge / Chrome 加载 extension 目录，Firefox 加载 extension-firefox 目录即可多开另一组 10 账号）
           </span>
         </div>
-        <Button variant="outline" size="sm" :loading="loading" @click="launchBrowserPg()">
-          <ExternalLink class="w-3.5 h-3.5" /><span>一键启动全部已勾选浏览器</span>
-        </Button>
+        <div class="flex flex-wrap items-center gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            :loading="openingGuideKind === 'chromium'"
+            @click="openInstallGuide('chromium')"
+          >
+            <Puzzle class="w-3.5 h-3.5 text-brand-600" />
+            <span>安装 Chrome/Edge 扩展</span>
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            :loading="openingGuideKind === 'firefox'"
+            @click="openInstallGuide('firefox')"
+          >
+            <Puzzle class="w-3.5 h-3.5 text-amber-600" />
+            <span>安装 Firefox 扩展</span>
+          </Button>
+          <Button variant="outline" size="sm" :loading="loading" @click="launchBrowserPg()">
+            <ExternalLink class="w-3.5 h-3.5" /><span>一键启动全部已勾选浏览器</span>
+          </Button>
+        </div>
       </div>
 
       <div
         v-if="!browsersData?.profiles?.length && !browsersData?.instances?.length"
-        class="rounded-xl border border-dashed border-slate-200 p-6 text-center text-xs text-slate-400"
+        class="rounded-xl border border-dashed border-slate-200 p-6 text-center text-xs text-slate-500 space-y-3"
       >
-        暂未检测到已加载扩展的 Chrome / Edge / Firefox 配置文件。请在 Chrome/Edge 加载 extension 目录，或在 Firefox 加载 extension-firefox 目录。
+        <p>
+          暂未检测到已加载扩展的 Chrome / Edge / Firefox 配置文件。点击下方按钮会自动为您打开扩展文件夹、复制路径并展示 3 步傻瓜安装指引：
+        </p>
+        <div class="flex flex-wrap items-center justify-center gap-2.5">
+          <Button
+            variant="outline"
+            size="sm"
+            :loading="openingGuideKind === 'chromium'"
+            @click="openInstallGuide('chromium')"
+          >
+            <FolderOpen class="w-3.5 h-3.5 text-brand-600" />
+            <span>安装 Chrome/Edge 扩展</span>
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            :loading="openingGuideKind === 'firefox'"
+            @click="openInstallGuide('firefox')"
+          >
+            <FolderOpen class="w-3.5 h-3.5 text-amber-600" />
+            <span>安装 Firefox 扩展</span>
+          </Button>
+        </div>
       </div>
 
       <div v-else class="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -707,5 +842,201 @@ usePolling(() => void loadAll(false), 15000)
 
     <!-- 扩展模式下随时可手动导入外部 Google PG Cookie -->
     <CookieImportModal v-model="importModalOpen" @imported="loadAll(false)" />
+
+    <!-- 一键扩展安装 3 步傻瓜指引弹窗 -->
+    <Modal
+      v-model="installGuideOpen"
+      max-width="xl"
+      :title="installGuideKind === 'firefox' ? 'Firefox 浏览器扩展安装指引' : 'Chrome / Edge 浏览器扩展 3 步安装指引'"
+    >
+      <div class="space-y-4 text-xs leading-relaxed text-slate-700">
+        <!-- 顶部切换芯片 -->
+        <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-slate-50/80 px-3 py-2">
+          <div class="inline-flex items-center gap-1.5">
+            <button
+              type="button"
+              class="rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer"
+              :class="installGuideKind === 'chromium'
+                ? 'bg-brand-600 text-white shadow-2xs'
+                : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-100'"
+              @click="openInstallGuide('chromium')"
+            >
+              Chrome / Edge 扩展
+            </button>
+            <button
+              type="button"
+              class="rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer"
+              :class="installGuideKind === 'firefox'
+                ? 'bg-amber-600 text-white shadow-2xs'
+                : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-100'"
+              @click="openInstallGuide('firefox')"
+            >
+              Firefox 扩展
+            </button>
+          </div>
+          <Button
+            variant="outline"
+            size="sm"
+            :loading="openingGuideKind !== null"
+            @click="openInstallGuide(installGuideKind)"
+          >
+            <FolderOpen class="w-3.5 h-3.5" />
+            <span>重新打开扩展文件夹</span>
+          </Button>
+        </div>
+
+        <!-- Chrome / Edge 3 步傻瓜指引 -->
+        <template v-if="installGuideKind === 'chromium'">
+          <div class="rounded-xl border border-slate-200 bg-slate-50/60 p-3.5 space-y-2">
+            <div class="font-bold text-slate-900">
+              第 1 步：打开浏览器扩展管理页，开启「开发人员模式」
+            </div>
+            <p class="text-slate-600">
+              在 Edge 地址栏粘贴输入 <code class="rounded bg-white border border-slate-200 px-1.5 py-0.5 font-mono text-slate-900">edge://extensions</code>（或 Chrome 输入 <code class="rounded bg-white border border-slate-200 px-1.5 py-0.5 font-mono text-slate-900">chrome://extensions</code>）回车，打开页面右上角或左侧的 <strong>「开发人员模式」</strong> 开关。
+            </p>
+            <div class="flex flex-wrap items-center gap-2 pt-0.5">
+              <button
+                type="button"
+                class="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white hover:border-brand-400 px-2.5 py-1 text-[11px] font-medium text-slate-700 cursor-pointer"
+                @click="copyGuideText('edge://extensions', 'url-edge-ext', '已复制 edge://extensions，请粘贴到 Edge 地址栏回车')"
+              >
+                <Check v-if="copied === 'url-edge-ext'" class="w-3.5 h-3.5 text-emerald-600" />
+                <Copy v-else class="w-3.5 h-3.5 text-slate-500" />
+                <span>复制 edge://extensions</span>
+              </button>
+              <button
+                type="button"
+                class="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white hover:border-brand-400 px-2.5 py-1 text-[11px] font-medium text-slate-700 cursor-pointer"
+                @click="copyGuideText('chrome://extensions', 'url-chrome-ext', '已复制 chrome://extensions，请粘贴到 Chrome 地址栏回车')"
+              >
+                <Check v-if="copied === 'url-chrome-ext'" class="w-3.5 h-3.5 text-emerald-600" />
+                <Copy v-else class="w-3.5 h-3.5 text-slate-500" />
+                <span>复制 chrome://extensions</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="rounded-xl border border-slate-200 bg-slate-50/60 p-3.5 space-y-1.5">
+            <div class="font-bold text-slate-900">
+              第 2 步：点击「加载解压缩的扩展 / 加载已解压的扩展程序」
+            </div>
+            <p class="text-slate-600">
+              开启开发人员模式后，点击页面上方出现的 <strong>「加载解压缩的扩展」</strong>（Chrome 为 <strong>「加载已解压的扩展程序」</strong>）按钮。
+            </p>
+          </div>
+
+          <div class="rounded-xl border border-brand-200 bg-brand-50/60 p-3.5 space-y-2">
+            <div class="font-bold text-slate-900">
+              第 3 步：选择刚为您打开的 <code class="font-mono text-brand-700">extension</code> 文件夹
+            </div>
+            <p class="text-slate-700">
+              目录路径已自动复制！您可以在弹出的「选择文件夹」窗口地址栏直接按 <kbd class="rounded border border-slate-300 bg-white px-1.5 py-0.5 font-mono text-[11px]">Ctrl + V</kbd> 粘贴并回车，点「选择文件夹」即安装完成。
+            </p>
+            <div class="flex items-center justify-between gap-2 rounded-lg border border-brand-200 bg-white px-3 py-2">
+              <span class="font-mono text-[11px] text-slate-800 truncate select-all">
+                {{ installGuidePaths.directory || 'extension' }}
+              </span>
+              <button
+                type="button"
+                class="shrink-0 inline-flex items-center gap-1 rounded-lg border border-brand-200 bg-brand-50 hover:bg-brand-100 px-2.5 py-1 text-[11px] font-semibold text-brand-700 cursor-pointer"
+                @click="copyGuideText(installGuidePaths.directory || 'extension', 'guide-cr-dir', '已复制 extension 扩展目录路径')"
+              >
+                <Check v-if="copied === 'guide-cr-dir'" class="w-3.5 h-3.5 text-emerald-600" />
+                <Copy v-else class="w-3.5 h-3.5" />
+                <span>{{ copied === 'guide-cr-dir' ? '已复制路径' : '复制扩展目录路径' }}</span>
+              </button>
+            </div>
+          </div>
+        </template>
+
+        <!-- Firefox 双模式傻瓜指引 -->
+        <template v-else>
+          <div class="rounded-xl border border-amber-200 bg-amber-50/60 p-3.5 space-y-2.5">
+            <div class="font-bold text-slate-900">
+              方式一（推荐 · Firefox ESR / Developer Edition 永久安装）
+            </div>
+            <ol class="list-decimal list-inside space-y-2 text-slate-700">
+              <li>
+                地址栏输入 <code class="rounded bg-white border border-amber-200 px-1.5 py-0.5 font-mono text-slate-900">about:config</code> 回车 → 搜索 <code class="rounded bg-white border border-amber-200 px-1.5 py-0.5 font-mono text-slate-900">xpinstall.signatures.required</code> → 双击设为 <strong>false</strong>。
+                <div class="mt-1.5 flex flex-wrap items-center gap-2 pl-4">
+                  <button
+                    type="button"
+                    class="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white hover:border-amber-400 px-2.5 py-1 text-[11px] font-medium text-slate-700 cursor-pointer"
+                    @click="copyGuideText('about:config', 'ff-about-cfg', '已复制 about:config')"
+                  >
+                    <Check v-if="copied === 'ff-about-cfg'" class="w-3.5 h-3.5 text-emerald-600" />
+                    <Copy v-else class="w-3.5 h-3.5 text-slate-500" />
+                    <span>复制 about:config</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white hover:border-amber-400 px-2.5 py-1 text-[11px] font-medium text-slate-700 cursor-pointer"
+                    @click="copyGuideText('xpinstall.signatures.required', 'ff-xpinstall-key', '已复制 xpinstall.signatures.required')"
+                  >
+                    <Check v-if="copied === 'ff-xpinstall-key'" class="w-3.5 h-3.5 text-emerald-600" />
+                    <Copy v-else class="w-3.5 h-3.5 text-slate-500" />
+                    <span>复制 xpinstall.signatures.required</span>
+                  </button>
+                </div>
+              </li>
+              <li>
+                地址栏输入 <code class="rounded bg-white border border-amber-200 px-1.5 py-0.5 font-mono text-slate-900">about:addons</code> 回车，把刚刚为您打开并高亮定位的 <code class="font-mono font-semibold text-amber-900">aistudio-pg-cookie-sync.xpi</code> 直接拖进火狐页面点击「添加」即可永久安装。
+                <div class="mt-1.5 flex flex-wrap items-center gap-2 pl-4">
+                  <button
+                    type="button"
+                    class="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white hover:border-amber-400 px-2.5 py-1 text-[11px] font-medium text-slate-700 cursor-pointer"
+                    @click="copyGuideText('about:addons', 'ff-about-addons', '已复制 about:addons')"
+                  >
+                    <Check v-if="copied === 'ff-about-addons'" class="w-3.5 h-3.5 text-emerald-600" />
+                    <Copy v-else class="w-3.5 h-3.5 text-slate-500" />
+                    <span>复制 about:addons</span>
+                  </button>
+                </div>
+              </li>
+            </ol>
+          </div>
+
+          <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2">
+            <div class="font-bold text-slate-900">
+              方式二（Firefox 普通正式版临时加载）
+            </div>
+            <p class="text-slate-600">
+              地址栏输入 <code class="rounded bg-white border border-slate-200 px-1.5 py-0.5 font-mono text-slate-900">about:debugging#/runtime/this-firefox</code> 回车 → 点击 <strong>「临时载入附加组件…」</strong> → 选择 <code class="font-mono">extension-firefox</code> 目录下的 <code class="font-mono">.xpi</code> 或 <code class="font-mono">manifest.json</code> 文件即可。
+            </p>
+            <div class="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                class="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white hover:border-brand-400 px-2.5 py-1 text-[11px] font-medium text-slate-700 cursor-pointer"
+                @click="copyGuideText('about:debugging#/runtime/this-firefox', 'ff-about-debug', '已复制 about:debugging#/runtime/this-firefox')"
+              >
+                <Check v-if="copied === 'ff-about-debug'" class="w-3.5 h-3.5 text-emerald-600" />
+                <Copy v-else class="w-3.5 h-3.5 text-slate-500" />
+                <span>复制 about:debugging#/runtime/this-firefox</span>
+              </button>
+            </div>
+            <div class="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2">
+              <span class="font-mono text-[11px] text-slate-800 truncate select-all">
+                {{ installGuidePaths.targetPath || installGuidePaths.directory || 'extension-firefox' }}
+              </span>
+              <button
+                type="button"
+                class="shrink-0 inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 px-2.5 py-1 text-[11px] font-semibold text-slate-700 cursor-pointer"
+                @click="copyGuideText(installGuidePaths.targetPath || installGuidePaths.directory || 'extension-firefox', 'guide-ff-path', '已复制 Firefox 扩展文件路径')"
+              >
+                <Check v-if="copied === 'guide-ff-path'" class="w-3.5 h-3.5 text-emerald-600" />
+                <Copy v-else class="w-3.5 h-3.5" />
+                <span>{{ copied === 'guide-ff-path' ? '已复制路径' : '复制文件路径' }}</span>
+              </button>
+            </div>
+          </div>
+        </template>
+      </div>
+
+      <template #footer>
+        <Button variant="primary" size="sm" @click="installGuideOpen = false">
+          <span>我知道了</span>
+        </Button>
+      </template>
+    </Modal>
   </div>
 </template>

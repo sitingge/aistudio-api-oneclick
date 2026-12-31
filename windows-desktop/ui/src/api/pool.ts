@@ -204,6 +204,27 @@ export const poolApi = {
     )
   },
 
+  openExtensionInstallGuide(
+    browser: 'chromium' | 'firefox',
+  ): Promise<{
+    ok: boolean
+    browser: 'chromium' | 'firefox'
+    directory: string
+    target_path: string
+    xpi_path: string
+  }> {
+    return request<{
+      ok: boolean
+      browser: 'chromium' | 'firefox'
+      directory: string
+      target_path: string
+      xpi_path: string
+    }>('/api/desktop/extension/open-install-guide', {
+      method: 'POST',
+      body: JSON.stringify({ browser }),
+    })
+  },
+
   updateBrowserSetting(payload: {
     profile_key: string
     auto_launch?: boolean
