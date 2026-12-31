@@ -163,30 +163,6 @@ async function launchBrowserPg(profileKey?: string) {
   }
 }
 
-function shouldNotifyBrowserWakeForRenewal(accountId?: string): boolean {
-  if (accountId) {
-    const matchedRow = cookieStatus.value?.rows?.find((r) => r.id === accountId)
-    if (matchedRow && matchedRow.extension_bound === false) {
-      return false
-    }
-    const boundOfflineProf = browsersData.value?.profiles?.some(
-      (p) => !p.connected && p.accounts?.some((a) => a.id === accountId),
-    )
-    const boundOfflineInst = browsersData.value?.instances?.some(
-      (inst) => !inst.connected && inst.accounts?.some((a) => a.id === accountId),
-    )
-    if (boundOfflineProf || boundOfflineInst) return true
-    return !extensionStatus.value?.connected
-  }
-  const anyBoundOfflineProf = browsersData.value?.profiles?.some(
-    (p) => !p.connected && (p.accounts?.length ?? 0) > 0,
-  )
-  const anyBoundOfflineInst = browsersData.value?.instances?.some(
-    (inst) => !inst.connected && (inst.accounts?.length ?? 0) > 0,
-  )
-  return Boolean(!extensionStatus.value?.connected || anyBoundOfflineProf || anyBoundOfflineInst)
-}
-
 async function openInstallGuide(kind: 'chromium' | 'firefox') {
   installGuideKind.value = kind
   openingGuideKind.value = kind
@@ -228,14 +204,6 @@ async function importAllFromBrowsers(opts?: { instanceId?: string; profileKey?: 
   try {
     const instanceId = opts?.instanceId || undefined
     const profileKey = opts?.profileKey || undefined
-    if (profileKey) {
-      const matchedProf = browsersData.value?.profiles?.find((p) => p.profile_key === profileKey)
-      if (!matchedProf?.connected) {
-        toast.info('正在唤醒浏览器同步 Cookie（空白页将停留约 3.5 秒供您确认，随后自动收起至任务栏）...', 5500)
-      }
-    } else if (!extensionStatus.value?.connected) {
-      toast.info('正在唤醒浏览器同步 Cookie（空白页将停留约 3.5 秒供您确认，随后自动收起至任务栏）...', 5500)
-    }
     const res = await poolApi.triggerExtensionSync({
       instance_id: instanceId,
       profile_key: profileKey,
@@ -318,9 +286,6 @@ async function openPgAndSync() {
 
 async function refreshCookiesNow(accountId?: string) {
   loading.value = true
-  if (shouldNotifyBrowserWakeForRenewal(accountId)) {
-    toast.info('正在后台唤醒所属浏览器续期 Cookie（空白页停留约 3.5 秒后自动最小化收起）...', 5500)
-  }
   try {
     await poolApi.refreshCookies(accountId ? [accountId] : undefined)
     await loadAll(false)
@@ -335,9 +300,6 @@ async function refreshCookiesNow(accountId?: string) {
 
 async function browserRefreshOne(accountId: string) {
   loading.value = true
-  if (shouldNotifyBrowserWakeForRenewal(accountId)) {
-    toast.info('正在后台唤醒所属浏览器续期 Cookie（空白页停留约 3.5 秒后自动最小化收起）...', 5500)
-  }
   try {
     const res = await poolApi.browserRefresh(accountId)
     if (res.ok) {
@@ -575,7 +537,7 @@ usePolling(() => void loadAll(false), 15000)
           <Globe class="w-4 h-4 text-brand-600" />
           <h3 class="text-sm font-semibold text-slate-900">已安装扩展的浏览器与配置文件</h3>
           <span class="text-xs text-slate-400">
-            （Edge / Chrome 加载 extension 目录，Firefox 加载 extension-firefox 目录即可多开另一组 10 账号）
+            （导入或续期时若浏览器未运行，会自动打开空白页停留约 3.5 秒后收起至任务栏）
           </span>
         </div>
         <div class="flex flex-wrap items-center gap-2">

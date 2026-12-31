@@ -124,6 +124,8 @@ def test_desktop_ui_removed_server_bloat_and_added_simplified_components() -> No
     cookies_view = (ui_src / "views" / "CookiesView.vue").read_text(encoding="utf-8")
     assert "纯 VPS 无人值守直连续期" not in cookies_view
     assert "setup-linux-browser.sh" not in cookies_view
+    assert "加载 extension-firefox 目录即可多开另一组 10 账号" not in cookies_view
+    assert "会自动打开空白页停留约 3.5 秒后收起至任务栏" in cookies_view
     assert "安装 Chrome/Edge 扩展" in cookies_view
     assert "安装 Firefox 扩展" in cookies_view
 
