@@ -38,31 +38,40 @@ export const useAccountsStore = defineStore('accounts', () => {
     })
   })
 
+  let fetchAllInFlight: Promise<void> | null = null
+
   async function fetchAll() {
-    loading.value = true
-    try {
-      const [accsRes, activeRes] = await Promise.allSettled([
-        accountsApi.list(),
-        accountsApi.getActive(),
-        systemStore.fetchRotation(),
-      ])
-
-      if (accsRes.status === 'fulfilled') {
-        accounts.value = accsRes.value
-      } else {
-        const reasonMsg = accsRes.reason instanceof Error ? accsRes.reason.message : String(accsRes.reason)
-        console.warn('获取账号列表失败，保留当前展示数据:', accsRes.reason)
-        useToastStore().error(`获取账号列表失败: ${reasonMsg}`)
-      }
-
-      if (activeRes.status === 'fulfilled') {
-        activeAccount.value = activeRes.value
-      } else {
-        activeAccount.value = null
-      }
-    } finally {
-      loading.value = false
+    if (fetchAllInFlight) {
+      return fetchAllInFlight
     }
+    loading.value = true
+    fetchAllInFlight = (async () => {
+      try {
+        const [accsRes, activeRes] = await Promise.allSettled([
+          accountsApi.list(),
+          accountsApi.getActive(),
+          systemStore.fetchRotation(),
+        ])
+
+        if (accsRes.status === 'fulfilled') {
+          accounts.value = accsRes.value
+        } else {
+          const reasonMsg = accsRes.reason instanceof Error ? accsRes.reason.message : String(accsRes.reason)
+          console.warn('获取账号列表失败，保留当前展示数据:', accsRes.reason)
+          useToastStore().error(`获取账号列表失败: ${reasonMsg}`)
+        }
+
+        if (activeRes.status === 'fulfilled') {
+          activeAccount.value = activeRes.value
+        } else {
+          activeAccount.value = null
+        }
+      } finally {
+        loading.value = false
+        fetchAllInFlight = null
+      }
+    })()
+    return fetchAllInFlight
   }
 
   async function fetchPresets() {

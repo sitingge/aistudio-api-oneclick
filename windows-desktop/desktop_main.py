@@ -98,6 +98,7 @@ _MAX_SHARED_PREF_READ_BYTES = 16 * 1024 * 1024
 _INSTANCE_ID_SCAN_RE = re.compile(r"br_[0-9a-f]{8,24}")
 
 # Saved original upstream callables so install_desktop_hooks() is 100% idempotent
+_ORIG_APP_IS_AUTH_NOISE: Any = None
 _ORIG_EXT_IS_CONNECTED: Any = None
 _ORIG_EXT_GET_CONNECTED_INSTANCES: Any = None
 _ORIG_EXT_GET_STATUS: Any = None
@@ -105,6 +106,20 @@ _ORIG_EXT_DISCOVER_PROFILES: Any = None
 _ORIG_EXT_REQUEST_REFRESH: Any = None
 _ORIG_CK_REFRESH_ALL: Any = None
 _ORIG_CK_SILENT_LOOP: Any = None
+
+_NO_ACTIVE_ACCOUNT_ERROR_INTERVAL_SECONDS = 60.0
+_NO_ACTIVE_ACCOUNT_PATHS: frozenset[str] = frozenset(
+    {"/api/accounts/active", "/accounts/active"}
+)
+_no_active_account_lock = threading.Lock()
+_last_no_active_account_error_at: float | None = None
+
+
+def reset_no_active_account_error_throttle() -> None:
+    """Reset the 60-second '/api/accounts/active' 404 error log throttle state."""
+    global _last_no_active_account_error_at
+    with _no_active_account_lock:
+        _last_no_active_account_error_at = None
 
 
 class _PROCESSENTRY32W(ctypes.Structure):
@@ -391,10 +406,10 @@ def _start_browser_minimize_watcher(
     ).start()
 
 
-def _get_visible_chromium_window_families(
+def _get_open_browser_window_families(
     pids_by_family: dict[str, set[int]] | None,
 ) -> set[str] | None:
-    """Return Chromium families (edge/chrome/chromium) that own >=1 visible top-level window.
+    """Return browser families (firefox/edge/chrome/chromium) that own >=1 open top-level window.
 
     Minimized taskbar windows still have ``IsWindowVisible == True`` in Win32, whereas a
     windowless Windows 11 Edge 'Startup Boost' background stub has zero visible windows.
@@ -406,11 +421,14 @@ def _get_visible_chromium_window_families(
     ):
         return None
     try:
-        pid_to_fam: dict[int, str] = {}
+        chromium_pid_to_fam: dict[int, str] = {}
         for fam in ("edge", "chrome", "chromium"):
             for pid in pids_by_family.get(fam, ()):
-                pid_to_fam[pid] = fam
-        if not pid_to_fam:
+                chromium_pid_to_fam[pid] = fam
+        firefox_pids: set[int] = set(pids_by_family.get(
+            "firefox", ()
+        ))
+        if not chromium_pid_to_fam and not firefox_pids:
             return set()
 
         user32 = ctypes.windll.user32
@@ -422,18 +440,36 @@ def _get_visible_chromium_window_families(
             if not user32.IsWindowVisible(hwnd):
                 return True
             length = user32.GetClassNameW(hwnd, cls_buf, 64)
-            if length > 0 and cls_buf.value == "Chrome_WidgetWin_1":
+            if length <= 0:
+                return True
+            cls_name = cls_buf.value
+            if cls_name == "Chrome_WidgetWin_1" and chromium_pid_to_fam:
                 win_pid = wintypes.DWORD(0)
                 user32.GetWindowThreadProcessId(hwnd, ctypes.byref(win_pid))
-                fam = pid_to_fam.get(int(win_pid.value))
+                fam = chromium_pid_to_fam.get(int(win_pid.value))
                 if fam:
                     vis_families.add(fam)
+            elif cls_name == "MozillaWindowClass" and firefox_pids:
+                win_pid = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(win_pid))
+                if int(win_pid.value) in firefox_pids:
+                    vis_families.add("firefox")
             return True
 
         user32.EnumWindows(WNDENUMPROC(_cb), 0)
         return vis_families
     except Exception:
         return None
+
+
+def _get_visible_chromium_window_families(
+    pids_by_family: dict[str, set[int]] | None,
+) -> set[str] | None:
+    """Return Chromium families (edge/chrome/chromium) that own >=1 visible top-level window."""
+    open_fams = _get_open_browser_window_families(pids_by_family)
+    if open_fams is None:
+        return None
+    return open_fams & {"edge", "chrome", "chromium"}
 
 
 def sync_live_extension_process_state() -> set[str] | None:
@@ -1029,6 +1065,48 @@ def _install_local_admin_guard(app_mod: Any) -> None:
     app_mod._announce_admin_password = _desktop_announce_admin_password
 
 
+def _install_error_noise_throttle(app_mod: Any) -> None:
+    """Rate-limit '/api/accounts/active' 404 ('没有活跃账号') error records to at most once per 60s."""
+    global _ORIG_APP_IS_AUTH_NOISE
+
+    if _ORIG_APP_IS_AUTH_NOISE is None or not getattr(
+        app_mod._is_auth_noise, "_is_desktop_hook", False
+    ):
+        _ORIG_APP_IS_AUTH_NOISE = app_mod._is_auth_noise
+
+    orig_is_auth_noise = _ORIG_APP_IS_AUTH_NOISE
+
+    def _desktop_is_auth_noise(request: Request, status: int) -> bool:
+        global _last_no_active_account_error_at
+
+        norm_path = (request.url.path or "").rstrip("/")
+        if norm_path in _NO_ACTIVE_ACCOUNT_PATHS:
+            if status < 400:
+                with _no_active_account_lock:
+                    _last_no_active_account_error_at = None
+                return False
+            if status == 404:
+                cached = getattr(request.state, "_desktop_no_active_noise", None)
+                if cached is not None:
+                    return bool(cached)
+                with _no_active_account_lock:
+                    now = time.monotonic()
+                    is_noisy = (
+                        _last_no_active_account_error_at is not None
+                        and (now - _last_no_active_account_error_at)
+                        < _NO_ACTIVE_ACCOUNT_ERROR_INTERVAL_SECONDS
+                    )
+                    if not is_noisy:
+                        _last_no_active_account_error_at = now
+                request.state._desktop_no_active_noise = is_noisy
+                return is_noisy
+
+        return bool(orig_is_auth_noise(request, status))
+
+    setattr(_desktop_is_auth_noise, "_is_desktop_hook", True)
+    app_mod._is_auth_noise = _desktop_is_auth_noise
+
+
 def launch_extension_browsers_silently(
     *,
     profile_key: str | None = None,
@@ -1103,7 +1181,11 @@ def launch_extension_browsers_silently(
                     )
 
     launched: list[dict[str, Any]] = []
+    already_open: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
+    open_window_families = _get_open_browser_window_families(
+        _get_pids_by_browser_family()
+    )
 
     for prof in target_profiles:
         pkey = str(prof.get("profile_key") or "")
@@ -1136,6 +1218,20 @@ def launch_extension_browsers_silently(
                     "error": f"未找到指定浏览器（{preferred_browser or '未知'}）可执行文件",
                 }
             )
+            continue
+
+        # Never spawn a second blank browser window if this browser already has an open window!
+        if open_window_families is not None and actual_family in open_window_families:
+            already_open.append(
+                {
+                    "profile_key": pkey,
+                    "browser_family": actual_family,
+                    "profile_dir": safe_profile,
+                    "reason": "window_already_open",
+                }
+            )
+            if pkey and pkey not in skipped:
+                skipped.append(pkey)
             continue
 
         popen_kwargs: dict[str, Any] = {
@@ -1196,6 +1292,7 @@ def launch_extension_browsers_silently(
         "ok": True,
         "silent": True,
         "launched": launched,
+        "already_open": already_open,
         "skipped": skipped,
         "total_profiles": len(profiles),
     }
@@ -1334,16 +1431,21 @@ async def ensure_browsers_awake_for_extension(
             for item in (launch_res.get("launched") or [])
             if isinstance(item, dict) and item.get("ok")
         ]
-        if launched_items:
+        already_open_items = [
+            item
+            for item in (launch_res.get("already_open") or [])
+            if isinstance(item, dict)
+        ]
+        if launched_items or already_open_items:
             expected = {
                 extension_bridge._normalize_browser_family(item.get("browser_family"))
-                for item in launched_items
+                for item in (launched_items or already_open_items)
                 if item.get("browser_family")
             }
             await _wait_for_launched_extensions_ready(
                 expected_families=expected,
                 instance_id=clean_iid,
-                wait_seconds=wait_seconds,
+                wait_seconds=wait_seconds if launched_items else min(wait_seconds, 6.0),
             )
             _expire_superseded_in_memory_instances()
 
@@ -1428,16 +1530,21 @@ async def ensure_browsers_awake_for_extension(
             for item in (launch_res.get("launched") or [])
             if isinstance(item, dict) and item.get("ok")
         ]
-        if launched_items:
+        already_open_items = [
+            item
+            for item in (launch_res.get("already_open") or [])
+            if isinstance(item, dict)
+        ]
+        if launched_items or already_open_items:
             expected = {
                 extension_bridge._normalize_browser_family(item.get("browser_family"))
-                for item in launched_items
+                for item in (launched_items or already_open_items)
                 if item.get("browser_family")
             }
             await _wait_for_launched_extensions_ready(
                 expected_families=expected,
                 instance_id=clean_iid,
-                wait_seconds=wait_seconds,
+                wait_seconds=wait_seconds if launched_items else min(wait_seconds, 6.0),
             )
             _expire_superseded_in_memory_instances()
 
@@ -1551,16 +1658,21 @@ async def ensure_browsers_awake_for_extension(
         for item in (launch_res.get("launched") or [])
         if isinstance(item, dict) and item.get("ok")
     ]
-    if launched_items:
+    already_open_items = [
+        item
+        for item in (launch_res.get("already_open") or [])
+        if isinstance(item, dict)
+    ]
+    if launched_items or already_open_items:
         expected = {
             extension_bridge._normalize_browser_family(item.get("browser_family"))
-            for item in launched_items
+            for item in (launched_items or already_open_items)
             if item.get("browser_family")
         }
         await _wait_for_launched_extensions_ready(
             expected_families=expected,
             instance_id=None,
-            wait_seconds=wait_seconds,
+            wait_seconds=wait_seconds if launched_items else min(wait_seconds, 6.0),
         )
         _expire_superseded_in_memory_instances()
     return None
@@ -2029,6 +2141,7 @@ def install_desktop_hooks(
     import aistudio_api.api.app as app_mod
 
     _install_local_admin_guard(app_mod)
+    _install_error_noise_throttle(app_mod)
     _install_extension_and_keepalive_hooks()
     _mount_desktop_static(app_mod, static_dir_override=static_dir_override)
     _register_desktop_routes(app_mod)

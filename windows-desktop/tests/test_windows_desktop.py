@@ -132,6 +132,19 @@ def test_desktop_ui_removed_server_bloat_and_added_simplified_components() -> No
     diagnostics_view = (ui_src / "views" / "DiagnosticsView.vue").read_text(encoding="utf-8")
     assert "拦截 / 通过记录" not in diagnostics_view
 
+    accounts_store = (ui_src / "stores" / "accounts.ts").read_text(encoding="utf-8")
+    assert "fetchAllInFlight" in accounts_store
+
+    main_form_cs = (DESKTOP_DIR / "MainForm.cs").read_text(encoding="utf-8")
+    assert "关闭窗口时" in main_form_cs
+    assert "最小化到托盘" in main_form_cs
+    assert "直接退出程序" in main_form_cs
+    assert "desktop_shell_prefs.json" in main_form_cs
+
+    launcher_cs = (DESKTOP_DIR / "BrowserSilentLauncher.cs").read_text(encoding="utf-8")
+    assert "HasOpenBrowserWindow" in launcher_cs
+    assert "already_open" in launcher_cs
+
 
 # ---------------------------------------------------------------------------
 # 3. desktop_main.py Hook Tests
@@ -178,6 +191,7 @@ async def test_desktop_main_hooks_update_check_and_localhost_only_admin(
     orig_static_dir = getattr(app_module, "static_dir", None)
     orig_index_html_path = getattr(app_module, "index_html_path", None)
     orig_announce = getattr(app_module, "_announce_admin_password", None)
+    orig_is_auth_noise = getattr(app_module, "_is_auth_noise", None)
     orig_is_web_auth_enabled = admin_access.is_web_auth_enabled
     orig_get_web_auth_source = admin_access.get_web_auth_source
     orig_is_admin_config_locked = admin_access.is_admin_config_locked
@@ -298,6 +312,8 @@ async def test_desktop_main_hooks_update_check_and_localhost_only_admin(
             app_module.index_html_path = orig_index_html_path
         if orig_announce is not None:
             app_module._announce_admin_password = orig_announce
+        if orig_is_auth_noise is not None:
+            app_module._is_auth_noise = orig_is_auth_noise
         app_module.app.router.routes[:] = orig_app_routes
         app_module.app.openapi_schema = None
         if prev_desktop_shell is None:
@@ -336,6 +352,7 @@ async def test_manual_delete_offline_empty_instance_and_closed_browser_auto_wake
 
     orig_dep_eval = dependencies.evaluate_admin_access
     orig_app_routes = list(app_module.app.router.routes)
+    orig_is_auth_noise = app_module._is_auth_noise
     orig_is_web_auth_enabled = admin_access.is_web_auth_enabled
     orig_get_web_auth_source = admin_access.get_web_auth_source
     orig_is_admin_config_locked = admin_access.is_admin_config_locked
@@ -502,6 +519,7 @@ async def test_manual_delete_offline_empty_instance_and_closed_browser_auto_wake
         extension_bridge.request_refresh = orig_ext_request_refresh
         cookie_keepalive.refresh_all = orig_ck_refresh_all
         cookie_keepalive.silent_browser_keepalive_loop = orig_ck_silent_loop
+        app_module._is_auth_noise = orig_is_auth_noise
         app_module.app.router.routes[:] = orig_app_routes
         app_module.app.openapi_schema = None
         os.chdir(prev_cwd)
@@ -536,6 +554,7 @@ async def test_edge_profile_discovery_and_strict_browser_wakeup_isolation(
 
     orig_dep_eval = dependencies.evaluate_admin_access
     orig_app_routes = list(app_module.app.router.routes)
+    orig_is_auth_noise = app_module._is_auth_noise
     orig_is_web_auth_enabled = admin_access.is_web_auth_enabled
     orig_get_web_auth_source = admin_access.get_web_auth_source
     orig_is_admin_config_locked = admin_access.is_admin_config_locked
@@ -725,6 +744,24 @@ async def test_edge_profile_discovery_and_strict_browser_wakeup_isolation(
                 "about:blank",
             ]
         ]
+
+        # 5) Browser ALREADY has an open top-level window (even if extension temporarily offline) ->
+        # MUST NOT spawn a duplicate about:blank window!
+        extension_bridge._instances["br_edge_acc1"]["last_seen_at"] = 0.0
+        spawned_cmds.clear()
+        monkeypatch.setattr(
+            desktop_mod,
+            "_get_open_browser_window_families",
+            lambda _pids: {"edge"},
+        )
+        already_open_res = desktop_mod.launch_extension_browsers_silently(
+            profile_key="edge:Default"
+        )
+        assert already_open_res["ok"] is True
+        assert already_open_res["launched"] == []
+        assert len(already_open_res["already_open"]) == 1
+        assert already_open_res["already_open"][0]["browser_family"] == "edge"
+        assert spawned_cmds == []
     finally:
         extension_bridge._instances.clear()
         extension_bridge._instances.update(orig_instances)
@@ -742,6 +779,7 @@ async def test_edge_profile_discovery_and_strict_browser_wakeup_isolation(
         extension_bridge.request_refresh = orig_ext_request_refresh
         cookie_keepalive.refresh_all = orig_ck_refresh_all
         cookie_keepalive.silent_browser_keepalive_loop = orig_ck_silent_loop
+        app_module._is_auth_noise = orig_is_auth_noise
         app_module.app.router.routes[:] = orig_app_routes
         app_module.app.openapi_schema = None
         os.chdir(prev_cwd)
@@ -749,7 +787,129 @@ async def test_edge_profile_discovery_and_strict_browser_wakeup_isolation(
 
 
 # ---------------------------------------------------------------------------
-# 4. Bundler (package_windows_desktop.py) Synthetic Archive Test
+# 4. 1-Minute Rate Limit for '/api/accounts/active' 404 Error Logging
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_no_active_account_404_error_throttled_to_once_per_minute(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify '/api/accounts/active' 404 logs into error_log at most once every 60 seconds."""
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text("api_keys: []\n", encoding="utf-8")
+    data_dir = tmp_path / "data"
+    (data_dir / "accounts").mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setenv("AISTUDIO_CONFIG_FILE", str(config_file))
+    monkeypatch.setenv("AISTUDIO_DATA_DIR", str(data_dir))
+    monkeypatch.delenv("AISTUDIO_WEB_PASSWORD", raising=False)
+
+    from aistudio_api.api import app as app_module, dependencies
+    from aistudio_api.api.state import runtime_state
+    from aistudio_api.application import account_service as acc_svc_mod
+    from aistudio_api.application import admin_access, cookie_keepalive
+    from aistudio_api.infrastructure.account.account_store import AccountStore
+    from aistudio_api.infrastructure.browser import extension_bridge
+    from aistudio_api.infrastructure.gateway import model_defaults
+    from aistudio_api.infrastructure.utils import activity_log, error_log
+
+    monkeypatch.setattr(activity_log, "_TEST_PEER_NAMES", frozenset())
+    model_defaults.invalidate_config_cache()
+
+    orig_dep_eval = dependencies.evaluate_admin_access
+    orig_app_routes = list(app_module.app.router.routes)
+    orig_is_auth_noise = app_module._is_auth_noise
+    orig_is_web_auth_enabled = admin_access.is_web_auth_enabled
+    orig_get_web_auth_source = admin_access.get_web_auth_source
+    orig_is_admin_config_locked = admin_access.is_admin_config_locked
+    orig_ensure_initial_password = admin_access.ensure_initial_password
+    orig_ext_is_connected = extension_bridge.is_connected
+    orig_ext_get_connected = extension_bridge.get_connected_instances
+    orig_ext_get_status = extension_bridge.get_status
+    orig_ext_discover = extension_bridge.discover_extension_profiles
+    orig_ext_request_refresh = extension_bridge.request_refresh
+    orig_ck_refresh_all = cookie_keepalive.refresh_all
+    orig_ck_silent_loop = cookie_keepalive.silent_browser_keepalive_loop
+    orig_account_service = runtime_state.account_service
+    prev_cwd = Path.cwd()
+
+    try:
+        store = AccountStore(data_dir / "accounts")
+        runtime_state.account_service = acc_svc_mod.AccountService(store)
+        error_log.clear_errors()
+
+        desktop_mod = _load_module_from_path(
+            "windows_desktop_main_throttle_test",
+            DESKTOP_DIR / "desktop_main.py",
+        )
+        desktop_mod.install_desktop_hooks()
+        desktop_mod.reset_no_active_account_error_throttle()
+
+        fake_clock = [1000.0]
+        monkeypatch.setattr(desktop_mod.time, "monotonic", lambda: fake_clock[0])
+
+        local_transport = httpx.ASGITransport(
+            app=app_module.app, client=("127.0.0.1", 50000)
+        )
+        async with httpx.AsyncClient(
+            transport=local_transport,
+            base_url="http://127.0.0.1:8080",
+            headers={"accept": "application/json"},
+        ) as local_client:
+            # 6 rapid polls within the first 60s -> all return HTTP 404, but ONLY 1 error is persisted!
+            for offset in (0.0, 0.0, 8.0, 15.0, 30.0, 59.0):
+                fake_clock[0] = 1000.0 + offset
+                resp = await local_client.get("/api/accounts/active")
+                assert resp.status_code == 404
+
+            errs_first_min = [
+                e
+                for e in error_log.list_errors(limit=50)
+                if e.get("path") == "/api/accounts/active"
+            ]
+            assert len(errs_first_min) == 1
+
+            # Advance past 60 seconds -> exactly 1 new reminder error is recorded for the next minute
+            fake_clock[0] = 1000.0 + 61.0
+            resp_next_min = await local_client.get("/api/accounts/active")
+            assert resp_next_min.status_code == 404
+
+            fake_clock[0] = 1000.0 + 75.0
+            resp_next_min_dup = await local_client.get("/api/accounts/active")
+            assert resp_next_min_dup.status_code == 404
+
+            errs_second_min = [
+                e
+                for e in error_log.list_errors(limit=50)
+                if e.get("path") == "/api/accounts/active"
+            ]
+            assert len(errs_second_min) == 2
+    finally:
+        error_log.clear_errors()
+        runtime_state.account_service = orig_account_service
+        dependencies.evaluate_admin_access = orig_dep_eval
+        admin_access.is_web_auth_enabled = orig_is_web_auth_enabled
+        admin_access.get_web_auth_source = orig_get_web_auth_source
+        admin_access.is_admin_config_locked = orig_is_admin_config_locked
+        admin_access.ensure_initial_password = orig_ensure_initial_password
+        extension_bridge.is_connected = orig_ext_is_connected
+        extension_bridge.get_connected_instances = orig_ext_get_connected
+        extension_bridge.get_status = orig_ext_get_status
+        extension_bridge.discover_extension_profiles = orig_ext_discover
+        extension_bridge.request_refresh = orig_ext_request_refresh
+        cookie_keepalive.refresh_all = orig_ck_refresh_all
+        cookie_keepalive.silent_browser_keepalive_loop = orig_ck_silent_loop
+        app_module._is_auth_noise = orig_is_auth_noise
+        app_module.app.router.routes[:] = orig_app_routes
+        app_module.app.openapi_schema = None
+        os.chdir(prev_cwd)
+        model_defaults.invalidate_config_cache()
+
+
+# ---------------------------------------------------------------------------
+# 5. Bundler (package_windows_desktop.py) Synthetic Archive Test
 # ---------------------------------------------------------------------------
 
 

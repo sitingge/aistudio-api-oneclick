@@ -67,8 +67,11 @@ namespace AiStudioPgProxy {
 
         private ToolStripMenuItem trayAutoStartEnableItem;
         private ToolStripMenuItem trayAutoStartDisableItem;
+        private ToolStripMenuItem trayCloseToTrayItem;
+        private ToolStripMenuItem trayCloseExitAppItem;
 
         private bool allowVisible;
+        private bool closeToTrayEnabled = true;
         private bool isLightTheme;
         private bool webViewInitialized;
         private bool webViewInitializing;
@@ -121,6 +124,7 @@ namespace AiStudioPgProxy {
             supervisor.GatewayReady += OnSupervisorGatewayReady;
             supervisor.HotRestartRequested += OnSupervisorHotRestartRequested;
 
+            closeToTrayEnabled = LoadCloseToTrayPreference();
             InitializeTray();
             RegisterSingleInstanceShowSignal();
             SystemEvents.UserPreferenceChanged += OnSystemUserPreferenceChanged;
@@ -903,6 +907,23 @@ namespace AiStudioPgProxy {
                 trayAutoStartDisableItem
             });
 
+            var closeActionSubmenu = new ToolStripMenuItem("关闭窗口时");
+
+            trayCloseToTrayItem = new ToolStripMenuItem("最小化到托盘") {
+                Checked = closeToTrayEnabled
+            };
+            trayCloseToTrayItem.Click += delegate { SetCloseToTrayEnabled(true); };
+
+            trayCloseExitAppItem = new ToolStripMenuItem("直接退出程序") {
+                Checked = !closeToTrayEnabled
+            };
+            trayCloseExitAppItem.Click += delegate { SetCloseToTrayEnabled(false); };
+
+            closeActionSubmenu.DropDownItems.AddRange(new ToolStripItem[] {
+                trayCloseToTrayItem,
+                trayCloseExitAppItem
+            });
+
             var createDesktopShortcutItem = new ToolStripMenuItem("创建桌面快捷方式");
             createDesktopShortcutItem.Click += delegate { CreateDesktopShortcut(); };
 
@@ -912,6 +933,7 @@ namespace AiStudioPgProxy {
             trayMenu.Items.AddRange(new ToolStripItem[] {
                 openConsoleItem,
                 autoStartSubmenu,
+                closeActionSubmenu,
                 createDesktopShortcutItem,
                 new ToolStripSeparator(),
                 exitAppItem
@@ -919,6 +941,7 @@ namespace AiStudioPgProxy {
 
             trayMenu.Opening += delegate {
                 RefreshAutoStartMenuChecks();
+                RefreshCloseBehaviorMenuChecks();
             };
 
             trayIcon = new NotifyIcon {
@@ -1126,6 +1149,60 @@ namespace AiStudioPgProxy {
             }
         }
 
+        private string GetDesktopShellPrefsPath() {
+            return Path.Combine(dataDir, "desktop_shell_prefs.json");
+        }
+
+        private bool LoadCloseToTrayPreference() {
+            try {
+                string path = GetDesktopShellPrefsPath();
+                if (!File.Exists(path)) return true;
+                string raw = File.ReadAllText(path, Encoding.UTF8);
+                if (string.IsNullOrWhiteSpace(raw)) return true;
+                var dict = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(raw);
+                object val;
+                if (dict != null && dict.TryGetValue("close_to_tray", out val) && val != null) {
+                    return Convert.ToBoolean(val, CultureInfo.InvariantCulture);
+                }
+            } catch (Exception) {}
+            return true;
+        }
+
+        private void SaveCloseToTrayPreference(bool wantCloseToTray) {
+            Directory.CreateDirectory(dataDir);
+            string path = GetDesktopShellPrefsPath();
+            var dict = new Dictionary<string, object> {
+                { "close_to_tray", wantCloseToTray }
+            };
+            string json = new JavaScriptSerializer().Serialize(dict);
+            File.WriteAllText(path, json, new UTF8Encoding(false));
+        }
+
+        private void RefreshCloseBehaviorMenuChecks() {
+            if (trayCloseToTrayItem != null) {
+                trayCloseToTrayItem.Checked = closeToTrayEnabled;
+            }
+            if (trayCloseExitAppItem != null) {
+                trayCloseExitAppItem.Checked = !closeToTrayEnabled;
+            }
+        }
+
+        private void SetCloseToTrayEnabled(bool wantCloseToTray) {
+            closeToTrayEnabled = wantCloseToTray;
+            try {
+                SaveCloseToTrayPreference(wantCloseToTray);
+                if (wantCloseToTray) {
+                    ShowTrayBalloon(AppTitle, "已设置关闭窗口时：最小化到系统托盘后台运行。", ToolTipIcon.Info);
+                } else {
+                    ShowTrayBalloon(AppTitle, "已设置关闭窗口时：直接退出程序并关闭反代服务。", ToolTipIcon.Info);
+                }
+            } catch (Exception ex) {
+                MessageBox.Show(this, "保存关闭窗口行为设置失败：" + ex.Message, AppTitle, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            } finally {
+                RefreshCloseBehaviorMenuChecks();
+            }
+        }
+
         private void CreateDesktopShortcut() {
             try {
                 string desktopDir = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
@@ -1229,7 +1306,7 @@ namespace AiStudioPgProxy {
                 shownMinimizeBalloonOnce = true;
                 ShowTrayBalloon(
                     AppTitle + " 仍在后台运行",
-                    "网关服务继续在后台提供 API 接口，双击托盘图标可随时恢复主控制台；如需完全退出请右键托盘选择「退出程序」。",
+                    "网关服务继续在后台提供 API 接口，双击托盘图标可恢复主窗口；右键托盘图标可在「关闭窗口时」切换为直接退出。",
                     ToolTipIcon.Info);
             }
         }
@@ -1260,8 +1337,17 @@ namespace AiStudioPgProxy {
 
         private void OnFormClosing(object sender, FormClosingEventArgs e) {
             if (!explicitExit && e.CloseReason == CloseReason.UserClosing) {
+                if (closeToTrayEnabled) {
+                    e.Cancel = true;
+                    HideToTray(true);
+                    return;
+                }
                 e.Cancel = true;
-                HideToTray(true);
+                if (!exitInProgress) {
+                    BeginInvoke(new Action(async delegate {
+                        await PerformExplicitExitAsync();
+                    }));
+                }
                 return;
             }
 

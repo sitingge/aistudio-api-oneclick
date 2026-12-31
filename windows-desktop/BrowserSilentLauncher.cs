@@ -172,8 +172,9 @@ namespace AiStudioPgProxy {
                         return true;
                     }
                     int skippedCount = CountListItems(dict, "skipped");
-                    if (skippedCount > 0) {
-                        // All installed profiles were explicitly disabled by the user in Web UI.
+                    int alreadyOpenCount = CountListItems(dict, "already_open");
+                    if (skippedCount > 0 || alreadyOpenCount > 0) {
+                        // All installed profiles were either intentionally disabled or already have an open window.
                         return true;
                     }
                     return false;
@@ -205,6 +206,9 @@ namespace AiStudioPgProxy {
                     string expectedProc = isFirefox
                         ? "firefox"
                         : (string.Equals(prof.BrowserFamily, "edge", StringComparison.OrdinalIgnoreCase) ? "msedge" : "chrome");
+                    if (HasOpenBrowserWindow(winClass, expectedProc)) {
+                        continue;
+                    }
                     HashSet<IntPtr> preBrowserWindows = SnapshotBrowserWindows(winClass);
                     string args;
                     if (isFirefox) {
@@ -584,6 +588,42 @@ namespace AiStudioPgProxy {
             using (var sr = new StreamReader(fs, Encoding.UTF8, true)) {
                 return sr.ReadToEnd();
             }
+        }
+
+        private static bool HasOpenBrowserWindow(string windowClass, string expectedProcessName) {
+            var matchingPids = new HashSet<uint>();
+            try {
+                Process[] procs = Process.GetProcessesByName(expectedProcessName);
+                for (int i = 0; i < procs.Length; i++) {
+                    try { matchingPids.Add((uint)procs[i].Id); } catch (Exception) {}
+                    finally { try { procs[i].Dispose(); } catch (Exception) {} }
+                }
+            } catch (Exception) {}
+
+            if (matchingPids.Count == 0) {
+                return false;
+            }
+
+            bool found = false;
+            try {
+                EnumWindows(delegate(IntPtr hWnd, IntPtr lParam) {
+                    if (!IsWindowVisible(hWnd)) {
+                        return true;
+                    }
+                    var sb = new StringBuilder(64);
+                    if (GetClassName(hWnd, sb, sb.Capacity) > 0 &&
+                        string.Equals(sb.ToString(), windowClass, StringComparison.Ordinal)) {
+                        uint winPid;
+                        GetWindowThreadProcessId(hWnd, out winPid);
+                        if (matchingPids.Contains(winPid)) {
+                            found = true;
+                            return false;
+                        }
+                    }
+                    return true;
+                }, IntPtr.Zero);
+            } catch (Exception) {}
+            return found;
         }
 
         private static HashSet<IntPtr> SnapshotBrowserWindows(string windowClass) {
