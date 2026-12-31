@@ -41,6 +41,9 @@ namespace AiStudioPgProxy {
         [DllImport("user32.dll")]
         private static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
 
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
         private sealed class DiscoveredBrowserProfile {
             public string ProfileKey;
             public string BrowserFamily;
@@ -198,26 +201,31 @@ namespace AiStudioPgProxy {
 
                 try {
                     bool isFirefox = string.Equals(prof.BrowserFamily, "firefox", StringComparison.OrdinalIgnoreCase);
-                    HashSet<IntPtr> preFirefoxWindows = isFirefox ? SnapshotMozillaWindows() : null;
+                    string winClass = isFirefox ? "MozillaWindowClass" : "Chrome_WidgetWin_1";
+                    string expectedProc = isFirefox
+                        ? "firefox"
+                        : (string.Equals(prof.BrowserFamily, "edge", StringComparison.OrdinalIgnoreCase) ? "msedge" : "chrome");
+                    HashSet<IntPtr> preBrowserWindows = SnapshotBrowserWindows(winClass);
                     string args;
                     if (isFirefox) {
                         // Launch Firefox profile with NO URL so zero unwanted AI Studio tabs open.
                         args = "-P \"" + prof.ProfileDirOrName + "\"";
                     } else {
-                        // Launch Edge/Chrome completely windowless in the background with NO URL!
-                        args = "--profile-directory=\"" + prof.ProfileDirOrName + "\" --no-startup-window";
+                        // Upstream MV3 extension/manifest.json has no "background" permission, so
+                        // "--no-startup-window" exits immediately; launch a minimized blank window instead.
+                        args = "--profile-directory=\"" + prof.ProfileDirOrName + "\" --new-window about:blank";
                     }
 
                     var psi = new ProcessStartInfo {
                         FileName = prof.ExecutablePath,
                         Arguments = args,
                         UseShellExecute = false,
-                        CreateNoWindow = !isFirefox,
-                        WindowStyle = isFirefox ? ProcessWindowStyle.Minimized : ProcessWindowStyle.Hidden
+                        CreateNoWindow = false,
+                        WindowStyle = ProcessWindowStyle.Minimized
                     };
                     using (Process.Start(psi)) {}
-                    if (isFirefox && preFirefoxWindows != null) {
-                        Task.Run(() => MinimizeNewFirefoxWindowsAsync(preFirefoxWindows));
+                    if (preBrowserWindows != null) {
+                        Task.Run(() => MinimizeNewBrowserWindowsAsync(preBrowserWindows, winClass, expectedProc));
                     }
                     launchedLabels.Add(prof.BrowserDisplayName + " (" + prof.ProfileDirOrName + ")");
                 } catch (Exception) {}
@@ -578,13 +586,13 @@ namespace AiStudioPgProxy {
             }
         }
 
-        private static HashSet<IntPtr> SnapshotMozillaWindows() {
+        private static HashSet<IntPtr> SnapshotBrowserWindows(string windowClass) {
             var set = new HashSet<IntPtr>();
             try {
                 EnumWindows(delegate(IntPtr hWnd, IntPtr lParam) {
                     var sb = new StringBuilder(64);
                     if (GetClassName(hWnd, sb, sb.Capacity) > 0 &&
-                        string.Equals(sb.ToString(), "MozillaWindowClass", StringComparison.Ordinal)) {
+                        string.Equals(sb.ToString(), windowClass, StringComparison.Ordinal)) {
                         set.Add(hWnd);
                     }
                     return true;
@@ -593,12 +601,22 @@ namespace AiStudioPgProxy {
             return set;
         }
 
-        private static async Task MinimizeNewFirefoxWindowsAsync(HashSet<IntPtr> preExisting) {
+        private static async Task MinimizeNewBrowserWindowsAsync(HashSet<IntPtr> preExisting, string windowClass, string expectedProcessName) {
             try {
-                DateTime deadline = DateTime.UtcNow.AddSeconds(5.0);
+                DateTime deadline = DateTime.UtcNow.AddSeconds(5.5);
                 DateTime firstMinimizedAt = DateTime.MinValue;
                 while (DateTime.UtcNow < deadline) {
-                    await Task.Delay(60).ConfigureAwait(false);
+                    await Task.Delay(50).ConfigureAwait(false);
+                    var matchingPids = new HashSet<uint>();
+                    try {
+                        Process[] procs = Process.GetProcessesByName(expectedProcessName);
+                        for (int i = 0; i < procs.Length; i++) {
+                            try { matchingPids.Add((uint)procs[i].Id); } catch (Exception) {}
+                            finally { try { procs[i].Dispose(); } catch (Exception) {} }
+                        }
+                    } catch (Exception) {}
+                    if (matchingPids.Count == 0) continue;
+
                     bool sawTarget = false;
                     EnumWindows(delegate(IntPtr hWnd, IntPtr lParam) {
                         if (preExisting.Contains(hWnd) || !IsWindowVisible(hWnd)) {
@@ -606,7 +624,12 @@ namespace AiStudioPgProxy {
                         }
                         var sb = new StringBuilder(64);
                         if (GetClassName(hWnd, sb, sb.Capacity) > 0 &&
-                            string.Equals(sb.ToString(), "MozillaWindowClass", StringComparison.Ordinal)) {
+                            string.Equals(sb.ToString(), windowClass, StringComparison.Ordinal)) {
+                            uint winPid;
+                            GetWindowThreadProcessId(hWnd, out winPid);
+                            if (!matchingPids.Contains(winPid)) {
+                                return true;
+                            }
                             sawTarget = true;
                             if (!IsIconic(hWnd)) {
                                 ShowWindowAsync(hWnd, SwMinimize);

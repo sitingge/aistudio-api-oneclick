@@ -245,90 +245,8 @@ def _read_chromium_profile_instance_ids_shared(
     return found
 
 
-def _snapshot_mozilla_hwnds() -> set[int]:
-    """Return all currently existing top-level MozillaWindowClass HWNDs on Windows."""
-    if sys.platform != "win32" or os.getenv("PYTEST_CURRENT_TEST"):
-        return set()
-    try:
-        user32 = ctypes.windll.user32
-        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-        hwnds: set[int] = set()
-        cls_buf = ctypes.create_unicode_buffer(64)
-
-        def _cb(hwnd: int, _lparam: int) -> bool:
-            length = user32.GetClassNameW(hwnd, cls_buf, 64)
-            if length > 0 and cls_buf.value == "MozillaWindowClass":
-                hwnds.add(int(hwnd))
-            return True
-
-        user32.EnumWindows(WNDENUMPROC(_cb), 0)
-        return hwnds
-    except Exception:
-        return set()
-
-
-def _start_firefox_minimize_watcher(pre_existing_hwnds: set[int]) -> None:
-    """Force newly created Firefox windows minimized to taskbar without stealing focus.
-
-    Firefox on Windows restores its saved window ``sizemode`` from ``xulstore.json``
-    shortly after creation, ignoring ``STARTUPINFO.wShowWindow = SW_SHOWMINNOACTIVE``.
-    Watching new ``MozillaWindowClass`` HWNDs for ~1.4s after initial appearance keeps
-    background keepalive/import launches neatly minimized in the taskbar.
-    """
-    if sys.platform != "win32" or os.getenv("PYTEST_CURRENT_TEST"):
-        return
-
-    def _worker() -> None:
-        try:
-            user32 = ctypes.windll.user32
-            WNDENUMPROC = ctypes.WINFUNCTYPE(
-                wintypes.BOOL, wintypes.HWND, wintypes.LPARAM
-            )
-            cls_buf = ctypes.create_unicode_buffer(64)
-            deadline = time.monotonic() + 5.0
-            first_seen_at: float | None = None
-
-            while time.monotonic() < deadline:
-                time.sleep(0.06)
-                saw_new_visible = False
-
-                def _cb(hwnd: int, _lparam: int) -> bool:
-                    nonlocal saw_new_visible
-                    h_int = int(hwnd)
-                    if h_int in pre_existing_hwnds:
-                        return True
-                    if not user32.IsWindowVisible(hwnd):
-                        return True
-                    length = user32.GetClassNameW(hwnd, cls_buf, 64)
-                    if length > 0 and cls_buf.value == "MozillaWindowClass":
-                        saw_new_visible = True
-                        if not user32.IsIconic(hwnd):
-                            user32.ShowWindowAsync(hwnd, _SW_MINIMIZE)
-                    return True
-
-                user32.EnumWindows(WNDENUMPROC(_cb), 0)
-                if saw_new_visible:
-                    now_m = time.monotonic()
-                    if first_seen_at is None:
-                        first_seen_at = now_m
-                    elif (now_m - first_seen_at) >= 1.4:
-                        break
-        except Exception:
-            pass
-
-    threading.Thread(
-        target=_worker,
-        name="firefox-silent-minimizer",
-        daemon=True,
-    ).start()
-
-
-def _get_running_browser_families() -> set[str] | None:
-    """Return active browser families on Windows via Toolhelp32 (<0.5ms, zero subprocess).
-
-    Returns ``None`` on non-Windows platforms, when under pytest (unless explicitly
-    monkeypatched by tests), or if snapshot enumeration is unavailable.
-    """
+def _get_pids_by_browser_family() -> dict[str, set[int]] | None:
+    """Return active browser PIDs grouped by family via Toolhelp32 (<0.5ms)."""
     if sys.platform != "win32" or os.getenv("PYTEST_CURRENT_TEST"):
         return None
     try:
@@ -357,24 +275,167 @@ def _get_running_browser_families() -> set[str] | None:
         try:
             entry = _PROCESSENTRY32W()
             entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
-            families: set[str] = set()
+            by_fam: dict[str, set[int]] = {}
             if kernel32.Process32FirstW(snap, ctypes.byref(entry)):
                 while True:
                     exe_name = str(entry.szExeFile or "").strip().lower()
                     fam = _EXE_TO_BROWSER_FAMILY.get(exe_name)
                     if fam:
-                        families.add(fam)
+                        by_fam.setdefault(fam, set()).add(int(entry.th32ProcessID))
                     if not kernel32.Process32NextW(snap, ctypes.byref(entry)):
                         break
-            return families
+            return by_fam
         finally:
             kernel32.CloseHandle(snap)
     except Exception:
         return None
 
 
+def _get_running_browser_families() -> set[str] | None:
+    """Return active browser families on Windows via Toolhelp32 (<0.5ms, zero subprocess).
+
+    Returns ``None`` on non-Windows platforms, when under pytest (unless explicitly
+    monkeypatched by tests), or if snapshot enumeration is unavailable.
+    """
+    by_fam = _get_pids_by_browser_family()
+    return set(by_fam.keys()) if by_fam is not None else None
+
+
+def _snapshot_browser_hwnds(window_class: str) -> set[int]:
+    """Return all currently existing top-level HWNDs of ``window_class`` on Windows."""
+    if sys.platform != "win32" or os.getenv("PYTEST_CURRENT_TEST"):
+        return set()
+    try:
+        user32 = ctypes.windll.user32
+        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        hwnds: set[int] = set()
+        cls_buf = ctypes.create_unicode_buffer(64)
+
+        def _cb(hwnd: int, _lparam: int) -> bool:
+            length = user32.GetClassNameW(hwnd, cls_buf, 64)
+            if length > 0 and cls_buf.value == window_class:
+                hwnds.add(int(hwnd))
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(_cb), 0)
+        return hwnds
+    except Exception:
+        return set()
+
+
+def _start_browser_minimize_watcher(
+    pre_existing_hwnds: set[int],
+    window_class: str,
+    browser_family: str,
+) -> None:
+    """Force newly created browser windows minimized to taskbar without stealing focus.
+
+    Strictly verifies that the window PID belongs to ``browser_family`` (``msedge.exe``,
+    ``chrome.exe``, or ``firefox.exe``) so Electron / WebView2 windows are never touched.
+    """
+    if sys.platform != "win32" or os.getenv("PYTEST_CURRENT_TEST"):
+        return
+
+    def _worker() -> None:
+        try:
+            user32 = ctypes.windll.user32
+            WNDENUMPROC = ctypes.WINFUNCTYPE(
+                wintypes.BOOL, wintypes.HWND, wintypes.LPARAM
+            )
+            cls_buf = ctypes.create_unicode_buffer(64)
+            deadline = time.monotonic() + 5.5
+            first_seen_at: float | None = None
+
+            while time.monotonic() < deadline:
+                time.sleep(0.05)
+                by_fam = _get_pids_by_browser_family() or {}
+                family_pids = by_fam.get(browser_family) or set()
+                if not family_pids:
+                    continue
+                saw_new_visible = False
+
+                def _cb(hwnd: int, _lparam: int) -> bool:
+                    nonlocal saw_new_visible
+                    h_int = int(hwnd)
+                    if h_int in pre_existing_hwnds:
+                        return True
+                    if not user32.IsWindowVisible(hwnd):
+                        return True
+                    length = user32.GetClassNameW(hwnd, cls_buf, 64)
+                    if length > 0 and cls_buf.value == window_class:
+                        win_pid = wintypes.DWORD(0)
+                        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(win_pid))
+                        if int(win_pid.value) not in family_pids:
+                            return True
+                        saw_new_visible = True
+                        if not user32.IsIconic(hwnd):
+                            user32.ShowWindowAsync(hwnd, _SW_MINIMIZE)
+                    return True
+
+                user32.EnumWindows(WNDENUMPROC(_cb), 0)
+                if saw_new_visible:
+                    now_m = time.monotonic()
+                    if first_seen_at is None:
+                        first_seen_at = now_m
+                    elif (now_m - first_seen_at) >= 1.4:
+                        break
+        except Exception:
+            pass
+
+    threading.Thread(
+        target=_worker,
+        name=f"browser-minimizer-{browser_family}",
+        daemon=True,
+    ).start()
+
+
+def _get_visible_chromium_window_families(
+    pids_by_family: dict[str, set[int]] | None,
+) -> set[str] | None:
+    """Return Chromium families (edge/chrome/chromium) that own >=1 visible top-level window.
+
+    Minimized taskbar windows still have ``IsWindowVisible == True`` in Win32, whereas a
+    windowless Windows 11 Edge 'Startup Boost' background stub has zero visible windows.
+    """
+    if (
+        pids_by_family is None
+        or sys.platform != "win32"
+        or os.getenv("PYTEST_CURRENT_TEST")
+    ):
+        return None
+    try:
+        pid_to_fam: dict[int, str] = {}
+        for fam in ("edge", "chrome", "chromium"):
+            for pid in pids_by_family.get(fam, ()):
+                pid_to_fam[pid] = fam
+        if not pid_to_fam:
+            return set()
+
+        user32 = ctypes.windll.user32
+        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        cls_buf = ctypes.create_unicode_buffer(64)
+        vis_families: set[str] = set()
+
+        def _cb(hwnd: int, _lparam: int) -> bool:
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            length = user32.GetClassNameW(hwnd, cls_buf, 64)
+            if length > 0 and cls_buf.value == "Chrome_WidgetWin_1":
+                win_pid = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(win_pid))
+                fam = pid_to_fam.get(int(win_pid.value))
+                if fam:
+                    vis_families.add(fam)
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(_cb), 0)
+        return vis_families
+    except Exception:
+        return None
+
+
 def sync_live_extension_process_state() -> set[str] | None:
-    """Clear stale in-memory 90s online timestamps if the browser process exited.
+    """Clear stale in-memory 90s online timestamps if the browser process/window exited.
 
     Does NOT delete any records from ``data/browser_instances.json`` on disk.
     """
@@ -384,13 +445,21 @@ def sync_live_extension_process_state() -> set[str] | None:
     if running is None:
         return None
 
+    vis_chromium = _get_visible_chromium_window_families(_get_pids_by_browser_family())
     now = time.time()
     any_still_online = False
     for inst in list(extension_bridge._instances.values()):
         if not isinstance(inst, dict):
             continue
         hint = str(inst.get("browser_hint") or "").strip().lower()
-        if hint in _KNOWN_BROWSER_FAMILIES and hint not in running:
+        proc_dead = hint in _KNOWN_BROWSER_FAMILIES and hint not in running
+        chromium_windowless_stub = (
+            vis_chromium is not None
+            and hint in ("edge", "chrome", "chromium")
+            and hint not in vis_chromium
+            and not _has_active_wait_poll(inst)
+        )
+        if proc_dead or chromium_windowless_stub:
             inst["last_seen_at"] = 0.0
         else:
             ts = inst.get("last_seen_at")
@@ -401,6 +470,11 @@ def sync_live_extension_process_state() -> set[str] | None:
     if not any_still_online and (
         not state_hint
         or (state_hint in _KNOWN_BROWSER_FAMILIES and state_hint not in running)
+        or (
+            vis_chromium is not None
+            and state_hint in ("edge", "chrome", "chromium")
+            and state_hint not in vis_chromium
+        )
     ):
         extension_bridge._state["last_seen_at"] = 0.0
 
@@ -1028,7 +1102,6 @@ def launch_extension_browsers_silently(
 
     launched: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
-    no_window_flag = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
     for prof in target_profiles:
         pkey = str(prof.get("profile_key") or "")
@@ -1067,29 +1140,42 @@ def launch_extension_browsers_silently(
             "stdout": subprocess.DEVNULL,
             "stderr": subprocess.DEVNULL,
         }
-        pre_ff_hwnds: set[int] = set()
+        if os.name == "nt" and hasattr(subprocess, "STARTUPINFO"):
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 1)
+            si.wShowWindow = _SW_SHOWMINNOACTIVE
+            popen_kwargs["startupinfo"] = si
+
+        win_cls = (
+            "MozillaWindowClass"
+            if actual_family == "firefox"
+            else "Chrome_WidgetWin_1"
+        )
+        pre_hwnds = _snapshot_browser_hwnds(win_cls)
+
         if actual_family == "firefox":
-            pre_ff_hwnds = _snapshot_mozilla_hwnds()
             args = [exe, "-P", safe_profile]
-            if os.name == "nt" and hasattr(subprocess, "STARTUPINFO"):
-                si = subprocess.STARTUPINFO()
-                si.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 1)
-                si.wShowWindow = _SW_SHOWMINNOACTIVE
-                popen_kwargs["startupinfo"] = si
         else:
-            args = [exe, f"--profile-directory={safe_profile}", "--no-startup-window"]
-            popen_kwargs["creationflags"] = no_window_flag
+            # NOTE: Upstream MV3 extension/manifest.json has no "background" permission,
+            # so "--no-startup-window" causes Edge/Chrome to exit in ~200ms with 0 keepalives!
+            # Launching a minimized blank window ("--new-window about:blank") keeps Edge/Chrome
+            # alive in the taskbar with zero Google tabs and immediately wakes background.js.
+            args = [
+                exe,
+                f"--profile-directory={safe_profile}",
+                "--new-window",
+                "about:blank",
+            ]
 
         try:
             subprocess.Popen(args, **popen_kwargs)
-            if actual_family == "firefox":
-                _start_firefox_minimize_watcher(pre_ff_hwnds)
+            _start_browser_minimize_watcher(pre_hwnds, win_cls, actual_family)
             launched.append(
                 {
                     "profile_key": pkey,
                     "ok": True,
                     "silent": True,
-                    "minimized": actual_family == "firefox",
+                    "minimized": True,
                     "browser_exe": exe,
                     "browser_family": actual_family,
                     "profile_dir": safe_profile,
@@ -1183,7 +1269,7 @@ async def ensure_browsers_awake_for_extension(
     account_id: str | None = None,
     only_account_ids: list[str] | None = None,
     mode: str = "update_only",
-    wait_seconds: float = 15.0,
+    wait_seconds: float = 20.0,
 ) -> str | None:
     """Auto-relaunch ONLY the relevant closed browser(s) before import or scheduled renewal.
 

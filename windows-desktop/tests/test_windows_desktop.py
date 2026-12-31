@@ -652,7 +652,7 @@ async def test_edge_profile_discovery_and_strict_browser_wakeup_isolation(
             assert spawned_cmds == []
 
             # 3) Both browsers closed -> clicking "导入账号" on Edge card (profile_key='edge:Default')
-            # MUST launch ONLY Edge (--no-startup-window) and NEVER launch Firefox!
+            # MUST launch ONLY Edge (minimized blank window) and NEVER launch Firefox!
             running_set.clear()
             captured_calls.clear()
             trig_edge_card = await local_client.post(
@@ -668,7 +668,8 @@ async def test_edge_profile_discovery_and_strict_browser_wakeup_isolation(
                 [
                     r"C:\Fake\msedge.exe",
                     "--profile-directory=Default",
-                    "--no-startup-window",
+                    "--new-window",
+                    "about:blank",
                 ]
             ]
             assert captured_calls[-1]["instance_id"] == "br_edge_acc1"
@@ -685,7 +686,8 @@ async def test_edge_profile_discovery_and_strict_browser_wakeup_isolation(
             [
                 r"C:\Fake\msedge.exe",
                 "--profile-directory=Default",
-                "--no-startup-window",
+                "--new-window",
+                "about:blank",
             ]
         ]
     finally:
