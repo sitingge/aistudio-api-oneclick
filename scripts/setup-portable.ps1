@@ -283,7 +283,7 @@ function Install-VenvRequirements {
     if ($LASTEXITCODE -ne 0) {
         & $VenvPy -m ensurepip 2>$null | Out-Null
     }
-    $extraArgs = @("--prefer-binary", "-r", (Join-Path $Root "requirements.txt"), "--disable-pip-version-check")
+    $extraArgs = @("--no-cache-dir", "--prefer-binary", "-r", (Join-Path $Root "requirements.txt"), "--disable-pip-version-check")
     if ($IgnoreInstalled) {
         $extraArgs = @("--ignore-installed") + $extraArgs
     }

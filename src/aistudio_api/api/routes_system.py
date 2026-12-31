@@ -4719,3 +4719,39 @@ async def system_browser_env_install(
         install_desktop=req.install_desktop,
     )
     return res
+
+
+class StorageCleanupRequest(BaseModel):
+    categories: list[str] | None = None
+
+
+@protected_router.get("/system/storage")
+async def system_storage_inspect() -> dict[str, object]:
+    """统计项目与运行数据的磁盘占用明细及可安全回收空间（仅按需触发，不轮询）。"""
+    import asyncio
+
+    from aistudio_api.infrastructure.utils.storage_cleanup import inspect_storage
+
+    return await asyncio.to_thread(inspect_storage)
+
+
+@protected_router.post("/system/storage/cleanup")
+async def system_storage_cleanup(
+    req: StorageCleanupRequest,
+) -> dict[str, object]:
+    """按白名单分类一键清理临时文件、构建残留与浏览器缓存（绝不删除账号凭据与配置）。"""
+    import asyncio
+
+    from aistudio_api.infrastructure.utils.storage_cleanup import cleanup_storage
+
+    try:
+        res = await asyncio.to_thread(cleanup_storage, req.categories)
+    except ValueError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
+    logger.info(
+        "存储一键清理完成: categories=%s, freed=%s, items=%d",
+        res.get("categories"),
+        res.get("freed_text"),
+        int(res.get("deleted_items") or 0),
+    )
+    return res

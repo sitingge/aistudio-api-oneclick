@@ -445,10 +445,21 @@ def setup_logging(level: str | int = "INFO") -> None:
     if _file_handler is not None:
         ordered_handlers.append(_file_handler)
     ordered_handlers.append(_root_handler)
+    keep_ids = {id(h) for h in ordered_handlers}
 
-    root.handlers.clear()
-    for handler in ordered_handlers:
-        root.addHandler(handler)
+    def _replace_handlers(target_logger: logging.Logger) -> None:
+        old_handlers = list(target_logger.handlers)
+        target_logger.handlers.clear()
+        for old_h in old_handlers:
+            if id(old_h) not in keep_ids and isinstance(old_h, logging.FileHandler):
+                try:
+                    old_h.close()
+                except Exception:
+                    pass
+        for handler in ordered_handlers:
+            target_logger.addHandler(handler)
+
+    _replace_handlers(root)
 
     # 将 uvicorn 与 httpx 的日志器也接入统一格式与内存/文件记录
     for logger_name in (
@@ -459,9 +470,7 @@ def setup_logging(level: str | int = "INFO") -> None:
         "httpcore",
     ):
         lgr = logging.getLogger(logger_name)
-        lgr.handlers.clear()
-        for handler in ordered_handlers:
-            lgr.addHandler(handler)
+        _replace_handlers(lgr)
         lgr.propagate = False
 
     set_log_level(level)
@@ -542,6 +551,22 @@ def _prune_dump_dir_locked(dump_folder: Path) -> None:
             total_size = max(0, total_size - fsize)
         except OSError:
             continue
+
+
+def prune_dump_dir(dump_folder: Path | None = None) -> None:
+    """线程安全地对 dumps/ 目录执行滚动文件数量与总大小上限裁剪。"""
+    target = dump_folder
+    if target is None:
+        from aistudio_api.config import _PROJECT_ROOT
+
+        cand = (_PROJECT_ROOT / "dumps").resolve()
+        if not cand.is_dir():
+            return
+        target = cand
+    if not target.is_dir():
+        return
+    with _DUMP_FILE_LOCK:
+        _prune_dump_dir_locked(target)
 
 
 def _mask_url_secrets(raw_url: str) -> str:

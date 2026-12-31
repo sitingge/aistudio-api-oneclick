@@ -227,6 +227,8 @@ EOF
         warn "默认同步失败，尝试使用清华 PyPI 镜像重试..."
         UV_DEFAULT_INDEX="https://pypi.tuna.tsinghua.edu.cn/simple" "$UV_BIN" sync --no-dev --no-managed-python
     fi
+    "$UV_BIN" cache prune >/dev/null 2>&1 || true
+    pkg clean >/dev/null 2>&1 || true
 
     if command -v ruff >/dev/null 2>&1 && [[ -d "${PROJECT_ROOT}/.venv/bin" && ! -e "${PROJECT_ROOT}/.venv/bin/ruff" ]]; then
         ln -sf "$(command -v ruff)" "${PROJECT_ROOT}/.venv/bin/ruff"
@@ -321,6 +323,7 @@ else
 
     log "正在同步 Python 依赖..."
     sync_desktop_deps || die "Python 依赖同步失败，请检查网络连接或使用 --proxy 参数重试。"
+    uv cache prune >/dev/null 2>&1 || true
 fi
 
 log "正在校验 Python 核心运行时依赖..."

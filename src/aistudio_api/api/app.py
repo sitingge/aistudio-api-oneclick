@@ -410,6 +410,22 @@ async def lifespan(_app: FastAPI):
 
         linux_browser_installer.detect_browser_env(trigger="startup", force=True)
 
+    # 服务启动进入运行态后异步执行无风险存储维护（清理 *.old*、过期临时文件、旧解释器缓存以及已编好签名器后的本项目 .deps）
+    async def _post_startup_storage_maintenance() -> None:
+        try:
+            await asyncio.sleep(2.0)
+            from aistudio_api.infrastructure.utils.storage_cleanup import (
+                run_startup_storage_maintenance,
+            )
+
+            await asyncio.to_thread(run_startup_storage_maintenance)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("启动后存储自动维护异常: %s", exc)
+
+    storage_cleanup_task = asyncio.create_task(_post_startup_storage_maintenance())
+
     yield
     logger.info("正在关闭服务")
     from aistudio_api.application.cache_replay import (
@@ -427,6 +443,7 @@ async def lifespan(_app: FastAPI):
         keepalive_task,
         silent_task,
         api_key_expiry_task,
+        storage_cleanup_task,
     ):
         if bg_task and not bg_task.done():
             bg_task.cancel()

@@ -16,9 +16,10 @@ param(
 
 $ErrorActionPreference = "Continue"
 try {
-    [Console]::InputEncoding = [System.Text.Encoding]::UTF8
-    [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-    $OutputEncoding = [System.Text.Encoding]::UTF8
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [Console]::InputEncoding = $utf8NoBom
+    [Console]::OutputEncoding = $utf8NoBom
+    $OutputEncoding = $utf8NoBom
 } catch {}
 
 # 禁用 Windows 控制台 QuickEdit（快速编辑）模式，防止误点窗口选中文本导致控制台输出阻塞假死
@@ -666,6 +667,16 @@ function Start-GatewayProcess {
             }
         } catch {}
     }
+    $signerExe = Join-Path $Root "waa-signer\bin\waa-signer.exe"
+    $installPs1 = Join-Path $Root "scripts\install.ps1"
+    if (-not (Test-Path -LiteralPath $signerExe) -and (Test-Path -LiteralPath $installPs1)) {
+        Write-Tag ".." "未检测到本地签名器 waa-signer.exe，正在自动隔离下载编译并清理临时工具链..." Yellow
+        & $installPs1
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $signerExe)) {
+            Write-Tag "!!" "自动构建 waa-signer.exe 失败，请手动运行 install.bat 查看详细日志。" Red
+            return $false
+        }
+    }
     Write-Tag ".." "正在启动 aistudio-api 网关服务（监听 ${ListenHost}:${Port}）..." Yellow
     $logFile = Join-Path $DataDir "gateway.log"
     if (-not (Test-Path $DataDir)) {
@@ -1023,6 +1034,97 @@ function Invoke-ToggleDirectRotate {
     }
 }
 
+function Invoke-StorageCli {
+    param(
+        [Parameter(Mandatory = $true)]
+        [ValidateSet("inspect", "cleanup")]
+        [string]$Action
+    )
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $PyExe
+    $psi.WorkingDirectory = $Root
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = New-Object System.Text.UTF8Encoding($false)
+    $psi.StandardErrorEncoding = New-Object System.Text.UTF8Encoding($false)
+    $srcPath = Join-Path $Root "src"
+    $prevPyPath = $psi.EnvironmentVariables["PYTHONPATH"]
+    $psi.EnvironmentVariables["PYTHONPATH"] = if ([string]::IsNullOrWhiteSpace($prevPyPath)) { $srcPath } else { "$srcPath;$prevPyPath" }
+    $psi.EnvironmentVariables["PYTHONUTF8"] = "1"
+    $quotedRoot = '"' + ($Root.TrimEnd('\') -replace '"', '\"') + '"'
+    $quotedData = '"' + ($DataDir.TrimEnd('\') -replace '"', '\"') + '"'
+    $psi.Arguments = "-X utf8 -m aistudio_api.infrastructure.utils.storage_cleanup $Action --root $quotedRoot --data-dir $quotedData"
+
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $errTask = $proc.StandardError.ReadToEndAsync()
+    $outText = ($proc.StandardOutput.ReadToEnd()).Trim()
+    $proc.WaitForExit()
+    $errText = ($errTask.GetAwaiter().GetResult()).Trim()
+    $exitCode = $proc.ExitCode
+    if ($exitCode -ne 0 -or [string]::IsNullOrWhiteSpace($outText)) {
+        return @{
+            ok     = $false
+            error  = if (-not [string]::IsNullOrWhiteSpace($errText)) { ($errText -split "`r?`n" | Select-Object -Last 3) -join " | " } else { "exit=$exitCode" }
+            result = $null
+        }
+    }
+    $jsonLine = ($outText -split "`r?`n" | Where-Object { $_.Trim().StartsWith("{") } | Select-Object -Last 1)
+    if ([string]::IsNullOrWhiteSpace($jsonLine)) { $jsonLine = $outText }
+    try {
+        $parsed = $jsonLine | ConvertFrom-Json
+        return @{ ok = $true; error = ""; result = $parsed }
+    } catch {
+        return @{ ok = $false; error = "JSON 解析失败: $_"; result = $null }
+    }
+}
+
+function Invoke-StorageCleanupMenu {
+    if (-not (Test-Path $PyExe)) {
+        Write-Tag "!!" "尚未初始化 .venv，请先启动一次服务再执行存储诊断。" Yellow
+        return
+    }
+    Write-Host ""
+    Write-Tag ".." "正在扫描当前目录磁盘占用（只读，不改动账号与配置）..." Cyan
+    $scan = Invoke-StorageCli -Action "inspect"
+    if (-not $scan.ok -or -not $scan.result) {
+        Write-Tag "!!" ("扫描存储占用失败: {0}" -f $scan.error) Red
+        return
+    }
+    $info = $scan.result
+    Write-Host ""
+    Write-Host ("  项目总占用: {0}（共 {1} 个文件） | 分区剩余: {2}" -f $info.total_size_text, $info.total_files, $info.disk_free_text) -ForegroundColor Cyan
+    Write-Host ("  可安全回收: {0}" -f $info.reclaimable_size_text) -ForegroundColor $(if ($info.reclaimable_bytes -gt 0) { "Yellow" } else { "Green" })
+    Write-Host "  ─── 可清理分类明细 ───" -ForegroundColor DarkGray
+    foreach ($c in $info.categories) {
+        if ($c.bytes -gt 0) {
+            Write-Host ("    · {0,-34} {1,10}  ({2} 项)" -f $c.label, $c.size_text, $c.item_count) -ForegroundColor Yellow
+        } else {
+            Write-Host ("    · {0,-34} {1,10}" -f $c.label, "0 B") -ForegroundColor DarkGray
+        }
+    }
+    Write-Host "  注：绝不触碰 data\accounts\ 账号 Cookie、config.yaml、.env 与统计数据。" -ForegroundColor Green
+    if ($info.reclaimable_bytes -le 0) {
+        Write-Tag "OK" "当前目录已经非常干净，无需清理。" Green
+        return
+    }
+    $ans = (Read-Host "确认执行一键安全清理？(y/N)").Trim().ToLowerInvariant()
+    if ($ans -ne "y" -and $ans -ne "yes") {
+        Write-Tag "提示" "已取消清理。" Gray
+        return
+    }
+    $clean = Invoke-StorageCli -Action "cleanup"
+    if ($clean.ok -and $clean.result) {
+        $res = $clean.result
+        Write-Tag "OK" ("清理完成：已释放 {0}（共 {1} 项），当前项目总占用 {2}" -f $res.freed_text, $res.deleted_items, $res.storage.total_size_text) Green
+        foreach ($w in $res.warnings) {
+            Write-Tag "提示" $w Yellow
+        }
+        return
+    }
+    Write-Tag "!!" ("执行存储清理时发生异常: {0}" -f $clean.error) Red
+}
+
 while ($true) {
     $updStatus = Get-UpstreamUpdateStatus -Fast
     $hasUpstreamUpdate = [bool]($updStatus -and $updStatus.ok -and $updStatus.has_update)
@@ -1047,6 +1149,7 @@ while ($true) {
     }
     $directRotateOn = Get-DirectRotateEnabled
     Write-Host " 11  纯 VPS 无人值守直连续期开关（当前：$(if ($directRotateOn) { '已开启，扩展保活已禁用' } else { '已关闭/默认' })）"
+    Write-Host " 12  查看磁盘占用与一键安全瘦身（清理构建缓存/旧残留，不碰账号）"
     Write-Host "  0  退出（停止本窗口拉起的服务）"
     $choice = (Read-Host "选择").Trim()
 
@@ -1111,6 +1214,9 @@ while ($true) {
         }
         "11" {
             Invoke-ToggleDirectRotate
+        }
+        "12" {
+            Invoke-StorageCleanupMenu
         }
         "0" {
             Stop-GatewayProcess

@@ -379,6 +379,36 @@ def _show_status(env: dict[str, object]) -> None:
     print(f"  上次检测时间: {env.get('checked_at_text')}（触发: {env.get('trigger')}）")
 
 
+def _prompt_storage_cleanup() -> None:
+    from aistudio_api.infrastructure.utils import storage_cleanup
+
+    print("\n[..] 正在扫描当前目录与虚拟桌面磁盘占用（只读）...")
+    info = storage_cleanup.inspect_storage()
+    print(f"  项目总占用: {info['total_size_text']}（共 {info['total_files']} 个文件） | 分区剩余: {info['disk_free_text']}")
+    print(f"  可安全回收: {info['reclaimable_size_text']}")
+    print("  ─── 可清理分类明细 ───")
+    for c in info["categories"]:
+        if c["bytes"] > 0:
+            print(f"    · {c['label']}: {c['size_text']} ({c['item_count']} 项)")
+        else:
+            print(f"    · {c['label']}: 0 B")
+    print("  注：绝不触碰 data/accounts/ 账号 Cookie、config.yaml、.env 与统计数据。")
+    if int(info["reclaimable_bytes"]) <= 0:
+        print("[OK] 当前目录已经非常干净，无需清理。")
+        return
+    ans = input("确认执行一键安全清理？(y/N): ").strip().lower()
+    if ans not in ("y", "yes"):
+        print("[已取消]")
+        return
+    res = storage_cleanup.cleanup_storage()
+    print(
+        f"[OK] 清理完成：已释放 {res['freed_text']}（共 {res['deleted_items']} 项），"
+        f"当前项目总占用 {res['storage']['total_size_text']}"
+    )
+    for w in res.get("warnings") or []:
+        print(f"  [提示] {w}")
+
+
 def main() -> int:
     extension_bridge, installer, model_defaults = _load_modules()
     # 启动时仅检测一次浏览器环境
@@ -408,6 +438,7 @@ def main() -> int:
             print(" 11  安装浏览器（检测到当前 Linux 无浏览器，可自定义路径）")
         print(f" 12  纯 VPS 无人值守直连续期开关（当前：{'已开启' if direct_on else '已关闭'}）")
         print(" 13  手动重新检测浏览器环境")
+        print(" 14  查看磁盘占用与一键安全瘦身（清理编译缓存/浏览器缓存/旧残留，不碰账号）")
         print("  0  退出")
         choice = input("选择: ").strip()
 
@@ -435,6 +466,8 @@ def main() -> int:
         elif choice == "13":
             env = installer.detect_browser_env(trigger="manual", force=True)
             _show_status(env)
+        elif choice == "14":
+            _prompt_storage_cleanup()
         elif choice == "0":
             return 0
         else:

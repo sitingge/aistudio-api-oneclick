@@ -8,6 +8,7 @@ param(
     [string]$Proxy = "",
     [switch]$Start,
     [switch]$ForceDeps,
+    [switch]$KeepDeps,
     [int]$Port = 8080
 )
 
@@ -55,8 +56,136 @@ if (-not [string]::IsNullOrWhiteSpace($Proxy)) {
 if ($ForceDeps) {
     $buildArgs['ForceDownload'] = $true
 }
-& "$ProjectRoot\waa-signer\build.ps1" @buildArgs
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$depsRoot = Join-Path $ProjectRoot "waa-signer\.deps"
+$buildCache = Join-Path $depsRoot "_build_cache"
+$lockFile = Join-Path $depsRoot ".building.lock"
+$ownedMarker = Join-Path $depsRoot ".aistudio_owned_deps"
+$prevGoCache = $env:GOCACHE
+$prevZigGlobal = $env:ZIG_GLOBAL_CACHE_DIR
+$prevZigLocal = $env:ZIG_LOCAL_CACHE_DIR
+$prevGoPath = $env:GOPATH
+$prevGoModCache = $env:GOMODCACHE
+$prevGoTmpDir = $env:GOTMPDIR
+$prevGoEnv = $env:GOENV
+$prevGoTelemetry = $env:GOTELEMETRY
+try {
+    New-Item -ItemType Directory -Path "$buildCache\go-build","$buildCache\gopath","$buildCache\gomod","$buildCache\gotmp","$buildCache\zig-global","$buildCache\zig-local" -Force | Out-Null
+    $nowUnix = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    [System.IO.File]::WriteAllText($ownedMarker, "project=$ProjectRoot`nts=$nowUnix`n", [System.Text.UTF8Encoding]::new($false))
+    [System.IO.File]::WriteAllText($lockFile, "pid=$PID`nts=$nowUnix`n", [System.Text.UTF8Encoding]::new($false))
+    # 强制将本项目编译期 Go/Zig 缓存与配置全部隔离在项目私有 waa-signer\.deps\_build_cache，绝不污染或破坏用户自有 Go/Zig 环境
+    $env:GOCACHE = "$buildCache\go-build"
+    $env:GOPATH = "$buildCache\gopath"
+    $env:GOMODCACHE = "$buildCache\gomod"
+    $env:GOTMPDIR = "$buildCache\gotmp"
+    $env:GOENV = "$buildCache\goenv"
+    $env:GOTELEMETRY = "off"
+    $env:ZIG_GLOBAL_CACHE_DIR = "$buildCache\zig-global"
+    $env:ZIG_LOCAL_CACHE_DIR = "$buildCache\zig-local"
+    & "$ProjectRoot\waa-signer\build.ps1" @buildArgs
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+} finally {
+    Remove-Item -Path $lockFile -Force -ErrorAction SilentlyContinue
+    if ($null -eq $prevGoCache) { Remove-Item Env:GOCACHE -ErrorAction SilentlyContinue } else { $env:GOCACHE = $prevGoCache }
+    if ($null -eq $prevZigGlobal) { Remove-Item Env:ZIG_GLOBAL_CACHE_DIR -ErrorAction SilentlyContinue } else { $env:ZIG_GLOBAL_CACHE_DIR = $prevZigGlobal }
+    if ($null -eq $prevZigLocal) { Remove-Item Env:ZIG_LOCAL_CACHE_DIR -ErrorAction SilentlyContinue } else { $env:ZIG_LOCAL_CACHE_DIR = $prevZigLocal }
+    if ($null -eq $prevGoPath) { Remove-Item Env:GOPATH -ErrorAction SilentlyContinue } else { $env:GOPATH = $prevGoPath }
+    if ($null -eq $prevGoModCache) { Remove-Item Env:GOMODCACHE -ErrorAction SilentlyContinue } else { $env:GOMODCACHE = $prevGoModCache }
+    if ($null -eq $prevGoTmpDir) { Remove-Item Env:GOTMPDIR -ErrorAction SilentlyContinue } else { $env:GOTMPDIR = $prevGoTmpDir }
+    if ($null -eq $prevGoEnv) { Remove-Item Env:GOENV -ErrorAction SilentlyContinue } else { $env:GOENV = $prevGoEnv }
+    if ($null -eq $prevGoTelemetry) { Remove-Item Env:GOTELEMETRY -ErrorAction SilentlyContinue } else { $env:GOTELEMETRY = $prevGoTelemetry }
+}
+
+function Remove-DirectorySafeNoFollow([string]$DirPath) {
+    if (-not (Test-Path -LiteralPath $DirPath)) { return }
+    $rootDi = [System.IO.DirectoryInfo]::new($DirPath)
+    if ($rootDi.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { return }
+    $stack = New-Object 'System.Collections.Generic.Stack[System.IO.DirectoryInfo]'
+    $dirsToRemove = New-Object 'System.Collections.Generic.List[System.IO.DirectoryInfo]'
+    $stack.Push($rootDi)
+    while ($stack.Count -gt 0) {
+        $cur = $stack.Pop()
+        $dirsToRemove.Add($cur)
+        try {
+            foreach ($fi in $cur.GetFiles()) {
+                if ($fi.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { continue }
+                try {
+                    if ($fi.IsReadOnly) { $fi.IsReadOnly = $false }
+                    $fi.Delete()
+                } catch {}
+            }
+            foreach ($sub in $cur.GetDirectories()) {
+                if ($sub.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { continue }
+                $stack.Push($sub)
+            }
+        } catch {}
+    }
+    for ($i = $dirsToRemove.Count - 1; $i -ge 0; $i--) {
+        $d = $dirsToRemove[$i]
+        try {
+            $d.Attributes = $d.Attributes -band (-bnot [System.IO.FileAttributes]::ReadOnly)
+            if (($d.GetFileSystemInfos()).Count -eq 0) {
+                $d.Delete($false)
+            }
+        } catch {}
+    }
+}
+
+function Remove-OwnedBuildDeps([string]$DepsPath) {
+    if (-not (Test-Path -LiteralPath $DepsPath)) { return }
+    $di = [System.IO.DirectoryInfo]::new($DepsPath)
+    if ($di.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { return }
+    $knownDirs = @("tools", "spidermonkey", "_build_cache", "cache", "zig")
+    $knownFiles = @(".aistudio_owned_deps", ".building.lock", "_goproxy_probe.tmp")
+    $keptAny = $false
+    foreach ($entry in $di.GetFileSystemInfos()) {
+        if ($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            $keptAny = $true
+            continue
+        }
+        $low = $entry.Name.ToLowerInvariant()
+        if ($entry -is [System.IO.DirectoryInfo]) {
+            if ($knownDirs -contains $low) {
+                Remove-DirectorySafeNoFollow $entry.FullName
+                if (Test-Path -LiteralPath $entry.FullName) { $keptAny = $true }
+            } else {
+                $keptAny = $true
+            }
+        } else {
+            $isKnownFile = ($knownFiles -contains $low) -or $low.EndsWith(".tar.gz") -or $low.EndsWith(".tar.xz") -or $low.EndsWith(".zip") -or $low.EndsWith(".tmp")
+            if ($isKnownFile) {
+                try {
+                    if ($entry.IsReadOnly) { $entry.IsReadOnly = $false }
+                    $entry.Delete()
+                } catch {
+                    $keptAny = $true
+                }
+            } else {
+                $keptAny = $true
+            }
+        }
+    }
+    if (-not $keptAny) {
+        try {
+            if (($di.GetFileSystemInfos()).Count -eq 0) {
+                $di.Delete($false)
+            }
+        } catch {}
+    }
+}
+
+$winSignerExe = Join-Path $ProjectRoot "waa-signer\bin\waa-signer.exe"
+$winSignerReady = $false
+if (Test-Path -LiteralPath $winSignerExe) {
+    $exeItem = Get-Item -LiteralPath $winSignerExe -Force -ErrorAction SilentlyContinue
+    if ($exeItem -and -not ($exeItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -and $exeItem.Length -ge 1024) {
+        $winSignerReady = $true
+    }
+}
+if (-not $KeepDeps -and $env:AISTUDIO_KEEP_BUILD_DEPS -ne "1" -and $winSignerReady -and (Test-Path -LiteralPath $depsRoot)) {
+    Write-Host "[清理] 编译自检已通过，正在自动清理本项目私有 waa-signer\.deps 临时工具链与构建缓存（绝不触碰系统已装环境）..." -ForegroundColor Cyan
+    Remove-OwnedBuildDeps $depsRoot
+}
 
 Write-Host ""
 Write-Host "[3/3] 检查默认配置文件..." -ForegroundColor Cyan

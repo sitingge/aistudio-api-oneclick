@@ -23,6 +23,8 @@ import type {
   ServerListenConfig,
   BrowserEnvInfo,
   BrowserInstallResponse,
+  StorageInspectResponse,
+  StorageCleanupResponse,
 } from '@/types'
 import type { SystemConfigDefaults } from '@/components/config/types.ts'
 
@@ -293,6 +295,17 @@ export const systemApi = {
     return request<BrowserInstallResponse>('/system/browser-env/install', {
       method: 'POST',
       body: JSON.stringify(payload),
+    })
+  },
+
+  inspectStorage(): Promise<StorageInspectResponse> {
+    return request<StorageInspectResponse>('/system/storage')
+  },
+
+  cleanupStorage(categories?: string[]): Promise<StorageCleanupResponse> {
+    return request<StorageCleanupResponse>('/system/storage/cleanup', {
+      method: 'POST',
+      body: JSON.stringify({ categories: categories ?? null }),
     })
   },
 }

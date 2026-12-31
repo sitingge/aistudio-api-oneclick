@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import platform
@@ -458,21 +459,32 @@ def _install_browser_runtime_deps(family: str, can_sudo: bool, log_fn) -> None:
         if pkg_mgr == "apt-get":
             env = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
             subprocess.run([*prefix, "apt-get", "update", "-qq"], env=env, timeout=120, check=False)
+            # 优先使用轻量中文字体 fonts-wqy-zenhei（~17 MB），比 fonts-noto-cjk（~300 MB）节省约 280 MB 空间
+            cjk_pkg = "fonts-noto-cjk"
+            with contextlib.suppress(Exception):
+                chk = subprocess.run(
+                    ["apt-cache", "show", "fonts-wqy-zenhei"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10,
+                )
+                if chk.returncode == 0:
+                    cjk_pkg = "fonts-wqy-zenhei"
             if family == "firefox":
-                pkgs_new = ["libgtk-3-0t64", "libdbus-glib-1-2", "libxt6t64", "libasound2t64", "libx11-xcb1", "libxcb-shm0", "fonts-noto-cjk"]
-                pkgs_old = ["libgtk-3-0", "libdbus-glib-1-2", "libxt6", "libasound2", "libx11-xcb1", "libxcb-shm0", "fonts-noto-cjk"]
+                pkgs_new = ["libgtk-3-0t64", "libdbus-glib-1-2", "libxt6t64", "libasound2t64", "libx11-xcb1", "libxcb-shm0", cjk_pkg]
+                pkgs_old = ["libgtk-3-0", "libdbus-glib-1-2", "libxt6", "libasound2", "libx11-xcb1", "libxcb-shm0", cjk_pkg]
             else:
                 pkgs_new = [
                     "libnspr4", "libnss3", "libgbm1", "libatk1.0-0t64", "libatk-bridge2.0-0t64",
                     "libcups2t64", "libdrm2", "libxkbcommon0", "libxcomposite1", "libxdamage1",
                     "libxfixes3", "libxrandr2", "libpango-1.0-0", "libcairo2", "libasound2t64",
-                    "libatspi2.0-0t64", "fonts-noto-cjk",
+                    "libatspi2.0-0t64", cjk_pkg,
                 ]
                 pkgs_old = [
                     "libnspr4", "libnss3", "libgbm1", "libatk1.0-0", "libatk-bridge2.0-0",
                     "libcups2", "libdrm2", "libxkbcommon0", "libxcomposite1", "libxdamage1",
                     "libxfixes3", "libxrandr2", "libpango-1.0-0", "libcairo2", "libasound2",
-                    "libatspi2.0-0", "fonts-noto-cjk",
+                    "libatspi2.0-0", cjk_pkg,
                 ]
             r = subprocess.run(
                 [*prefix, "apt-get", "install", "-y", "--no-install-recommends", *pkgs_new],
@@ -491,6 +503,15 @@ def _install_browser_runtime_deps(family: str, can_sudo: bool, log_fn) -> None:
                     timeout=240,
                     check=False,
                 )
+            # 安装完立即清理 apt 缓存与索引，避免 VPS 磁盘白占 150~300 MB
+            subprocess.run([*prefix, "apt-get", "clean"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False)
+            subprocess.run(
+                [*prefix, "find", "/var/lib/apt/lists", "-mindepth", "1", "-delete"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+                check=False,
+            )
         elif pkg_mgr in ("dnf", "yum"):
             pkgs = (
                 ["gtk3", "dbus-glib", "libXt", "alsa-lib"]

@@ -224,18 +224,24 @@ install_packages() {
   fi
 
   local base_pkgs=(xvfb openbox x11vnc novnc websockify dbus-x11 ca-certificates curl xterm)
-  if [ "$INSTALL_CJK" -eq 1 ]; then
-    base_pkgs+=(fonts-noto-cjk)
-  fi
-
   log "更新 apt 索引并安装虚拟桌面依赖: ${base_pkgs[*]}"
   run_as_root apt-get update
+  if [ "$INSTALL_CJK" -eq 1 ]; then
+    # 优先使用轻量中文字体 fonts-wqy-zenhei（~17 MB），比 fonts-noto-cjk（~300 MB）节省约 280 MB 空间
+    if apt-cache show fonts-wqy-zenhei >/dev/null 2>&1; then
+      base_pkgs+=(fonts-wqy-zenhei)
+    else
+      base_pkgs+=(fonts-noto-cjk)
+    fi
+  fi
   run_as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${base_pkgs[@]}"
 
   local existing_bin=""
   existing_bin="$(find_browser_bin || true)"
   if [ -n "$existing_bin" ]; then
     log "已检测到可用浏览器: ${existing_bin}"
+    run_as_root apt-get clean >/dev/null 2>&1 || true
+    run_as_root rm -rf /var/lib/apt/lists/* >/dev/null 2>&1 || true
     return 0
   fi
 
@@ -324,6 +330,9 @@ install_packages() {
       fi
       ;;
   esac
+  # 安装完成后自动清理 apt 软件包缓存与索引，节省约 150~300 MB 磁盘空间
+  run_as_root apt-get clean >/dev/null 2>&1 || true
+  run_as_root rm -rf /var/lib/apt/lists/* >/dev/null 2>&1 || true
 }
 
 if [ "$DRY_RUN" -eq 1 ]; then
@@ -381,6 +390,24 @@ source "${HERE}/env.sh"
 
 mkdir -p "${HERE}/pids" "${HERE}/logs" "${HERE}/profile" "${HERE}/runtime"
 chmod 700 "${HERE}/runtime"
+
+# 启动前自动清理浏览器一次性缓存（保留 Cookies / Login Data / Extensions 登录态）并防止日志无限膨胀
+for cache_rel in \
+  "Default/Cache" "Default/Code Cache" "Default/GPUCache" \
+  "Default/DawnCache" "Default/DawnGraphiteCache" "Default/DawnWebGPUCache" \
+  "Default/Service Worker/CacheStorage" "Default/Service Worker/ScriptCache" \
+  "GrShaderCache" "ShaderCache" "GraphiteDawnCache" "BrowserMetrics" "Crashpad" "cache2" "startupCache"; do
+  if [ -d "${HERE}/profile/${cache_rel}" ]; then
+    rm -rf "${HERE}/profile/${cache_rel}" 2>/dev/null || true
+  fi
+done
+for lf in "${HERE}/logs/"*.log; do
+  [ -f "$lf" ] || continue
+  lsz="$(wc -c < "$lf" 2>/dev/null || echo 0)"
+  if [ "${lsz:-0}" -gt 5242880 ]; then
+    tail -c 262144 "$lf" > "${lf}.tmp" 2>/dev/null && mv -f "${lf}.tmp" "$lf" 2>/dev/null || true
+  fi
+done
 
 is_running() {
   local pf="${HERE}/pids/$1.pid"
@@ -454,6 +481,11 @@ else
       "--disable-dev-shm-usage"
       "--disable-gpu"
       "--disable-gpu-sandbox"
+      "--disk-cache-size=33554432"
+      "--media-cache-size=16777216"
+      "--disable-crash-reporter"
+      "--disable-breakpad"
+      "--disable-component-update"
     )
     if [ "$(id -u)" -eq 0 ]; then
       CHROME_ARGS+=("--no-sandbox")

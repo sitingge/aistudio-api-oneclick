@@ -2030,14 +2030,21 @@ def _stop_local_signer_processes(root: Path) -> bool:
 
 
 def _cleanup_old_binary_backups(root: Path) -> None:
-    """清理上一次热替换残留的 *.old 二进制备份文件。"""
+    """清理上一次热替换或重编译残留的 *.old / *.old.* / *.tmp 二进制备份文件。"""
     bin_dir = root / "waa-signer" / "bin"
     if not bin_dir.is_dir():
         return
-    for old_file in bin_dir.glob("*.old"):
-        if old_file.is_file():
+    for item in bin_dir.iterdir():
+        if not item.is_file() or item.is_symlink():
+            continue
+        name_low = item.name.lower()
+        if (
+            name_low.endswith(".old")
+            or ".old." in name_low
+            or name_low.endswith(".tmp")
+        ):
             with contextlib.suppress(OSError):
-                old_file.unlink()
+                item.unlink()
 
 
 def _copy_file_with_lock_recovery(
@@ -2537,6 +2544,99 @@ def _ensure_unix_exec_bit(path: Path, rel_posix: str) -> None:
             path.chmod(mode | 0o755)
 
 
+def _rmtree_force_writable(path: Path) -> None:
+    """递归清理目录（先清除 Go 模块缓存等只读位，绝不跟随符号链接）。"""
+    if not path.exists() or path.is_symlink():
+        return
+
+    def _on_err(func: Any, fpath: str, _exc_info: Any) -> None:
+        with contextlib.suppress(OSError):
+            os.chmod(fpath, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
+            func(fpath)
+
+    with contextlib.suppress(OSError):
+        shutil.rmtree(path, onerror=_on_err)
+
+
+_OWNED_DEPS_DIR_NAMES: frozenset[str] = frozenset(
+    {"tools", "spidermonkey", "_build_cache", "cache", "zig"}
+)
+_OWNED_DEPS_FILE_NAMES: frozenset[str] = frozenset(
+    {".building.lock", ".aistudio_owned_deps", "_goproxy_probe.tmp"}
+)
+_OWNED_DEPS_FILE_SUFFIXES: tuple[str, ...] = (".tar.gz", ".tar.xz", ".zip", ".tmp")
+
+
+def _cleanup_owned_build_deps(signer_dir: Path) -> None:
+    """白名单安全清理本项目自己的 waa-signer/.deps（绝不跟随符号链接、绝不误删未知用户自放文件）。"""
+    deps_dir = signer_dir / ".deps"
+    if not deps_dir.exists() or deps_dir.is_symlink() or not deps_dir.is_dir():
+        return
+    try:
+        if not deps_dir.resolve().is_relative_to(signer_dir.resolve()):
+            return
+    except OSError:
+        return
+
+    kept_any = False
+    for entry in list(deps_dir.iterdir()):
+        if entry.is_symlink():
+            kept_any = True
+            continue
+        name_low = entry.name.lower()
+        is_known_dir = entry.is_dir() and name_low in _OWNED_DEPS_DIR_NAMES
+        is_known_file = entry.is_file() and (
+            name_low in _OWNED_DEPS_FILE_NAMES
+            or name_low.endswith(_OWNED_DEPS_FILE_SUFFIXES)
+        )
+        if is_known_dir:
+            _rmtree_force_writable(entry)
+            if entry.exists():
+                kept_any = True
+        elif is_known_file:
+            with contextlib.suppress(OSError):
+                os.chmod(entry, stat.S_IWRITE | stat.S_IREAD)
+                entry.unlink()
+            if entry.exists():
+                kept_any = True
+        else:
+            kept_any = True
+
+    if not kept_any:
+        with contextlib.suppress(OSError):
+            if not any(deps_dir.iterdir()):
+                deps_dir.rmdir()
+
+
+def _prepare_isolated_build_env(signer_dir: Path) -> tuple[dict[str, str], Path, Path]:
+    """为 waa-signer 本地重编创建完全隔离于项目目录内的 Go/Zig 构建缓存环境与编译锁，绝不污染用户系统环境。"""
+    deps_dir = signer_dir / ".deps"
+    cache_dir = deps_dir / "_build_cache"
+    lock_file = deps_dir / ".building.lock"
+    owned_marker = deps_dir / ".aistudio_owned_deps"
+    build_env = os.environ.copy()
+    sub_dirs = {
+        "GOCACHE": cache_dir / "go-build",
+        "GOPATH": cache_dir / "gopath",
+        "GOMODCACHE": cache_dir / "gomod",
+        "GOTMPDIR": cache_dir / "gotmp",
+        "ZIG_GLOBAL_CACHE_DIR": cache_dir / "zig-global",
+        "ZIG_LOCAL_CACHE_DIR": cache_dir / "zig-local",
+    }
+    with contextlib.suppress(OSError):
+        for key, folder in sub_dirs.items():
+            folder.mkdir(parents=True, exist_ok=True)
+            build_env[key] = str(folder)
+        build_env["GOENV"] = str(cache_dir / "goenv")
+        build_env["GOTELEMETRY"] = "off"
+        now_ts = int(datetime.now().timestamp())
+        owned_marker.write_text(
+            f"project={signer_dir.parent}\nts={now_ts}\n", encoding="utf-8"
+        )
+        lock_file.write_text(f"pid={os.getpid()}\nts={now_ts}\n", encoding="utf-8")
+    return build_env, deps_dir, lock_file
+
+
 def _rebuild_unix_signer(root: Path, *, proxy_url: str | None = None) -> dict[str, Any]:
     """Rebuild native waa-signer binary on Linux / macOS / Termux via waa-signer/build.sh."""
     build_sh = root / "waa-signer" / "build.sh"
@@ -2557,10 +2657,12 @@ def _rebuild_unix_signer(root: Path, *, proxy_url: str | None = None) -> dict[st
     cmd = [bash_bin, str(build_sh)]
     if proxy_url:
         cmd.extend(["--proxy", proxy_url])
+    build_env, _deps_dir, lock_file = _prepare_isolated_build_env(build_sh.parent)
     try:
         proc = subprocess.run(
             cmd,
             cwd=str(build_sh.parent),
+            env=build_env,
             capture_output=True,
             text=True,
             timeout=600,
@@ -2577,6 +2679,10 @@ def _rebuild_unix_signer(root: Path, *, proxy_url: str | None = None) -> dict[st
             "ok": False,
             "error": f"启动 waa-signer/build.sh 失败: {exc}",
         }
+    finally:
+        with contextlib.suppress(OSError):
+            if lock_file.is_file() and not lock_file.is_symlink():
+                lock_file.unlink()
     if proc.returncode != 0:
         tail = "\n".join(
             ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip().splitlines()[-8:]
@@ -2587,6 +2693,89 @@ def _rebuild_unix_signer(root: Path, *, proxy_url: str | None = None) -> dict[st
             "returncode": proc.returncode,
             "error": f"重编译 waa-signer 失败 (exit={proc.returncode}): {tail}",
         }
+    # 编完自检通过后立即白名单清理本项目私有 waa-signer/.deps 与无用 Windows .exe（绝不触碰用户自有文件与系统环境）
+    if (os.getenv("AISTUDIO_KEEP_BUILD_DEPS") or "").strip() != "1":
+        _cleanup_owned_build_deps(build_sh.parent)
+        prefix = os.getenv("PREFIX") or ""
+        if "/com.termux" in prefix:
+            pkg_bin = shutil.which("pkg")
+            if pkg_bin:
+                with contextlib.suppress(Exception):
+                    subprocess.run([pkg_bin, "clean"], capture_output=True, timeout=30)
+    if sys.platform != "win32":
+        win_exe = build_sh.parent / "bin" / "waa-signer.exe"
+        if win_exe.is_file() and not win_exe.is_symlink():
+            with contextlib.suppress(OSError):
+                win_exe.unlink()
+    return {"attempted": True, "ok": True}
+
+
+def _rebuild_windows_signer(
+    root: Path, *, proxy_url: str | None = None
+) -> dict[str, Any]:
+    """当 Windows 缺少预编译 waa-signer.exe 或纯源码分支更新需要本地重编时，隔离缓存自动编译并清理 .deps。"""
+    build_ps1 = root / "waa-signer" / "build.ps1"
+    if not build_ps1.is_file():
+        return {
+            "attempted": False,
+            "ok": False,
+            "error": "未找到 waa-signer/build.ps1，无法自动编译本地签名器",
+        }
+    ps_bin = shutil.which("powershell.exe") or shutil.which("powershell") or shutil.which("pwsh")
+    if not ps_bin:
+        return {
+            "attempted": False,
+            "ok": False,
+            "error": "未找到 PowerShell，请手动运行 scripts/install.ps1 重建本地签名器",
+        }
+    cmd = [
+        ps_bin,
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        str(build_ps1),
+    ]
+    if proxy_url:
+        cmd.extend(["-Proxy", proxy_url])
+    build_env, _deps_dir, lock_file = _prepare_isolated_build_env(build_ps1.parent)
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(build_ps1.parent),
+            env=build_env,
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "attempted": True,
+            "ok": False,
+            "error": "重编译 waa-signer.exe 超时（>600s），请手动运行 install.bat",
+        }
+    except Exception as exc:
+        return {
+            "attempted": True,
+            "ok": False,
+            "error": f"启动 waa-signer/build.ps1 失败: {exc}",
+        }
+    finally:
+        with contextlib.suppress(OSError):
+            if lock_file.is_file() and not lock_file.is_symlink():
+                lock_file.unlink()
+    if proc.returncode != 0:
+        tail = "\n".join(
+            ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip().splitlines()[-8:]
+        )
+        return {
+            "attempted": True,
+            "ok": False,
+            "returncode": proc.returncode,
+            "error": f"重编译 waa-signer.exe 失败 (exit={proc.returncode}): {tail}",
+        }
+    if (os.getenv("AISTUDIO_KEEP_BUILD_DEPS") or "").strip() != "1":
+        _cleanup_owned_build_deps(build_ps1.parent)
     return {"attempted": True, "ok": True}
 
 
@@ -2805,6 +2994,14 @@ def apply_upstream_update(
             ):
                 skipped_files.append(rel_posix)
                 continue
+            # 非 Windows 平台（Linux / macOS / Termux）跳过随包 Windows .exe / .dll，节省 ~50 MB 磁盘空间
+            if (
+                sys.platform != "win32"
+                and rel_posix.casefold().startswith("waa-signer/bin/")
+                and rel_posix.casefold().endswith((".exe", ".dll"))
+            ):
+                skipped_files.append(rel_posix)
+                continue
             dst_file = root / rel
             try:
                 _assert_safe_destination(root, dst_file)
@@ -2928,6 +3125,37 @@ def apply_upstream_update(
                     "error": (
                         f"源码已同步，但自动重编译本地 waa-signer 失败，请手动执行 "
                         f"`bash waa-signer/build.sh` 后再重启服务。"
+                        f"详情: {signer_rebuild_info.get('error') or 'unknown error'}"
+                    ),
+                }
+    elif sys.platform == "win32" and not in_docker:
+        win_signer_bin = root / "waa-signer" / "bin" / "waa-signer.exe"
+        build_ps1 = root / "waa-signer" / "build.ps1"
+        # 常规 Release 更新包已自带预编译 waa-signer.exe（signer_updated=True），无需重编；
+        # 仅当缺失 waa-signer.exe 或纯源码更新改动了签名器源码且包内未携带新版 .exe 时才自动隔离编译并清理 .deps。
+        need_win_rebuild = build_ps1.is_file() and (
+            not win_signer_bin.is_file()
+            or (signer_source_updated and not signer_updated)
+        )
+        if need_win_rebuild and (
+            archive_bytes is None or (signer_source_updated and not signer_updated)
+        ):
+            signer_rebuild_info = _rebuild_windows_signer(root, proxy_url=proxy_url)
+            if signer_rebuild_info.get("ok"):
+                signer_rebuilt = True
+                signer_updated = True
+            else:
+                return {
+                    "ok": False,
+                    "protocol_version": UPDATER_PROTOCOL_VERSION,
+                    "source": update_source,
+                    "channel": resolved_channel,
+                    "updated_count": len(updated_files),
+                    "signer_source_updated": signer_source_updated,
+                    "signer_rebuild": signer_rebuild_info,
+                    "error": (
+                        f"源码已同步，但自动重编译本地 waa-signer.exe 失败，请手动执行 "
+                        f"`install.bat` 后再重启服务。"
                         f"详情: {signer_rebuild_info.get('error') or 'unknown error'}"
                     ),
                 }

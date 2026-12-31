@@ -234,18 +234,19 @@ if (Test-Path "$ProjectRoot\.venv") {
     }
 }
 
-# 5. 同步 Python 依赖（支持清华镜像回退）
+# 5. 同步 Python 依赖（支持清华镜像回退，仅安装运行依赖并清理无用缓存）
 Write-Step "正在同步 Python 依赖..."
-& uv sync @uvPythonFlag
+& uv sync --no-dev @uvPythonFlag
 if ($LASTEXITCODE -ne 0) {
     Write-Warn "官方 PyPI 同步失败，尝试使用清华 PyPI 镜像重试..."
     $env:UV_DEFAULT_INDEX = "https://pypi.tuna.tsinghua.edu.cn/simple"
-    & uv sync @uvPythonFlag
+    & uv sync --no-dev @uvPythonFlag
     if ($LASTEXITCODE -ne 0) {
         Write-Host "错误: uv sync 安装依赖失败，请检查网络连接或代理配置。" -ForegroundColor Red
         exit $LASTEXITCODE
     }
 }
+& uv cache prune 2>$null | Out-Null
 
 # 6. 运行时导入自检
 Write-Step "正在校验 Python 核心运行时依赖..."

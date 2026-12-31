@@ -357,3 +357,53 @@ export interface BrowserInstallResponse {
   logs?: string[]
   error?: string
 }
+
+export interface StorageCategoryItem {
+  id: string
+  label: string
+  description: string
+  bytes: number
+  size_text: string
+  item_count: number
+  recommended: boolean
+  startup_auto: boolean
+  risk: 'safe' | 'reinstallable' | string
+}
+
+export interface StorageBreakdownItem {
+  id: string
+  label: string
+  bytes: number
+  size_text: string
+}
+
+export interface StorageInspectResponse {
+  ok: boolean
+  platform: string
+  project_root: string
+  data_dir: string
+  total_bytes: number
+  total_size_text: string
+  total_files: number
+  reclaimable_bytes: number
+  reclaimable_size_text: string
+  disk_free_bytes: number
+  disk_free_text: string
+  disk_total_bytes: number
+  disk_total_text: string
+  categories: StorageCategoryItem[]
+  breakdown: StorageBreakdownItem[]
+  checked_at: number
+  checked_at_text: string
+}
+
+export interface StorageCleanupResponse {
+  ok: boolean
+  categories: string[]
+  freed_bytes: number
+  freed_text: string
+  deleted_items: number
+  details: Record<string, { freed_bytes: number; freed_text: string; deleted_items: number }>
+  warnings: string[]
+  storage: StorageInspectResponse
+}
