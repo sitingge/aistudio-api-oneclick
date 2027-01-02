@@ -1,0 +1,294 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(html.dark, html.dark *));
+
+@theme {
+  /* 全新电光靛蓝 / 深海紫蓝主色系（替代旧版绿色） */
+  --color-brand-50: #eef2ff;
+  --color-brand-100: #e0e7ff;
+  --color-brand-200: #c7d2fe;
+  --color-brand-300: #a5b4fc;
+  --color-brand-400: #818cf8;
+  --color-brand-500: #6366f1;
+  --color-brand-600: #4f46e5;
+  --color-brand-700: #4338ca;
+  --color-brand-800: #3730a3;
+  --color-brand-900: #312e81;
+}
+
+:root {
+  --color-brand: #4f46e5;
+  --surface-page: #edf1f8;
+  --surface-card: #ffffff;
+  --surface-subtle: #f5f7fc;
+  --border-subtle: rgba(148, 163, 184, 0.25);
+}
+
+html.dark {
+  --color-brand: #818cf8;
+  --surface-page: #090d16;
+  --surface-card: #111827;
+  --surface-subtle: #161f32;
+  --border-subtle: rgba(148, 163, 184, 0.16);
+}
+
+body {
+  font-family: "Inter", "Segoe UI", "PingFang SC", "Microsoft YaHei", ui-sans-serif, system-ui, sans-serif;
+  background-color: var(--surface-page);
+  background-image:
+    radial-gradient(at 12% 0%, rgba(99, 102, 241, 0.09) 0px, transparent 48%),
+    radial-gradient(at 88% 8%, rgba(14, 165, 233, 0.08) 0px, transparent 42%);
+  background-attachment: fixed;
+  color: #0f172a;
+  -webkit-font-smoothing: antialiased;
+  transition: background-color 0.2s ease, color 0.2s ease;
+}
+
+html.dark body {
+  background-color: var(--surface-page);
+  background-image:
+    radial-gradient(at 15% 0%, rgba(99, 102, 241, 0.16) 0px, transparent 50%),
+    radial-gradient(at 85% 6%, rgba(56, 189, 248, 0.1) 0px, transparent 44%);
+  color: #e2e8f0;
+}
+
+/* ==================== 夜间模式全局语义适配层 ==================== */
+/* 让所有已有卡片、表格、弹窗与表单自动平滑融入深色表面，不刺眼、不漏白块 */
+
+html.dark .bg-white,
+html.dark .bg-white\/95,
+html.dark .bg-white\/90 {
+  background-color: rgba(17, 24, 39, 0.94);
+}
+
+html.dark .bg-white\/80 {
+  background-color: rgba(17, 24, 39, 0.84);
+}
+
+html.dark .bg-slate-50,
+html.dark .bg-gray-50 {
+  background-color: #161f32;
+}
+
+html.dark .bg-slate-50\/90,
+html.dark .bg-slate-50\/70,
+html.dark .bg-slate-50\/60,
+html.dark .bg-slate-50\/50,
+html.dark .bg-slate-50\/40,
+html.dark .bg-gray-50\/80,
+html.dark .bg-gray-50\/70,
+html.dark .bg-gray-50\/40 {
+  background-color: rgba(22, 31, 50, 0.85);
+}
+
+html.dark .bg-slate-100,
+html.dark .bg-gray-100,
+html.dark .bg-gray-100\/90 {
+  background-color: #1e293b;
+}
+
+html.dark .bg-slate-100\/70 {
+  background-color: rgba(30, 41, 59, 0.75);
+}
+
+html.dark .hover\:bg-slate-50:hover,
+html.dark .hover\:bg-slate-50\/70:hover,
+html.dark .hover\:bg-gray-50:hover,
+html.dark .hover\:bg-slate-100:hover,
+html.dark .hover\:bg-slate-100\/80:hover,
+html.dark .hover\:bg-slate-100\/70:hover,
+html.dark .hover\:bg-gray-100:hover,
+html.dark .hover\:bg-slate-200:hover,
+html.dark .hover\:bg-gray-200\/80:hover,
+html.dark .hover\:bg-slate-200\/70:hover {
+  background-color: rgba(51, 65, 85, 0.75);
+}
+
+/* 文字对比度适配 */
+html.dark .text-slate-900,
+html.dark .text-gray-900 {
+  color: #f1f5f9;
+}
+
+html.dark .text-slate-800,
+html.dark .text-gray-800 {
+  color: #e2e8f0;
+}
+
+html.dark .text-slate-700,
+html.dark .text-gray-700 {
+  color: #cbd5e1;
+}
+
+html.dark .text-slate-600,
+html.dark .text-gray-600 {
+  color: #94a3b8;
+}
+
+html.dark .text-slate-500,
+html.dark .text-gray-500 {
+  color: #94a3b8;
+}
+
+html.dark .text-slate-400,
+html.dark .text-gray-400 {
+  color: #64748b;
+}
+
+/* 边框与分隔线适配 */
+html.dark .border-slate-100,
+html.dark .border-gray-100,
+html.dark .border-slate-200,
+html.dark .border-gray-200,
+html.dark .border-slate-300,
+html.dark .border-gray-300 {
+  border-color: rgba(148, 163, 184, 0.18);
+}
+
+html.dark .border-slate-200\/90,
+html.dark .border-slate-200\/80,
+html.dark .border-slate-200\/70,
+html.dark .border-gray-200\/80,
+html.dark .border-gray-200\/70 {
+  border-color: rgba(148, 163, 184, 0.16);
+}
+
+html.dark .divide-slate-100 > :not(:last-child),
+html.dark .divide-gray-100 > :not(:last-child),
+html.dark .divide-slate-200 > :not(:last-child),
+html.dark .divide-gray-200 > :not(:last-child) {
+  border-color: rgba(148, 163, 184, 0.14);
+}
+
+/* 品牌与状态徽标/提示框的夜间暗底高亮 */
+html.dark .bg-brand-50,
+html.dark .bg-brand-50\/60,
+html.dark .bg-brand-50\/80,
+html.dark .bg-brand-100 {
+  background-color: rgba(99, 102, 241, 0.16);
+}
+html.dark .hover\:bg-brand-50:hover,
+html.dark .hover\:bg-brand-100:hover {
+  background-color: rgba(99, 102, 241, 0.26);
+}
+html.dark .text-brand-600,
+html.dark .text-brand-700,
+html.dark .text-brand-800 {
+  color: #a5b4fc;
+}
+html.dark .border-brand-200,
+html.dark .border-brand-200\/80,
+html.dark .border-brand-300 {
+  border-color: rgba(129, 140, 248, 0.34);
+}
+
+html.dark .bg-sky-50,
+html.dark .bg-sky-50\/70 {
+  background-color: rgba(14, 165, 233, 0.14);
+}
+html.dark .text-sky-600,
+html.dark .text-sky-700 {
+  color: #7dd3fc;
+}
+html.dark .border-sky-200,
+html.dark .border-sky-300 {
+  border-color: rgba(56, 189, 248, 0.3);
+}
+
+html.dark .bg-emerald-50,
+html.dark .bg-emerald-50\/50 {
+  background-color: rgba(16, 185, 129, 0.14);
+}
+html.dark .hover\:bg-emerald-50:hover,
+html.dark .hover\:bg-emerald-100:hover {
+  background-color: rgba(16, 185, 129, 0.24);
+}
+html.dark .text-emerald-700,
+html.dark .text-emerald-800 {
+  color: #6ee7b7;
+}
+html.dark .border-emerald-200,
+html.dark .border-emerald-200\/70 {
+  border-color: rgba(52, 211, 153, 0.28);
+}
+
+html.dark .bg-amber-50,
+html.dark .bg-amber-50\/90,
+html.dark .bg-amber-50\/70,
+html.dark .bg-amber-50\/50 {
+  background-color: rgba(245, 158, 11, 0.14);
+}
+html.dark .text-amber-700,
+html.dark .text-amber-800,
+html.dark .text-amber-900 {
+  color: #fcd34d;
+}
+html.dark .border-amber-200,
+html.dark .border-amber-200\/70,
+html.dark .border-amber-300 {
+  border-color: rgba(251, 191, 36, 0.3);
+}
+
+html.dark .bg-rose-50,
+html.dark .bg-rose-50\/50 {
+  background-color: rgba(244, 63, 94, 0.15);
+}
+html.dark .hover\:bg-rose-100:hover {
+  background-color: rgba(244, 63, 94, 0.24);
+}
+html.dark .text-rose-600,
+html.dark .text-rose-700,
+html.dark .text-rose-800 {
+  color: #fda4af;
+}
+html.dark .border-rose-200,
+html.dark .border-rose-200\/80,
+html.dark .border-rose-200\/70 {
+  border-color: rgba(251, 113, 133, 0.3);
+}
+
+/* 原生表单控件在夜间模式保持暗底亮字 */
+html.dark input:not([type="checkbox"]):not([type="radio"]),
+html.dark select,
+html.dark textarea {
+  background-color: #0f172a;
+  color: #e2e8f0;
+  border-color: rgba(148, 163, 184, 0.22);
+}
+
+html.dark input::placeholder,
+html.dark textarea::placeholder {
+  color: #64748b;
+}
+
+/* 代码终端区块在夜间模式更深邃 */
+html.dark .bg-slate-900,
+html.dark .bg-gray-900 {
+  background-color: #060a12;
+  border-color: rgba(148, 163, 184, 0.16);
+}
+
+/* 优雅的自定义滚动条 */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background-color: #cbd5e1;
+  border-radius: 9999px;
+  transition-property: color, background-color, border-color;
+  transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1);
+  transition-duration: 150ms;
+}
+::-webkit-scrollbar-thumb:hover {
+  background-color: #94a3b8;
+}
+html.dark ::-webkit-scrollbar-thumb {
+  background-color: #334155;
+}
+html.dark ::-webkit-scrollbar-thumb:hover {
+  background-color: #475569;
+}
