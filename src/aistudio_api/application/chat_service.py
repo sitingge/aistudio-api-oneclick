@@ -324,13 +324,43 @@ def _expand_schema_refs(
     raw_ref = node.get("$ref")
     if isinstance(raw_ref, str) and raw_ref.strip():
         ref_key = raw_ref.strip()
-        if ref_key in seen_refs:
-            # 循环引用兜底，避免无限递归
-            fallback = {"type": "object"}
-            if isinstance(node.get("description"), str) and node["description"]:
-                fallback["description"] = node["description"]
-            return fallback
         target = _lookup_json_pointer(root, ref_key)
+        # 循环引用、引用链过深或接近最大 Schema 深度时优雅截断（保留 type 与 description），
+        # 避免合法深层 $ref 工具定义触发 32 层硬上限导致整轮请求 400 失败。
+        if (
+            ref_key in seen_refs
+            or len(seen_refs) >= 16
+            or _depth >= _MAX_SCHEMA_DEPTH - 2
+        ):
+            fallback_type = "object"
+            for src_obj in (node, target):
+                if isinstance(src_obj, dict) and isinstance(src_obj.get("type"), str):
+                    cand_t = src_obj["type"].strip().lower()
+                    if cand_t in (
+                        "string",
+                        "number",
+                        "integer",
+                        "boolean",
+                        "array",
+                        "object",
+                    ):
+                        fallback_type = cand_t
+                        break
+            fallback = {"type": fallback_type}
+            desc = (
+                node.get("description")
+                if isinstance(node.get("description"), str) and node.get("description")
+                else (
+                    target.get("description")
+                    if isinstance(target, dict)
+                    and isinstance(target.get("description"), str)
+                    and target.get("description")
+                    else None
+                )
+            )
+            if desc:
+                fallback["description"] = desc
+            return fallback
         if target is not None:
             merged: dict[str, object] = dict(target)
             for k, v in node.items():
@@ -341,7 +371,7 @@ def _expand_schema_refs(
                 root,
                 seen_refs | {ref_key},
                 _budget=_budget,
-                _depth=_depth + 1,
+                _depth=_depth,
                 _in_properties_map=False,
             )
 

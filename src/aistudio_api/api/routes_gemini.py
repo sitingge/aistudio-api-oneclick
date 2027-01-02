@@ -87,9 +87,14 @@ async def generate_content(
             classify_gemini_error_payload,
         )
 
-        # 命中缓存时校验 Key 有效性、禁用态、模型白名单与已超额状态；未命中调上游时再记录滑窗与扣减次数
+        # 命中缓存时仅校验 Key 有效性、禁用态与模型白名单（跳过次数/RPM 上限），
+        # 确保用完最后 1 次额度后断线的客户端能取回已扣过次数的缓存回复；未命中调上游时再严格校验并扣减次数
         enforce_api_key_policy(
-            request, resolved_policy_model, consume=False, record_rpm=False
+            request,
+            resolved_policy_model,
+            consume=False,
+            record_rpm=False,
+            check_limits=False,
         )
         fingerprint_req = apply_flags_to_request(
             req, effective_flags, model_id=resolved_policy_model
@@ -279,7 +284,11 @@ async def stream_generate_content(
     replay_cfg = get_configured_cache_replay_settings()
     if replay_cfg["enabled"]:
         enforce_api_key_policy(
-            request, resolved_policy_model, consume=False, record_rpm=False
+            request,
+            resolved_policy_model,
+            consume=False,
+            record_rpm=False,
+            check_limits=False,
         )
         fingerprint_req = apply_flags_to_request(
             req, effective_flags, model_id=resolved_policy_model

@@ -347,11 +347,13 @@ async def _execute_openai_nonstream_response(
             sync_attempt_account_from_task(replay_entry.bg_task)
             return _error_from_exc(exc, request)
 
+    from aistudio_api.infrastructure.utils.attempt_context import create_tracked_task
+
     async def _produce_body() -> dict[str, Any]:
         resp = await producer()
         return await build_body(resp)
 
-    work_task: asyncio.Task[dict[str, Any]] = asyncio.create_task(_produce_body())
+    work_task: asyncio.Task[dict[str, Any]] = create_tracked_task(_produce_body())
     try:
         body = await asyncio.wait_for(
             asyncio.shield(work_task), timeout=keepalive_interval
@@ -893,7 +895,9 @@ async def _fake_stream_response(
         )
         gen_task = replay_entry.bg_task
     else:
-        gen_task = asyncio.create_task(
+        from aistudio_api.infrastructure.utils.attempt_context import create_tracked_task
+
+        gen_task = create_tracked_task(
             generate_complete(model_id, gemini_req, client, flags)
         )
 
@@ -1205,7 +1209,11 @@ async def chat_completions(
         policy_model_id = await resolve_model_path(model_id, client)
         if replay_cfg["enabled"]:
             enforce_api_key_policy(
-                request, policy_model_id, consume=False, record_rpm=False
+                request,
+                policy_model_id,
+                consume=False,
+                record_rpm=False,
+                check_limits=False,
             )
         else:
             enforce_api_key_policy(request, policy_model_id, consume=True)
@@ -2008,7 +2016,9 @@ async def _fake_responses_stream_response(
         )
         gen_task = replay_entry.bg_task
     else:
-        gen_task = asyncio.create_task(
+        from aistudio_api.infrastructure.utils.attempt_context import create_tracked_task
+
+        gen_task = create_tracked_task(
             generate_complete(model_id, gemini_req, client, flags)
         )
 
@@ -2381,7 +2391,11 @@ async def openai_responses(
         policy_model_id = await resolve_model_path(model_id, client)
         if replay_cfg["enabled"]:
             enforce_api_key_policy(
-                request, policy_model_id, consume=False, record_rpm=False
+                request,
+                policy_model_id,
+                consume=False,
+                record_rpm=False,
+                check_limits=False,
             )
         else:
             enforce_api_key_policy(request, policy_model_id, consume=True)
@@ -2602,7 +2616,11 @@ async def legacy_completions(
         policy_model_id = await resolve_model_path(model_id, client)
         if replay_cfg["enabled"]:
             enforce_api_key_policy(
-                request, policy_model_id, consume=False, record_rpm=False
+                request,
+                policy_model_id,
+                consume=False,
+                record_rpm=False,
+                check_limits=False,
             )
         else:
             enforce_api_key_policy(request, policy_model_id, consume=True)
@@ -2897,16 +2915,28 @@ async def images_generations(
 
     raw_n = payload.get("n")
     if raw_n is not None:
-        if isinstance(raw_n, bool) or not isinstance(raw_n, int) or raw_n < 1:
+        parsed_n: int | None = None
+        if isinstance(raw_n, bool):
+            parsed_n = None
+        elif isinstance(raw_n, int):
+            parsed_n = raw_n
+        elif isinstance(raw_n, float):
+            if math.isfinite(raw_n) and raw_n.is_integer():
+                parsed_n = int(raw_n)
+        elif isinstance(raw_n, str):
+            n_txt = raw_n.strip()
+            if re.fullmatch(r"\d{1,5}", n_txt):
+                parsed_n = int(n_txt)
+        if parsed_n is None or parsed_n < 1:
             return _error_response(
                 400,
                 "参数 n 必须是正整数（当前仅支持 n=1）",
                 request=request,
             )
-        if raw_n > 1:
+        if parsed_n > 1:
             return _error_response(
                 400,
-                f"当前图片生成接口一次仅支持生成 1 张图片（收到 n={raw_n}），请将 n 设为 1 或分多次调用",
+                f"当前图片生成接口一次仅支持生成 1 张图片（收到 n={parsed_n}），请将 n 设为 1 或分多次调用",
                 request=request,
             )
 
@@ -2968,11 +2998,11 @@ async def images_generations(
                 if norm_ratio is None:
                     norm_ratio = direct_ratio
             else:
-                m_dim = re.fullmatch(r"(\d+)\s*[x×]\s*(\d+)", size_lower)
+                m_dim = re.fullmatch(r"(\d{1,5})\s*[x×]\s*(\d{1,5})", size_lower)
                 if not m_dim:
                     return _error_response(
                         400,
-                        f"无效的 size 参数: {size_text}，请使用 WxH 格式（如 1024x1024、1792x1024）或 auto",
+                        f"无效的 size 参数: {size_text}，请使用 WxH 格式（如 1024x1024、1792x1024，宽高不超过 5 位数字）或 auto",
                         request=request,
                     )
                 width, height = int(m_dim.group(1)), int(m_dim.group(2))
@@ -3003,7 +3033,7 @@ async def images_generations(
                 if norm_size is None:
                     supported_res = [str(r) for r in (caps.get("resolutions") or [])]
                     max_dim = max(width, height)
-                    if max_dim >= 4096:
+                    if max_dim >= 3840:
                         if "4K" in supported_res:
                             norm_size = "4K"
                         elif "2K" in supported_res:

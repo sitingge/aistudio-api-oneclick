@@ -407,3 +407,16 @@ export interface StorageCleanupResponse {
   warnings: string[]
   storage: StorageInspectResponse
 }
+
+export interface AutostartStatusResponse {
+  ok: boolean
+  supported: boolean
+  enabled: boolean
+  platform: string
+  method: string
+  method_label: string
+  target_path: string
+  detail: string
+  message?: string
+  error?: string
+}

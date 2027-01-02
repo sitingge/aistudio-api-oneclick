@@ -7,6 +7,7 @@ import type { EnhancementsConfig, LiveModel } from '@/types/pool.ts'
 import type { SystemConfig } from '@/types/system.ts'
 import AdminAccessControlCard from '@/components/settings/AdminAccessControlCard.vue'
 import ApiKeyManagerCard from '@/components/settings/ApiKeyManagerCard.vue'
+import AutostartCard from '@/components/settings/AutostartCard.vue'
 import LogConfigCard from '@/components/settings/LogConfigCard.vue'
 import NetworkAccessCard from '@/components/settings/NetworkAccessCard.vue'
 import StorageCleanupCard from '@/components/settings/StorageCleanupCard.vue'
@@ -211,7 +212,7 @@ onMounted(() => {
           @click="activeTab = 'advanced'; loadConfig()"
         >
           <Sliders class="w-3.5 h-3.5" />
-          <span>运行状态与规则配置</span>
+          <span>运行状态、自启与存储</span>
         </button>
       </div>
     </div>
@@ -525,6 +526,7 @@ onMounted(() => {
         </div>
       </div>
 
+      <AutostartCard />
       <LogConfigCard v-if="config" :initial-config="config" @saved="loadConfig" />
       <StorageCleanupCard />
       <VisualConfigEditor

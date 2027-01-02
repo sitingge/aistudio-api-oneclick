@@ -956,10 +956,14 @@ class CompleteReplayHub:
                 model_id,
             )
 
+        from aistudio_api.infrastructure.utils.attempt_context import (
+            create_tracked_task,
+        )
+
         async def _runner() -> T:
             return await producer()
 
-        task: asyncio.Task[T] = asyncio.create_task(_runner())
+        task: asyncio.Task[T] = create_tracked_task(_runner())
         entry: ReplayCompleteEntry[T] = ReplayCompleteEntry(
             key=key,
             model_id=model_id,

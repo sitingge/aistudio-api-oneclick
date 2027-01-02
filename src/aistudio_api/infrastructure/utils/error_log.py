@@ -33,6 +33,15 @@ _loaded_path: str | None = None
 _SENSITIVE_KEY_RE = re.compile(
     r"(?i)(cookie|password|passwd|pwd|token|api[_-]?key|authorization|secret|sapisid|__secure-)"
 )
+# 模型计数与配额参数名称里包含 "token"，但并非凭据密钥，不应被打码以方便排障
+_BENIGN_TOKEN_KEY_RE = re.compile(
+    r"(?i)^(?:"
+    r"max_?(?:output|completion|prompt|input|thinking|reasoning)?_?tokens?"
+    r"|(?:prompt|completion|input|output|total|cached|cached_?content|reasoning|thinking|thoughts|candidates|tool_?use_?prompt|billable)_?tokens?(?:_?count)?"
+    r"|tokens?_?(?:count|limit|budget|used)"
+    r"|thinking_?budget"
+    r")$"
+)
 _SENSITIVE_COOKIE_RE = re.compile(
     r"(?i)((?:__Secure-|__Host-)?(?:1P|3P)?(?:SAPISID|APISID|HSID|SSID|SIDCC|PSIDTS|PSID|LSID|SID|NID|OSID)\s*=\s*)([^;\s\"'&,}\]]+)"
 )
@@ -74,7 +83,7 @@ def _sanitize_value(value: Any, *, depth: int = 0) -> Any:
         sanitized: dict[str, Any] = {}
         for k, v in value.items():
             k_str = str(k)
-            if _SENSITIVE_KEY_RE.search(k_str):
+            if _SENSITIVE_KEY_RE.search(k_str) and not _BENIGN_TOKEN_KEY_RE.match(k_str):
                 sanitized[k_str] = "***"
             else:
                 sanitized[k_str] = _sanitize_value(v, depth=depth + 1)

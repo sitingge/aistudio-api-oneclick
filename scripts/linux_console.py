@@ -409,6 +409,36 @@ def _prompt_storage_cleanup() -> None:
         print(f"  [提示] {w}")
 
 
+def _prompt_autostart_toggle() -> None:
+    from aistudio_api.infrastructure.utils import autostart
+
+    st = autostart.get_autostart_status(PROJECT_ROOT)
+    print()
+    print(f"  自启方式: {st.get('method_label')}")
+    if st.get("target_path"):
+        print(f"  配置位置: {st.get('target_path')}")
+    print(f"  说明: {st.get('detail')}")
+    if not st.get("supported"):
+        return
+    cur = bool(st.get("enabled"))
+    if not cur:
+        ans = input("确认开启开机自启动？(Y/n): ").strip().lower()
+        if ans in ("n", "no"):
+            print("[已取消]")
+            return
+        res = autostart.set_autostart(True, PROJECT_ROOT)
+    else:
+        ans = input("当前已开启开机自启动，确认关闭？(Y/n): ").strip().lower()
+        if ans in ("n", "no"):
+            print("[已取消]")
+            return
+        res = autostart.set_autostart(False, PROJECT_ROOT)
+    if res.get("ok"):
+        print(f"[OK] {res.get('message') or ('已开启' if res.get('enabled') else '已关闭')}")
+    else:
+        print(f"[ERR] {res.get('error') or '操作失败'}")
+
+
 def main() -> int:
     extension_bridge, installer, model_defaults = _load_modules()
     # 启动时仅检测一次浏览器环境
@@ -439,6 +469,18 @@ def main() -> int:
         print(f" 12  纯 VPS 无人值守直连续期开关（当前：{'已开启' if direct_on else '已关闭'}）")
         print(" 13  手动重新检测浏览器环境")
         print(" 14  查看磁盘占用与一键安全瘦身（清理编译缓存/浏览器缓存/旧残留，不碰账号）")
+        try:
+            from aistudio_api.infrastructure.utils import autostart as _autostart_mod
+
+            _as_st = _autostart_mod.get_autostart_status(PROJECT_ROOT)
+            _as_label = (
+                "已开启"
+                if _as_st.get("enabled")
+                else ("Docker 托管" if not _as_st.get("supported") else "已关闭")
+            )
+        except Exception:
+            _as_label = "未检测"
+        print(f" 15  开机自启动开关（当前：{_as_label}）")
         print("  0  退出")
         choice = input("选择: ").strip()
 
@@ -468,6 +510,8 @@ def main() -> int:
             _show_status(env)
         elif choice == "14":
             _prompt_storage_cleanup()
+        elif choice == "15":
+            _prompt_autostart_toggle()
         elif choice == "0":
             return 0
         else:

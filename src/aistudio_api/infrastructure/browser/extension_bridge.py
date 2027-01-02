@@ -1538,10 +1538,21 @@ async def sync_pool_cookies_only(
                 matched_via_email = True
 
     if not matched_accounts:
+        # 区分「已拿到邮箱且确实不在号池」与「本次未拿到邮箱无法确认身份（如网络慢/被动同步未探活）」：
+        # 后者返回 identity_unverified=True，扩展绝不缓存 skippedUnmatchedAnchor，避免重登后永久停止自动同步。
+        identity_unverified = not bool(email_to_auth_user)
         skip_msg = (
-            "检测到浏览器登录会话已更换且邮箱核对未匹配原绑定账号，已跳过同步以防覆盖原号 Cookie（如确实换号请手动重新导入）"
-            if anchor_mismatch_skipped
-            else "该浏览器登录账号不在号池中，未自动新增（点「一键导入所有 Cookie」可加入）"
+            "检测到浏览器登录会话已更换但本次未能读取到邮箱，已暂跳过同步（稍后自动重试，也可点「立即同步」）"
+            if (anchor_mismatch_skipped and identity_unverified)
+            else (
+                "检测到浏览器登录会话已更换且邮箱核对未匹配原绑定账号，已跳过同步以防覆盖原号 Cookie（如确实换号请手动重新导入）"
+                if anchor_mismatch_skipped
+                else (
+                    "本次同步未能确认浏览器账号邮箱，已暂跳过（稍后自动重试）"
+                    if identity_unverified
+                    else "该浏览器登录账号不在号池中，未自动新增（点「一键导入所有 Cookie」可加入）"
+                )
+            )
         )
         res = {
             "ok": True,
@@ -1552,6 +1563,7 @@ async def sync_pool_cookies_only(
             "changed_count": 0,
             "matched_accounts": [],
             "skipped_unmatched": True,
+            "identity_unverified": identity_unverified,
             "anchor_mismatch": anchor_mismatch_skipped,
             "message": skip_msg,
         }

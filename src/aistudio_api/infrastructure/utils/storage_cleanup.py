@@ -553,7 +553,10 @@ def _collect_orphan_temp_files(
                 mtime = item.stat().st_mtime
             except OSError:
                 continue
-            if ".tmp." in name and (now_ts - mtime) >= _STALE_TMP_AGE_SECONDS:
+            if (
+                ".tmp." in name
+                or (name.startswith(".") and name.endswith(".tmp"))
+            ) and (now_ts - mtime) >= _STALE_TMP_AGE_SECONDS:
                 files.append(item)
             elif ".broken-" in name and (now_ts - mtime) >= _STALE_BROKEN_AGE_SECONDS:
                 files.append(item)

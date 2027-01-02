@@ -540,7 +540,7 @@ usePolling(() => void loadAll(false), 15000)
       >
         <b>Linux VPS 部署提示：</b>无桌面环境的 VPS 有三种保活方式 —
         ① <b>推荐</b>：在你自己电脑的 Chrome / Edge / Firefox 安装扩展，把扩展弹窗里的「网关地址」改成 VPS 地址并填写后台管理密码，即可远程自动推送 Cookie；
-        ② 纯 VPS 无人值守可勾选上方「无扩展 VPS 直连续期（慎开）」（与桌面浏览器同时轮换可能触发风控登出）；
+        ② 纯 VPS 无人值守可点击上方「纯 VPS 无人值守直连续期（默认关）」（与桌面浏览器同时轮换可能触发风控登出）；
         ③ 也可运行 <code class="rounded bg-slate-200/70 px-1 py-0.5 font-mono text-[10px]">bash scripts/setup-linux-browser.sh</code> 在 VPS 部署 Xvfb + noVNC 虚拟桌面浏览器。详见 <code class="rounded bg-slate-200/70 px-1 py-0.5 font-mono text-[10px]">docs/LINUX_VPS_KEEPALIVE.md</code>。
       </div>
     </div>

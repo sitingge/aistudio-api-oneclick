@@ -25,6 +25,7 @@ import type {
   BrowserInstallResponse,
   StorageInspectResponse,
   StorageCleanupResponse,
+  AutostartStatusResponse,
 } from '@/types'
 import type { SystemConfigDefaults } from '@/components/config/types.ts'
 
@@ -306,6 +307,17 @@ export const systemApi = {
     return request<StorageCleanupResponse>('/system/storage/cleanup', {
       method: 'POST',
       body: JSON.stringify({ categories: categories ?? null }),
+    })
+  },
+
+  getAutostartStatus(): Promise<AutostartStatusResponse> {
+    return request<AutostartStatusResponse>('/system/autostart')
+  },
+
+  setAutostart(enabled: boolean): Promise<AutostartStatusResponse> {
+    return request<AutostartStatusResponse>('/system/autostart', {
+      method: 'POST',
+      body: JSON.stringify({ enabled }),
     })
   },
 }

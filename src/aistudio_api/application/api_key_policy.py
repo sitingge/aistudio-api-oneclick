@@ -587,6 +587,7 @@ class ApiKeyUsageStore:
         self._dirty = False
         self._dirty_path: Path | None = None
         self._flush_timer: threading.Timer | None = None
+        self._flush_failures = 0
 
     def _usage_file(self) -> Path:
         return resolve_data_dir() / "api_key_usage.json"
@@ -596,34 +597,53 @@ class ApiKeyUsageStore:
             self._flush_timer.cancel()
             self._flush_timer = None
 
-    def _schedule_flush_locked(self, target_path: Path) -> None:
+    def _schedule_flush_locked(
+        self, target_path: Path, *, delay: float | None = None
+    ) -> None:
         self._dirty = True
         self._dirty_path = target_path
         if self._flush_timer is not None and self._flush_timer.is_alive():
             return
-        timer = threading.Timer(self._flush_interval, self.flush)
+        wait_s = self._flush_interval if delay is None else max(0.1, float(delay))
+        timer = threading.Timer(wait_s, self.flush)
         timer.daemon = True
         timer.name = "api-key-usage-flush"
         self._flush_timer = timer
         timer.start()
 
     def flush(self) -> None:
-        """将内存中的脏用量快照同步原子刷盘（供定时去抖线程与服务退出钩子调用）。"""
-        with self._lock:
-            self._cancel_timer_locked()
-            if not self._dirty:
-                return
-            snapshot = copy.deepcopy(self._usage)
-            target_path = self._dirty_path or self._usage_file()
-            self._dirty = False
-            self._dirty_path = None
-
+        """将内存中的脏用量快照同步原子刷盘（在写盘锁内取快照防并发乱序，失败自动恢复脏标记并退避重试）。"""
         with self._io_lock:
+            with self._lock:
+                self._cancel_timer_locked()
+                if not self._dirty:
+                    return
+                snapshot = copy.deepcopy(self._usage)
+                target_path = self._dirty_path or self._usage_file()
+                self._dirty = False
+                self._dirty_path = None
+
             try:
                 target_path.parent.mkdir(parents=True, exist_ok=True)
                 atomic_write_json(target_path, snapshot, mode=0o600)
+                with self._lock:
+                    self._flush_failures = 0
             except Exception as exc:
-                logger.debug("保存 api_key_usage.json 失败: %s", exc)
+                with self._lock:
+                    self._flush_failures += 1
+                    retry_delay = min(
+                        60.0, max(self._flush_interval, 2.0 * (2 ** min(self._flush_failures - 1, 5)))
+                    )
+                    # 仅在当前仍指向同一份数据文件时恢复脏标记并调度重试
+                    current_path_key = str(self._usage_file().resolve())
+                    if self._loaded_path in (None, current_path_key):
+                        self._schedule_flush_locked(target_path, delay=retry_delay)
+                logger.warning(
+                    "保存 api_key_usage.json 失败（第 %d 次），已保留待写入标记并将在 %.1fs 后自动重试: %s",
+                    self._flush_failures,
+                    retry_delay,
+                    exc,
+                )
 
     def _ensure_loaded_locked(self) -> None:
         path = self._usage_file()
@@ -681,8 +701,15 @@ class ApiKeyUsageStore:
         now: float | None = None,
         consume: bool = True,
         record_rpm: bool = True,
+        check_limits: bool = True,
     ) -> None:
-        """校验单 Key 规则与配额/RPM；consume=False 时仍强制校验已超额与 RPM 滑窗，仅不递增日/总生成计数。"""
+        """校验单 Key 规则与配额/RPM。
+
+        - ``check_limits=False`` 时仅校验过期、禁用与模型白名单（用于 Cache Replay 命中前预检，
+          让用完最后 1 次额度但断线的客户端仍能取回已扣过次数的缓存回复；未命中时 on_miss 会以
+          ``check_limits=True, consume=True`` 严格拦截）。
+        - ``consume=False`` 且 ``check_limits=True`` 时校验已超额与 RPM，但不扣减次数。
+        """
         if is_api_key_expired(policy):
             purge_expired_api_keys()
             raise HTTPException(
@@ -713,6 +740,8 @@ class ApiKeyUsageStore:
                     "type": "permission_error",
                 },
             )
+        if not check_limits and not consume:
+            return
 
         key_val = str(policy.get("key") or "")
         kh = _key_hash(key_val)
@@ -1059,9 +1088,10 @@ def enforce_api_key_policy(
     *,
     consume: bool = True,
     record_rpm: bool = True,
+    check_limits: bool = True,
 ) -> None:
     """在模型调用入口强制执行当前 API Key 的权限、次数与每分钟速率限制。
-    consume=False 时仍校验已超额与 RPM 滑窗（可通过 record_rpm=False 避免缓存回放预检重复记窗），不扣减日/总生成计数。
+    check_limits=False & consume=False 用于缓存回放预检（只验 Key 有效性/禁用/模型白名单，放行断线重连取缓存）。
     """
     if request is None:
         return
@@ -1081,6 +1111,7 @@ def enforce_api_key_policy(
         model_id=model_id,
         consume=consume,
         record_rpm=record_rpm,
+        check_limits=check_limits,
     )
 
 

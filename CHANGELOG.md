@@ -9,6 +9,7 @@
 
 | 日期 | 版本标签 / 提交 | 适用通道 | 重点更新与修复摘要 |
 |---|---|---|---|
+| **2027-01-02** | `v2027.01.02.1` | 稳定版 / 测试版 | **修复 13 项社区实测 BUG + 扩展升级 `v2.3.11` + 全平台「开机自启动」集成至引导控制台与 Web 管理后台**：① **HTTPS 反代/隧道与 Docker 网桥修复**：拆分 Host 与 Proto 信任边界，本机回环与 Docker 桥接容器网桥发来的 `X-Forwarded-Proto: https` 正常通过同源 CSRF 校验（不可信来源 403 明确提示配置 `AISTUDIO_TRUSTED_PROXIES`），同时 Docker 桥接容器自动识别真实外网 IP 避免扫描器输错密码连坐管理员 429，`docker-compose.yml` 默认不再把 `AISTUDIO_TRUSTED_PROXIES` 锁死为 `127.0.0.1,::1`；② **扩展 `v2.3.11` 安全与稳定性加固**：更换远程网关地址时严禁把旧地址管理密码发给新地址（前后端双拦截提示重填）；未读到邮箱时后端返回 `identity_unverified`，扩展不锁死自动同步；③ **核心稳定性与协议修复**：Key 用量 `flush()` 在写盘锁内取快照并支持失败退避重试与 `WARNING` 日志；`keepalive_override.json` 兼容 `utf-8-sig` 且 Windows 控制台改为无 BOM 写入；深层 `$ref` 工具 Schema 优雅截断不触发 32 层报错（恶意非 `$ref` 深嵌套仍拦）；Key 用完最后 1 次额度断线重连仍可命中 `cache_replay` 取回回复（新请求仍严拦 429）；`attempt_context` 通过独立可变槽位兼容 Python 3.11 Docker 镜像切号报错归因；`storage_cleanup` 补全识别 `.xxx.<pid>.<tid>.<hex>.tmp` 原子写临时文件；`/v1/images/generations` 限制 `size` 位数防 500、`3840x2160` 命中 4K、兼容 `n="1"`/`1.0`；`error_log` 保留 `maxOutputTokens`/`totalTokenCount` 等统计字段同时严守裸 `token` 与密钥打码；修正 `CookiesView.vue` 开关提示名；④ **开机自启动集成**：新增跨平台 `autostart.py`、`GET/POST /system/autostart`、Web 后台「系统设置 → 运行状态、自启与存储 → 开机自启动设置」卡片、Windows 引导控制台菜单 `13`（与根目录批处理互通）与 Linux 控制台菜单 `15`（`systemd --user` / `crontab @reboot`）；未改动 `waa-signer`，Docker 支持直接一键热更新 |
 | **2026-12-31** | `v2026.12.31.1` | 稳定版 / 测试版 | **全平台磁盘占用深度优化 + 一键安全瘦身面板 + 四平台（Linux / macOS / Termux / Windows）隔离编译缓存与自动清理 `waa-signer/.deps`**：① 新增磁盘统计与白名单安全清理引擎 `storage_cleanup.py`、`GET /system/storage` & `POST /system/storage/cleanup`、Web 后台「系统设置 → 存储占用与一键安全瘦身」卡片、Windows 引导控制台菜单 `12`（使用无 BOM UTF-8 与独立 CLI 调用彻底避开 PowerShell 5.1 管道 BOM 报错）及 Linux 引导控制台菜单 `14`，绝不触碰账号 Cookie、`config.yaml`、`.env` 与统计数据；② **四平台隔离编译与自动回收**：`install.sh`、`scripts/install.ps1`、`scripts/updater.py` 在安装或需重编更新时强制将 8 项 Go/Zig 缓存变量隔离进 `waa-signer/.deps/_build_cache/`，编完自检通过立刻白名单清理 `.deps`（防符号链接与 Windows Junction 穿透、保留未知用户文件、Termux 仅 `pkg clean` 不卸载任何包，绝不污染或破坏用户自装系统环境），并在服务启动进入运行态 2 秒后后台二次自动兜底清理（含 PID 编译锁防误删与崩溃死锁恢复；传 `--keep-deps`/`-KeepDeps` 或 `AISTUDIO_KEEP_BUILD_DEPS=1` 可按需保留）；③ **全方位控膨胀**：`docker-compose.yml` 增加 `json-file` 日志轮转（`10m × 3`）；安装脚本开启 `--no-cache-dir` / `--no-dev` / `uv cache prune`；Linux 虚拟桌面优先选用轻量 `fonts-wqy-zenhei` 中文字体、清理 apt 缓存、限制 Chrome 磁盘/媒体缓存与禁用崩溃转储；保留原有 `dumps/` 上限配置（200 文件 / 100 MB）并修复日志切换文件句柄泄漏；未改动 `waa-signer` 源码，Docker 容器支持直接一键热更新 |
 | **2026-12-30** | `v2026.12.30.2` | 稳定版 / 测试版 | **修复经本机隧道/反代（`cloudflared` / `frpc` / Nginx / Caddy）转发的外网调用在日志中显示 `unknown（未知）`**：拆分来源 IP 提取边界 `_is_trusted_ip_forward_peer()` 与 Host/Proto 信任边界 `_is_trusted_proxy_ip()`——未显式配置 `AISTUDIO_TRUSTED_PROXIES` 时，仅默认允许本机回环（`127.0.0.1` / `::1`）解析 `X-Forwarded-For` / `X-Real-IP` / `Forwarded` 还原真实外网 IP（从右向左取值防左侧伪造 `127.0.0.1`，设 `AISTUDIO_TRUSTED_PROXIES=none` 可连回环一并禁用，仍绝不默认信任 Docker 网桥/局域网/公网直连 IP），同时保持 `/pool/network-info` 与同源校验的严格 `X-Forwarded-Host` 防护与 `CF-Connecting-IP` 显式开关不变；统一 `logging_and_dump_middleware` 改用 `resolve_access_ip()` 使实时调用记录与访问审计口径一致；未改动 `waa-signer`，Docker 容器支持直接一键热更新 |
 | **2026-12-30** | `v2026.12.30.1` | 稳定版 / 测试版 | **Linux / VPS 全链路适配 + 引导控制台 + 自定义路径装浏览器 + 纯 VPS 直连续期自动禁用扩展保活 + 完整操作手册**：新增纯 Linux 引导控制台 `scripts/linux_console.py`（`bash start.sh --menu`，零 Windows 依赖；`11` 自定义路径安装独立版浏览器、`12` 纯 VPS 无人值守直连续期开关、`13` 手动重检、`2`/`3` 启停 `Xvfb + noVNC` 虚拟桌面）；Web 控制台顶栏在 Linux 无浏览器时自动显示「安装浏览器」按钮与弹窗（仅启动/更新后/手动触发检测，不轮询）；开放 `PUT /pool/cookies` 的 `allow_direct_rotate` 接口并在开启时**自动禁用扩展保活**（联动 `browser_mode="off"`、`consent="declined"` 与 `/pool/extension/config` `enabled=false`）；`setup-linux-browser.sh` 与 `linux_browser_installer.py` 自动避开 Ubuntu 24.04 snap 空壳、修复 `awk` `SIGPIPE`、`setsid` 防 SSH 断连退出、自动安装 `libnspr4/libnss3` 共享库与 `fonts-noto-cjk` 中文字体、支持 `--browser-bin` 复用与 `--start-url`；`waa-signer/build.sh` 新增阿里云 Go 镜像自动回退（严格保留 SHA-256 校验）；新增 [docs/LINUX_VPS_MANUAL.md](docs/LINUX_VPS_MANUAL.md) 与 [docs/LINUX_VPS_KEEPALIVE.md](docs/LINUX_VPS_KEEPALIVE.md) |
@@ -54,6 +55,27 @@
 ---
 
 ## 详细更新与修复记录
+
+### 2027-01-02 · `v2027.01.02.1`（稳定版 / 测试版）
+- **HTTPS 反代/隧道 CSRF 403 与 Docker 桥接误锁 429 修复**（`activity_log.py`、`app.py`、`docker-compose.yml`）：
+  - 在 `_is_same_origin_request` 中将 `X-Forwarded-Host`（仅显式 `AISTUDIO_TRUSTED_PROXIES`）与 `X-Forwarded-Proto`（额外允许本机回环与 Docker 桥接容器自身网桥）拆分，经 Nginx/Caddy/cloudflared 等反代用 HTTPS 访问后台不再全报 403；不可信来源被拦时 403 提示明确给出 `AISTUDIO_TRUSTED_PROXIES` 配置说明。
+  - `_is_trusted_ip_forward_peer` 在未配置 `AISTUDIO_TRUSTED_PROXIES` 且处于 Docker 桥接容器时自动信任容器自身网桥子网，从右向左还原真实客户端 IP，防止单个扫描器触发 429 把管理员一起锁死；`docker-compose.yml` 改为 `AISTUDIO_TRUSTED_PROXIES=${AISTUDIO_TRUSTED_PROXIES:-}`。
+- **浏览器扩展 `v2.3.11`（Chrome / Edge / Firefox 同步重打）与账号同步修复**（`extension/`、`extension-firefox/`、`extension_bridge.py`）：
+  - 更换远程网关地址且密码框留空时，弹窗与后台双重拒绝保存并提示重新输入新网关密码，彻底杜绝将旧网关管理密码发往第三方新地址。
+  - `extension_bridge.py` 区分「已确认不在号池」与「网络慢未能读到邮箱（`identity_unverified: true`）」，扩展遇到后者不再永久写入 `skippedUnmatchedAnchor`，下次自动同步继续重试。
+- **持久化、协议、缓存回放、归因与日志 9 项修复**：
+  - `ApiKeyUsageStore.flush()` 改为在 `_io_lock` 内取快照防并发旧快照覆写，写盘失败恢复 `_dirty` 标记、按指数退避自动重试并提升为 `WARNING` 日志；
+  - `model_defaults.py` 使用 `utf-8-sig` 读取 `keepalive_override.json` 且 `launcher.ps1` 改为无 BOM UTF-8 写入，彻底解决 Windows 控制台开启纯 VPS 直连续期重启失效；
+  - `_expand_schema_refs` 原地展开 `$ref` 并在循环/超深引用链处优雅截断保留 `type`/`description`，不再因 15+ 层 `$ref` 报 32 层嵌套错误（非 `$ref` 恶意深嵌套保护不变）；
+  - `enforce_api_key_policy` 新增 `check_limits` 参数，5 处 `cache_replay` 预检跳过次数与 RPM 上限，用完当天最后 1 次额度后断线重连可正常取回缓存回复（新请求仍严拦 429）；
+  - `attempt_context.py` 新增 `create_tracked_task()`，通过独立可变槽位同步异步子任务换号后的最新账号，彻底兼容官方 Python 3.11 Docker 镜像（无需 Python 3.12 `Task.get_context()`）；
+  - `storage_cleanup.py` 补全识别 `.文件名.pid.tid.hex.tmp` 原子写残留临时文件；
+  - `/v1/images/generations` 限制 `size` 宽高不超过 5 位数字防 500、4K 阈值降至 `3840`（`3840x2160` 命中 `4K`）、`n` 兼容 `"1"` 与 `1.0`；
+  - `error_log.py` 白名单放行 `maxOutputTokens`/`totalTokenCount`/`cachedContentTokenCount` 等非密钥计数字段（裸 `token` 与所有凭据字段仍严格打码 `***`）；
+  - `CookiesView.vue` 将误写的开关提示更正为「纯 VPS 无人值守直连续期（默认关）」。
+- **新增全平台「开机自启动」控制（控制台 + Web 后台实时互通）**（`autostart.py`、`routes_system.py`、`AutostartCard.vue`、`SettingsView.vue`、`launcher.ps1`、`linux_console.py`）：
+  - Web 管理后台「系统设置 → 运行状态、自启与存储」新增「开机自启动设置」卡片；Windows 引导控制台新增菜单 `13`（与根目录 `设置开机自启.bat` / `取消开机自启.bat` 共用同一启动快捷方式实时互通）；Linux 引导控制台新增菜单 `15`（优先 `systemd --user`，无 systemd 回退 `crontab @reboot`）；macOS 支持 LaunchAgent；Docker 展示 `restart: unless-stopped` 托管说明。
+  - *注：本版本未改动 `waa-signer` 源码，`v2026.12.25.2+` Docker 容器支持直接后台一键热更新。*
 
 ### 2026-12-31 · `v2026.12.31.1`（稳定版 / 测试版）
 - **四平台（Linux / macOS / Termux / Windows）隔离编译缓存与编完/启动后自动清理 `waa-signer/.deps`**（`install.sh`、`scripts/install.ps1`、`scripts/updater.py`、`scripts/launcher.ps1`、`storage_cleanup.py`、`app.py`）：

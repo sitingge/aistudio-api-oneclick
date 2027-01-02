@@ -3,6 +3,7 @@ const extApi = typeof browser !== 'undefined' && browser?.runtime ? browser : ch
 const DEFAULT_BASE_URL = 'http://127.0.0.1:8080'
 
 let cachedHasRemotePassword = false
+let cachedBaseUrl = DEFAULT_BASE_URL
 
 function fmtTime(ts) {
   if (!ts) return '-'
@@ -57,15 +58,28 @@ function parseGatewayUrl(urlStr) {
 function updateModeVisibility(urlStr) {
   const parsed = parseGatewayUrl(urlStr || DEFAULT_BASE_URL)
   const isLocal = parsed.ok ? parsed.isLocal : false
+  const urlChanged = parsed.ok && parsed.baseUrl !== cachedBaseUrl
   const remoteWrap = document.getElementById('remotePwdWrap')
+  const remotePwdInput = document.getElementById('remotePwdInput')
   const hint = document.getElementById('localModeHint')
   if (remoteWrap) remoteWrap.style.display = isLocal ? 'none' : 'block'
+  if (remotePwdInput && !remotePwdInput.dataset.dirty) {
+    remotePwdInput.placeholder =
+      !isLocal && urlChanged
+        ? '网关地址已变更，请重新输入新网关的管理密码'
+        : cachedHasRemotePassword
+          ? '已保存管理密码（留空保持不变，输入新密码可替换）'
+          : '请输入目标设备 Web 后台管理密码'
+  }
   if (hint) {
     if (!parsed.ok) {
       hint.textContent = parsed.error
     } else if (isLocal) {
       hint.textContent =
         '当前为本机直连地址：免密通信，不受后台密码修改或外部攻击 429 锁定影响。'
+    } else if (urlChanged) {
+      hint.textContent =
+        '检测到网关地址已变更：为防止旧网关密码泄露给新地址，请重新填写新网关的管理密码。'
     } else {
       hint.textContent =
         '检测到其他设备/远程网关地址：必须填写目标网关的管理密码才能推送 Cookie。'
@@ -97,6 +111,8 @@ async function refreshStatus() {
   const openPanelLink = document.getElementById('openPanelLink')
 
   cachedHasRemotePassword = Boolean(res.settings?.hasRemotePassword)
+  const parsedSaved = parseGatewayUrl(res.settings?.baseUrl || DEFAULT_BASE_URL)
+  cachedBaseUrl = parsedSaved.ok ? parsedSaved.baseUrl : DEFAULT_BASE_URL
 
   if (instanceBadge && res.identity) {
     instanceBadge.textContent = `${res.identity.browserLabel} (${res.identity.instanceId.slice(-6)})`
@@ -217,6 +233,13 @@ document.addEventListener('DOMContentLoaded', () => {
       return
     }
     const typedRemotePwd = (remotePwdInput?.value || '').trim()
+    const urlChanged = parsed.baseUrl !== cachedBaseUrl
+    if (!parsed.isLocal && urlChanged && !typedRemotePwd) {
+      statusMsg.textContent =
+        '检测到网关地址已变更，请重新填写新网关的管理密码（为防密码泄露，不会沿用旧地址密码）。'
+      remotePwdInput?.focus()
+      return
+    }
     if (!parsed.isLocal && !typedRemotePwd && !cachedHasRemotePassword) {
       statusMsg.textContent = '向其他设备推送 Cookie 必须填写目标网关的管理密码。'
       remotePwdInput?.focus()
@@ -240,7 +263,7 @@ document.addEventListener('DOMContentLoaded', () => {
         browserLabel: browserLabelInput?.value?.trim() || '',
         baseUrl: parsed.baseUrl,
         remotePassword: typedRemotePwd,
-        keepExistingRemotePassword: !typedRemotePwd && cachedHasRemotePassword,
+        keepExistingRemotePassword: !urlChanged && !typedRemotePwd && cachedHasRemotePassword,
       })
       delete browserLabelInput.dataset.dirty
       delete baseUrlInput.dataset.dirty

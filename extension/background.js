@@ -17,7 +17,7 @@ const ALARM_SYNC = 'aistudio-pg-periodic-sync'
 const ALARM_KEEPALIVE = 'aistudio-pg-bridge-keepalive'
 const ALARM_PASSIVE_SYNC = 'aistudio-pg-passive-sync'
 const DEFAULT_INTERVAL_MINUTES = 30
-const EXTENSION_VERSION = '2.3.10'
+const EXTENSION_VERSION = '2.3.11'
 const PASSIVE_MIN_COOLDOWN_MS = 60_000
 const REMOTE_AUTH_RETRY_INTERVAL_MS = 30 * 60 * 1000
 const LONG_POLL_TIMEOUT_MS = 35_000
@@ -998,9 +998,9 @@ async function pushCookiesToGateway(reason = 'manual', requestId = null) {
     if (coreAnchor && updatedCount > 0) {
       lastKnownAnchor = coreAnchor
     }
-    if (data.skipped_unmatched && coreAnchor) {
+    if (data.skipped_unmatched && !data.identity_unverified && coreAnchor) {
       skippedUnmatchedAnchor = coreAnchor
-    } else if (updatedCount > 0) {
+    } else if (updatedCount > 0 || data.identity_unverified) {
       skippedUnmatchedAnchor = ''
     }
     await persistSessionState({
@@ -1751,26 +1751,43 @@ extApi.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const { baseUrl, isLocal } = validated
       const browserLabel = String(msg.browserLabel || '').trim() || defaultBrowserLabel()
 
-      const existing = await extApi.storage.local.get(['localExtToken', 'remotePassword'])
+      const existing = await extApi.storage.local.get(['baseUrl', 'endpoint', 'localExtToken', 'remotePassword'])
+      const prevRawUrl =
+        existing.baseUrl ||
+        (existing.endpoint ? String(existing.endpoint).replace(/\/pool\/.*$/, '') : DEFAULT_BASE_URL)
+      const prevValidated = parseAndValidateGatewayUrl(String(prevRawUrl || DEFAULT_BASE_URL).trim(), {
+        allowInsecureRemoteHttp,
+      })
+      const prevBaseUrl = prevValidated.ok ? prevValidated.baseUrl : String(prevRawUrl || DEFAULT_BASE_URL).trim().replace(/\/+$/, '')
+      const urlChanged = prevBaseUrl !== baseUrl
+
       const prevLocalToken = String(existing.localExtToken || '').trim()
       const prevRemotePwd = String(existing.remotePassword || '').trim()
 
       const typedLocalToken = typeof msg.localExtToken === 'string' ? msg.localExtToken.trim() : ''
-      const keepExistingLocal = msg.keepExistingLocalExtToken !== false
+      const keepExistingLocal = !urlChanged && msg.keepExistingLocalExtToken !== false
       const nextLocalExtToken = typedLocalToken || (keepExistingLocal ? prevLocalToken : '')
 
       const typedRemotePwd = typeof msg.remotePassword === 'string' ? msg.remotePassword.trim() : ''
-      const keepExistingRemote = msg.keepExistingRemotePassword !== false
-      const nextRemotePassword = typedRemotePwd || (keepExistingRemote ? prevRemotePwd : '')
+      // 网关地址一旦发生变更，严禁把旧网关的管理密码沿用并发给新地址（防密码泄露给第三方服务器）
+      const keepExistingRemote = !urlChanged && msg.keepExistingRemotePassword !== false
+      const nextRemotePassword = isLocal
+        ? ''
+        : typedRemotePwd || (keepExistingRemote ? prevRemotePwd : '')
+
+      if (!isLocal && !nextRemotePassword) {
+        const pwdErr = urlChanged
+          ? '检测到网关地址已变更，请重新填写新网关的管理密码（为防密码泄露，已禁止沿用旧地址密码）'
+          : '向其他设备推送 Cookie 必须填写目标网关的管理密码'
+        if (!urlChanged) {
+          await setRemoteAuthPaused(true, pwdErr)
+        }
+        sendResponse({ ok: false, error: pwdErr })
+        return
+      }
 
       // 立即中止旧服务器在飞长轮询，防止旧端在切换窗口继续下发指令
       abortActiveLongPoll()
-
-      if (!isLocal && !nextRemotePassword) {
-        await setRemoteAuthPaused(true, '向其他设备推送 Cookie 必须填写目标网关的管理密码')
-        sendResponse({ ok: false, error: '向其他设备推送 Cookie 必须填写目标网关的管理密码' })
-        return
-      }
       // 本机直连免密，无需配对令牌
 
       remoteAuthPaused = false

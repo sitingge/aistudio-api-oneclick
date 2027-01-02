@@ -627,6 +627,7 @@ def _is_same_origin_request(request: Request, origin: str) -> bool:
         return False
 
     from aistudio_api.infrastructure.utils.activity_log import (
+        _is_trusted_ip_forward_peer,
         _is_trusted_proxy_ip,
         normalize_client_ip,
     )
@@ -634,6 +635,10 @@ def _is_same_origin_request(request: Request, origin: str) -> bool:
     raw_peer = request.client.host if request.client else None
     peer_ip = normalize_client_ip(str(raw_peer)) if raw_peer else None
     trust_fwd = _is_trusted_proxy_ip(peer_ip)
+    # 仅显式配置的 AISTUDIO_TRUSTED_PROXIES 可覆盖 X-Forwarded-Host；
+    # 对本机回环或 Docker 桥接容器网桥反代发来的 X-Forwarded-Proto (https/http) 亦予以采信，
+    # 避免经同机隧道/反代用 HTTPS 域名访问后台时因协议不匹配全部报 403 CSRF。
+    trust_proto = trust_fwd or _is_trusted_ip_forward_peer(peer_ip)
     req_host_header = (
         (
             (request.headers.get("x-forwarded-host") if trust_fwd else None)
@@ -646,11 +651,16 @@ def _is_same_origin_request(request: Request, origin: str) -> bool:
     )
     if not req_host_header:
         return False
-    req_scheme = (
+    forwarded_proto = (
         (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
-        if trust_fwd
+        if trust_proto
         else ""
-    ) or (request.url.scheme or "http").lower()
+    )
+    req_scheme = (
+        forwarded_proto
+        if forwarded_proto in ("http", "https")
+        else (request.url.scheme or "http").lower()
+    )
     if req_scheme not in ("http", "https"):
         return False
     try:
@@ -732,7 +742,11 @@ async def _extension_cors(request: Request, call_next):
                     status_code=403,
                     content={
                         "detail": {
-                            "message": "已拦截跨站管理请求（CSRF 防护：Origin 与当前服务地址不匹配）",
+                            "message": (
+                                "已拦截跨站管理请求（CSRF 防护：Origin 与当前服务地址不匹配；"
+                                "若经外部反向代理或隧道以 HTTPS 访问，请在 .env / docker-compose.yml 设置 "
+                                "AISTUDIO_TRUSTED_PROXIES=<代理IP或网段>）"
+                            ),
                             "code": "csrf_origin_mismatch",
                         }
                     },

@@ -1002,7 +1002,7 @@ function Invoke-ToggleDirectRotate {
         $ov["allow_direct_rotate"] = $true
         $ov["browser_mode"] = "off"
         New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
-        ($ov | ConvertTo-Json -Depth 5) | Set-Content -Path $ovPath -Encoding UTF8
+        [System.IO.File]::WriteAllText($ovPath, ($ov | ConvertTo-Json -Depth 5), (New-Object System.Text.UTF8Encoding($false)))
         $prefs = Load-Prefs
         if (-not $prefs) { $prefs = @{} }
         Save-Prefs -Consent "declined" -Browser $(if ($prefs.browser) { $prefs.browser } else { "edge" }) | Out-Null
@@ -1025,7 +1025,8 @@ function Invoke-ToggleDirectRotate {
             } catch {}
         }
         $ov["allow_direct_rotate"] = $false
-        ($ov | ConvertTo-Json -Depth 5) | Set-Content -Path $ovPath -Encoding UTF8
+        New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
+        [System.IO.File]::WriteAllText($ovPath, ($ov | ConvertTo-Json -Depth 5), (New-Object System.Text.UTF8Encoding($false)))
         try {
             $body = @{ allow_direct_rotate = $false } | ConvertTo-Json
             Invoke-RestMethod -Uri "$PanelUrl/pool/cookies" -Method Put -Body $body -ContentType "application/json" -TimeoutSec 3 | Out-Null
@@ -1125,6 +1126,55 @@ function Invoke-StorageCleanupMenu {
     Write-Tag "!!" ("执行存储清理时发生异常: {0}" -f $clean.error) Red
 }
 
+function Get-AutostartShortcutPath {
+    return (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Startup\Google 号池网关.lnk")
+}
+
+function Get-AutostartEnabled {
+    return (Test-Path -LiteralPath (Get-AutostartShortcutPath))
+}
+
+function Invoke-ToggleAutostart {
+    $lnk = Get-AutostartShortcutPath
+    $cur = Test-Path -LiteralPath $lnk
+    Write-Host ""
+    if (-not $cur) {
+        Write-Host "  当前状态：未开启开机自启动" -ForegroundColor Gray
+        Write-Host "  开启后将在 Windows 启动文件夹创建快捷方式（与「设置开机自启.bat」和 Web 后台完全互通）：" -ForegroundColor Cyan
+        Write-Host "    $lnk" -ForegroundColor DarkGray
+        $ans = (Read-Host "确认开启开机自启动？(Y/n)").Trim().ToLowerInvariant()
+        if ($ans -eq "n" -or $ans -eq "no") {
+            Write-Tag "提示" "已取消，保持未开启。" Gray
+            return
+        }
+        $shortcutScript = Join-Path $Root "scripts\create-desktop-shortcut.ps1"
+        if (-not (Test-Path -LiteralPath $shortcutScript)) {
+            Write-Tag "!!" "未找到 scripts\create-desktop-shortcut.ps1，无法创建开机自启快捷方式。" Red
+            return
+        }
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $shortcutScript -AutoStart
+        if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $lnk)) {
+            Write-Tag "OK" "已开启开机自启动：下次登录 Windows 将自动启动号池网关。" Green
+        } else {
+            Write-Tag "!!" "开启开机自启动失败，可尝试手动运行根目录「设置开机自启.bat」。" Red
+        }
+    } else {
+        Write-Host "  当前状态：已开启开机自启动" -ForegroundColor Green
+        Write-Host "  快捷方式位置：$lnk" -ForegroundColor DarkGray
+        $ans = (Read-Host "确认关闭开机自启动？(Y/n)").Trim().ToLowerInvariant()
+        if ($ans -eq "n" -or $ans -eq "no") {
+            Write-Tag "提示" "已取消，继续保持开机自启。" Gray
+            return
+        }
+        try {
+            Remove-Item -LiteralPath $lnk -Force -ErrorAction Stop
+            Write-Tag "OK" "已关闭开机自启动，下次登录不会自动启动。" Green
+        } catch {
+            Write-Tag "!!" ("移除启动项失败: {0}" -f $_) Red
+        }
+    }
+}
+
 while ($true) {
     $updStatus = Get-UpstreamUpdateStatus -Fast
     $hasUpstreamUpdate = [bool]($updStatus -and $updStatus.ok -and $updStatus.has_update)
@@ -1148,8 +1198,10 @@ while ($true) {
         Write-Host ""
     }
     $directRotateOn = Get-DirectRotateEnabled
+    $autostartOn = Get-AutostartEnabled
     Write-Host " 11  纯 VPS 无人值守直连续期开关（当前：$(if ($directRotateOn) { '已开启，扩展保活已禁用' } else { '已关闭/默认' })）"
     Write-Host " 12  查看磁盘占用与一键安全瘦身（清理构建缓存/旧残留，不碰账号）"
+    Write-Host " 13  开机自启动开关（当前：$(if ($autostartOn) { '已开启' } else { '已关闭' })）"
     Write-Host "  0  退出（停止本窗口拉起的服务）"
     $choice = (Read-Host "选择").Trim()
 
@@ -1217,6 +1269,9 @@ while ($true) {
         }
         "12" {
             Invoke-StorageCleanupMenu
+        }
+        "13" {
+            Invoke-ToggleAutostart
         }
         "0" {
             Stop-GatewayProcess

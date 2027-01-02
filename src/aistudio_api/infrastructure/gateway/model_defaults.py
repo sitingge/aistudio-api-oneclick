@@ -2133,7 +2133,7 @@ def get_configured_cookie_keepalive(
     try:
         ov_path = _keepalive_override_path()
         if ov_path.is_file():
-            parsed = json.loads(ov_path.read_text(encoding="utf-8"))
+            parsed = json.loads(ov_path.read_text(encoding="utf-8-sig"))
             if isinstance(parsed, dict):
                 override = parsed
     except Exception:

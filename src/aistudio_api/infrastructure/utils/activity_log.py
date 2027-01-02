@@ -212,19 +212,31 @@ def _is_trusted_proxy_ip(peer_ip: str | None) -> bool:
 
 
 def _is_trusted_ip_forward_peer(peer_ip: str | None) -> bool:
-    """判断直连 TCP 对端是否允许解析 X-Forwarded-For / X-Real-IP 还原真实外网 IP。
+    """判断直连 TCP 对端是否允许解析 X-Forwarded-For / X-Real-IP / X-Forwarded-Proto。
 
     安全策略：
-    - 显式配置 AISTUDIO_TRUSTED_PROXIES 时严格按配置判断（设为 none / off 可连本机回环一并禁用）；
-    - 未配置时仅默认信任本机回环（127.0.0.1 / ::1），让同机运行的 cloudflared / frpc / Nginx / Caddy
-      转发的外网调用能显示真实来源 IP 而非 unknown，同时绝不默认信任 Docker 网桥、局域网或公网直连 IP。
+    - 显式配置 AISTUDIO_TRUSTED_PROXIES 时严格按配置判断（设为 none / off 可连本机回环与容器网桥一并禁用）；
+    - 未配置（或为空）时：
+      1) 默认信任本机回环（127.0.0.1 / ::1），让同机运行的 cloudflared / frpc / Nginx / Caddy 正常工作；
+      2) 若当前确实运行在 Docker 桥接容器内（存在 /.dockerenv 且非 network_mode: host），同时默认信任
+         本容器直连私有网桥子网（_is_docker_bridge_ip），避免宿主机/同网桥反代导致所有访客撞成同一个
+         172.x 触发误锁 429 或 HTTPS 反代 CSRF 403；
+      3) 绝不默认信任宿主机局域网或公网直连 IP。
     """
     if not peer_ip:
         return False
     raw_env = os.getenv("AISTUDIO_TRUSTED_PROXIES")
     if raw_env is not None and raw_env.strip():
         return _is_trusted_proxy_ip(peer_ip)
-    return _is_loopback_ip(peer_ip)
+    if _is_loopback_ip(peer_ip):
+        return True
+    import ipaddress
+
+    try:
+        addr = ipaddress.ip_address(peer_ip)
+    except ValueError:
+        return False
+    return _is_docker_bridge_ip(addr)
 
 
 def _is_loopback_ip(ip_str: str | None) -> bool:

@@ -4755,3 +4755,37 @@ async def system_storage_cleanup(
         int(res.get("deleted_items") or 0),
     )
     return res
+
+
+class AutostartToggleRequest(BaseModel):
+    enabled: bool
+
+
+@protected_router.get("/system/autostart")
+async def system_autostart_status() -> dict[str, object]:
+    """查询当前系统开机自启动状态（与引导控制台及 Windows 批处理状态实时互通）。"""
+    import asyncio
+
+    from aistudio_api.infrastructure.utils.autostart import get_autostart_status
+
+    return await asyncio.to_thread(get_autostart_status)
+
+
+@protected_router.post("/system/autostart")
+async def system_autostart_toggle(req: AutostartToggleRequest) -> dict[str, object]:
+    """一键开启或关闭当前系统的开机自启动。"""
+    import asyncio
+
+    from aistudio_api.infrastructure.utils.autostart import set_autostart
+
+    res = await asyncio.to_thread(set_autostart, req.enabled)
+    if not res.get("ok"):
+        raise HTTPException(
+            400, detail=str(res.get("error") or "设置开机自启动失败")
+        )
+    logger.info(
+        "开机自启动状态已变更: enabled=%s, method=%s",
+        bool(res.get("enabled")),
+        res.get("method"),
+    )
+    return res

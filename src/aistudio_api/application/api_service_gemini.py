@@ -2229,8 +2229,10 @@ async def handle_gemini_generate_content(
         )
     if not allow_keepalive:
         return await generate_complete(resolved_path, req, client, effective_flags)
+    from aistudio_api.infrastructure.utils.attempt_context import create_tracked_task
+
     # 启动非流式生成任务并提供防 524 代理超时的保活机制 (NONSTREAM_KEEPALIVE)
-    gen_task = asyncio.create_task(
+    gen_task = create_tracked_task(
         generate_complete(resolved_path, req, client, effective_flags)
     )
     try:
@@ -2475,7 +2477,11 @@ def _build_gemini_fake_stream(
         activity_finished = False
         gen_task: asyncio.Task[GeminiGenerateContentResponse] | None = None
         try:
-            gen_task = asyncio.create_task(
+            from aistudio_api.infrastructure.utils.attempt_context import (
+                create_tracked_task,
+            )
+
+            gen_task = create_tracked_task(
                 generate_complete(model_path, req, client, flags, track_activity=False)
             )
             keepalive_chunk = (
